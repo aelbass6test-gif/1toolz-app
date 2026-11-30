@@ -1,5 +1,6 @@
 import type { D1LikeDatabase, JsonResponder } from "./d1Types";
 import { ensureMissingAppTables } from "./dbApi";
+import { processWhatsAppAutoReply } from "./omnichannelAuto";
 
 function safeParseJson<T>(raw: any, fallback: T): T {
   if (raw === null || raw === undefined) return fallback;
@@ -185,6 +186,15 @@ export async function handleNativeWhatsAppWebhook(
             )
             .bind(msgId, targetStoreId, convId, matchedOrderId, textBody, now, JSON.stringify(msgPayload))
             .run();
+
+          await processWhatsAppAutoReply(db, env, targetStoreId, {
+            senderPhone,
+            customerName,
+            messageId: msgId,
+            textBody,
+            conversationId: convId,
+            matchedOrderId
+          }).catch((e) => console.warn("[CF-WA-WEBHOOK] Auto-reply error:", e));
         }
       }
     }

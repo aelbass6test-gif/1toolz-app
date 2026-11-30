@@ -173,7 +173,7 @@ export const WebhookMonitorPage: React.FC<WebhookMonitorPageProps> = ({
       timer = setInterval(() => {
         if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
         void refreshLogs();
-      }, 10000);
+      }, 20000);
     }
 
     return () => {

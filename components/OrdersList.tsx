@@ -1,6 +1,12 @@
 import React, { useState, useMemo, useEffect, useRef } from "react";
 import { parseSafeDate } from "../utils/dateUtils";
 import { isOrderDeliveredStatus, isOrderPosOrPrepaid } from "../utils/codReconciliation";
+import {
+  applyShippingPointsDeltaToSettings,
+  canRefundShippingPointsOnCancel,
+  getEffectivePrepaidShippingPoints,
+  isShippingPointsPaidOrder
+} from "../utils/shippingPointsWallet";
 import { useNavigate, useLocation, useParams } from "react-router-dom";
 import {
   Plus,
@@ -131,6 +137,7 @@ import {
   isAllInclusiveSheetOrder,
   getBostaSheetActualCarrierFee,
 } from "../utils/financials";
+import { findBostaOutOfCoverageMatches, isBostaCarrierName } from "../utils/bostaOutOfCoverage";
 import { generateOrdersReportHTML } from "../utils/reportGenerator";
 import { triggerWebhooks } from "../utils/webhook";
 import { isConfirmItEnabled, maskConfirmItTarget, buildConfirmItOrderPayload } from "../utils/confirmit";
@@ -138,6 +145,7 @@ import { recordWebhookDeliveryLog } from "../services/webhookDispatcherService";
 import { printHTMLDirectly, printPdfBlob } from "../utils/printHelper";
 import { exportHTMLToPDF } from "../utils/pdfHelper";
 import { OrderDetailsModal } from "./OrderDetailsModal";
+import { getOrderLifecycleBadgeMeta } from "../utils/orderOperations360";
 import { OrderSlideOverDrawer } from "./OrderSlideOverDrawer";
 import { OrderWhatsAppChatModal } from "./OrderWhatsAppChatModal";
 import { ConfirmationModal } from "./ConfirmationModal";
@@ -416,6 +424,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
   const [showSummaryModal, setShowSummaryModal] = useState<Order | null>(null);
   const [showDetailsModal, setShowDetailsModal] = useState<Order | null>(null);
+  const [detailsInitialTab, setDetailsInitialTab] = useState<'details' | 'financials' | 'tracking' | 'operations'>('details');
   const [quickViewOrder, setQuickViewOrder] = useState<Order | null>(null);
   const [showBulkSettlementModal, setShowBulkSettlementModal] = useState(false);
 
@@ -980,6 +989,30 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       return;
     }
 
+    if (carrierName === 'بوسطة') {
+      const bostaMatches = findBostaOutOfCoverageMatches(
+        {
+          governorate: order.governorate,
+          city: order.city,
+          shippingArea: order.shippingArea,
+          customerAddress: order.customerAddress,
+        },
+        settings?.bostaConfig
+      );
+      if (bostaMatches.length > 0) {
+        const proceed = await inAppConfirm(
+          `⚠️ منطقة هذا الطلب (${bostaMatches[0].item.governorate} · ${bostaMatches[0].item.fullName}) مسجلة حالياً ضمن قائمة المناطق «خارج تغطية بوسطة».\n\nهل تريد المتابعة وإرسال الشحنة لبوسطة على أي حال؟`,
+          {
+            title: 'تنبيه: منطقة خارج تغطية بوسطة',
+            type: 'warning',
+            confirmText: 'متابعة الإرسال لبوسطة',
+            cancelText: 'إلغاء وتعديل الشركة',
+          }
+        );
+        if (!proceed) return;
+      }
+    }
+
     setIsBostaLoading(order.id);
     try {
       const orderToSend = preferredCarrier && order.shippingCompany !== carrierName
@@ -1455,11 +1488,25 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   const handleBulkSendOrdersToBosta = async (selectedOrderIds: string[]) => {
     if (!selectedOrderIds.length) return;
     const targets = orders.filter((o) => selectedOrderIds.includes(o.id));
+    const outOfCoverageTargets = targets.filter((o) =>
+      findBostaOutOfCoverageMatches(
+        {
+          governorate: o.governorate,
+          city: o.city,
+          shippingArea: o.shippingArea,
+          customerAddress: o.customerAddress,
+        },
+        settings?.bostaConfig
+      ).length > 0
+    );
+    const coverageWarningNote = outOfCoverageTargets.length > 0
+      ? `\n\n⚠️ تنبيه بوسطة: يوجد عدد (${outOfCoverageTargets.length}) طلب ضمن مناطق مسجلة خارج تغطية بوسطة (#${outOfCoverageTargets.slice(0, 5).map((o) => o.orderNumber || o.id).join('، #')}).`
+      : '';
     const ok = await inAppConfirm(
-      `هل أنت متأكد من إرسال ${targets.length} طلب إلى بوسطة وتوليد بوالص الشحن الرسمية وتغيير حالتها إلى "تم الإرسال" تلقائياً الآن؟`,
+      `هل أنت متأكد من إرسال ${targets.length} طلب إلى بوسطة وتوليد بوالص الشحن الرسمية وتغيير حالتها إلى "تم الإرسال" تلقائياً الآن؟${coverageWarningNote}`,
       {
-        title: 'إرسال شحنات جماعية لبوسطة',
-        type: 'question',
+        title: outOfCoverageTargets.length > 0 ? 'تنبيه تغطية وإرسال لبوسطة' : 'إرسال شحنات جماعية لبوسطة',
+        type: outOfCoverageTargets.length > 0 ? 'warning' : 'question',
         confirmText: 'نعم، إرسال وتغيير الحالة',
         cancelText: 'إلغاء',
       }
@@ -1868,7 +1915,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           ? calculateInsuranceFee(o, insuranceRate, settings)
           : 0;
       const isBostaSheetImport = o.platform === "bosta_sheet_import";
-      const isAllInclusiveSheet = isBostaSheetImport && o.sheetFeeBillingMode !== "store_company_fees";
+      const isAllInclusiveSheet = isAllInclusiveSheetOrder(o);
       const inspectionFee =
         !isPosOrder && (o.includeInspectionFee ?? !isAllInclusiveSheet)
           ? useCustom
@@ -2695,111 +2742,130 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   const processFinancialsForStatusChange = (
     orderToUpdate: Order,
     newStatus: OrderStatus,
+    previousStatusOverride?: OrderStatus,
   ): { updatedOrderData: Order; newTransactions: Transaction[] } => {
     let updatedOrderData = { ...orderToUpdate, status: newStatus };
     const newTransactions: Transaction[] = [];
     const compFees = getCompanySpecificFees(settings, orderToUpdate.shippingCompany);
     const useCustom = compFees?.useCustomFees ?? false;
     const companyInspectionFee = getEffectiveInspectionFee(orderToUpdate, settings);
+    const isPrepaidPoints = isShippingPointsPaidOrder(orderToUpdate);
+    const prevStatusForCancelCheck = previousStatusOverride || orderToUpdate.status;
+    const isCancelledBeforeDispatchPointsRefund =
+      newStatus === "ملغي" && canRefundShippingPointsOnCancel(prevStatusForCancelCheck, orderToUpdate);
 
     if (
       newStatus === "تم_الارسال" &&
       !updatedOrderData.shippingAndInsuranceDeducted
     ) {
-      const manualShippingFee = (orderToUpdate.isManualShippingOverride && orderToUpdate.shippingFee !== undefined) ? orderToUpdate.shippingFee : null;
-      const standardShippingFee = manualShippingFee !== null ? manualShippingFee : getStandardShippingFee(
-        orderToUpdate,
-        settings,
-      );
-      newTransactions.push({
-        id: `ship_${orderToUpdate.id}`,
-        type: "سحب",
-        amount: standardShippingFee,
-        date: new Date().toISOString(),
-        note: `مصاريف شحن أوردر #${orderToUpdate.orderNumber}`,
-        category: "shipping",
-        status: "completed",
-        orderId: orderToUpdate.id,
-        orderNumber: orderToUpdate.orderNumber,
-      });
-
-      const insuranceRate = getEffectiveInsuranceRate(orderToUpdate, settings);
-      let insuranceFee = 0;
-      if (orderToUpdate.isInsured && insuranceRate > 0) {
-        insuranceFee = calculateInsuranceFee(
+      if (isPrepaidPoints) {
+        // Shipping & carrier fees already paid upfront from Shipping Points Wallet
+        updatedOrderData.shippingAndInsuranceDeducted = true;
+        if (orderToUpdate.includeInspectionFee && companyInspectionFee > 0) {
+          updatedOrderData.inspectionFeeDeducted = true;
+        }
+      } else {
+        const manualShippingFee = (orderToUpdate.isManualShippingOverride && orderToUpdate.shippingFee !== undefined) ? orderToUpdate.shippingFee : null;
+        const standardShippingFee = manualShippingFee !== null ? manualShippingFee : getStandardShippingFee(
           orderToUpdate,
-          insuranceRate,
           settings,
         );
         newTransactions.push({
-          id: `insure_${orderToUpdate.id}`,
+          id: `ship_${orderToUpdate.id}`,
           type: "سحب",
-          amount: insuranceFee,
+          amount: standardShippingFee,
           date: new Date().toISOString(),
-          note: `خصم رسوم تأمين أوردر #${orderToUpdate.orderNumber}`,
-          category: "insurance",
+          note: `مصاريف شحن أوردر #${orderToUpdate.orderNumber}`,
+          category: "shipping",
           status: "completed",
           orderId: orderToUpdate.id,
           orderNumber: orderToUpdate.orderNumber,
         });
-      }
 
-      const bostaVatAmount = calculateBostaVat(
-        orderToUpdate,
-        insuranceFee,
-        settings,
-      );
-      if (bostaVatAmount > 0) {
-        const companySpecificVat = useCustom
-          ? (compFees?.shippingVatRate ??
-            (isBosta(orderToUpdate.shippingCompany) ? 0.14 : 0))
-          : (settings?.enableGlobalFinancials
-              ? (settings?.shippingVatRate ?? (isBosta(orderToUpdate.shippingCompany) ? 0.14 : 0))
-              : 0);
-        const vatPercentageText = `${(companySpecificVat * 100).toFixed(0)}%`;
-        newTransactions.push({
-          id: `vat_${orderToUpdate.id}`,
-          type: "سحب",
-          amount: bostaVatAmount,
-          date: new Date().toISOString(),
-          note: `خصم ضريبة القيمة المضافة لطلب شحن (${vatPercentageText}) #${orderToUpdate.orderNumber}`,
-          category: "vat",
-          status: "completed",
-          orderId: orderToUpdate.id,
-          orderNumber: orderToUpdate.orderNumber,
-        });
-      }
+        const insuranceRate = getEffectiveInsuranceRate(orderToUpdate, settings);
+        let insuranceFee = 0;
+        if (orderToUpdate.isInsured && insuranceRate > 0) {
+          insuranceFee = calculateInsuranceFee(
+            orderToUpdate,
+            insuranceRate,
+            settings,
+          );
+          newTransactions.push({
+            id: `insure_${orderToUpdate.id}`,
+            type: "سحب",
+            amount: insuranceFee,
+            date: new Date().toISOString(),
+            note: `خصم رسوم تأمين أوردر #${orderToUpdate.orderNumber}`,
+            category: "insurance",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+        }
 
-      if (
-        orderToUpdate.includeInspectionFee &&
-        companyInspectionFee > 0 &&
-        !updatedOrderData.inspectionFeeDeducted &&
-        !newTransactions.some(
-          (tx) => tx.category === "inspection" && tx.orderId === orderToUpdate.id
-        )
-      ) {
-        newTransactions.push({
-          id: `insp_expense_${orderToUpdate.id}`,
-          type: "سحب",
-          amount: companyInspectionFee,
-          date: new Date().toISOString(),
-          note: `خصم رسوم معاينة أوردر #${orderToUpdate.orderNumber}`,
-          category: "inspection",
-          status: "completed",
-          orderId: orderToUpdate.id,
-          orderNumber: orderToUpdate.orderNumber,
-        });
-        updatedOrderData.inspectionFeeDeducted = true;
-      }
+        const bostaVatAmount = calculateBostaVat(
+          orderToUpdate,
+          insuranceFee,
+          settings,
+        );
+        if (bostaVatAmount > 0) {
+          const companySpecificVat = useCustom
+            ? (compFees?.shippingVatRate ??
+              (isBosta(orderToUpdate.shippingCompany) ? 0.14 : 0))
+            : (settings?.enableGlobalFinancials
+                ? (settings?.shippingVatRate ?? (isBosta(orderToUpdate.shippingCompany) ? 0.14 : 0))
+                : 0);
+          const vatPercentageText = `${(companySpecificVat * 100).toFixed(0)}%`;
+          newTransactions.push({
+            id: `vat_${orderToUpdate.id}`,
+            type: "سحب",
+            amount: bostaVatAmount,
+            date: new Date().toISOString(),
+            note: `خصم ضريبة القيمة المضافة لطلب شحن (${vatPercentageText}) #${orderToUpdate.orderNumber}`,
+            category: "vat",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+        }
 
-      updatedOrderData.shippingAndInsuranceDeducted = true;
+        if (
+          orderToUpdate.includeInspectionFee &&
+          companyInspectionFee > 0 &&
+          !updatedOrderData.inspectionFeeDeducted &&
+          !newTransactions.some(
+            (tx) => tx.category === "inspection" && tx.orderId === orderToUpdate.id
+          )
+        ) {
+          newTransactions.push({
+            id: `insp_expense_${orderToUpdate.id}`,
+            type: "سحب",
+            amount: companyInspectionFee,
+            date: new Date().toISOString(),
+            note: `خصم رسوم معاينة أوردر #${orderToUpdate.orderNumber}`,
+            category: "inspection",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+          updatedOrderData.inspectionFeeDeducted = true;
+        }
+
+        updatedOrderData.shippingAndInsuranceDeducted = true;
+      }
     }
 
     if (newStatus === "ملغي") {
-      updatedOrderData.shippingAndInsuranceDeducted = true;
+      if (isCancelledBeforeDispatchPointsRefund) {
+        updatedOrderData.shippingAndInsuranceDeducted = false;
+        updatedOrderData.inspectionFeeDeducted = false;
+      } else {
+        updatedOrderData.shippingAndInsuranceDeducted = true;
+      }
     }
 
     if (
+      !isCancelledBeforeDispatchPointsRefund &&
       (newStatus === "مرتجع" || newStatus === "فشل_التوصيل" || (newStatus === "ملغي" && updatedOrderData.shippingAndInsuranceDeducted)) &&
       !updatedOrderData.returnFeeDeducted
     ) {
@@ -2893,6 +2959,21 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         orderNumber: orderToUpdate.orderNumber,
       });
 
+      if (Number(orderToUpdate.shippingOverageDeducted || 0) > 0) {
+        newTransactions.push({
+          id: `revert_ship_diff_${orderToUpdate.id}`,
+          type: "إيداع",
+          amount: Number(orderToUpdate.shippingOverageDeducted),
+          date: new Date().toISOString(),
+          note: `إعادة خصم فرق وزن/حجم شركة الشحن أوردر #${orderToUpdate.orderNumber} (تغيير الحالة)`,
+          category: "shipping",
+          status: "completed",
+          orderId: orderToUpdate.id,
+          orderNumber: orderToUpdate.orderNumber,
+        });
+        updatedOrderData.shippingOverageDeducted = undefined;
+      }
+
       updatedOrderData.collectionProcessed = false;
       updatedOrderData.paymentStatus = "بانتظار الدفع";
     }
@@ -2907,7 +2988,8 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     ];
     if (
       orderToUpdate.shippingAndInsuranceDeducted &&
-      preShippingStatuses.includes(newStatus)
+      preShippingStatuses.includes(newStatus) &&
+      !isPrepaidPoints
     ) {
       // 1. Revert shipping fee
       newTransactions.push({
@@ -3052,6 +3134,24 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           date: new Date().toISOString(),
           note: `رصيد من الدفع عند الاستلام أوردر #${orderToUpdate.orderNumber}${advancePayment > 0 ? ` (بعد خصم عربون ${advancePayment} ج.م)` : ""}`,
           category: "collection",
+          status: "completed",
+          orderId: orderToUpdate.id,
+          orderNumber: orderToUpdate.orderNumber,
+        });
+      }
+
+      const overageAmt =
+        isPrepaidPoints && !orderToUpdate.shippingPointsRefundedAt
+          ? Math.max(0, Number(orderToUpdate.shippingOverageDeducted || 0))
+          : 0;
+      if (overageAmt > 0) {
+        newTransactions.push({
+          id: `ship_diff_${orderToUpdate.id}`,
+          type: "سحب",
+          amount: overageAmt,
+          date: new Date().toISOString(),
+          note: `خصم فرق وزن/حجم شركة الشحن عن الشحن المقدم أوردر #${orderToUpdate.orderNumber}`,
+          category: "shipping",
           status: "completed",
           orderId: orderToUpdate.id,
           orderNumber: orderToUpdate.orderNumber,
@@ -3373,6 +3473,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         : {}),
     };
 
+    const shouldRefundPoints =
+      newStatus === "ملغي" && canRefundShippingPointsOnCancel(orderToUpdate.status, orderToUpdate);
+    const refundPointsAmount = shouldRefundPoints ? getEffectivePrepaidShippingPoints(orderToUpdate) : 0;
+
     // 1. Sync Inventory
     const { updatedProducts, stockDeducted } = updateInventoryForOrder(
       orderWithFlexShip,
@@ -3389,12 +3493,26 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       if (isReturnStatus) {
         nextSettings = { ...nextSettings, merchantSettlements: cancelUnpaidOrderSettlements(nextSettings.merchantSettlements || [], orderToUpdate.id) };
       }
+      if (shouldRefundPoints && refundPointsAmount > 0) {
+        nextSettings = applyShippingPointsDeltaToSettings({
+          settings: nextSettings,
+          storeId: activeStore?.id,
+          deltaPoints: refundPointsAmount,
+          type: 'order_refund',
+          orderId: orderToUpdate.id,
+          orderNumber: orderToUpdate.orderNumber,
+          txId: `SPT-REF-${orderToUpdate.id}`,
+          titleAr: `استرداد مصاريف الشحن المقدم لإلغاء أوردر #${orderToUpdate.orderNumber} قبل الإرسال`,
+          notes: `تم إلغاء الطلب قبل إنشاء البوليصة أو التسليم للناقل`,
+          performedBy: currentUser?.fullName || currentUser?.name || 'النظام'
+        }).nextSettings;
+      }
       return nextSettings;
     });
 
     // 2. Update State
     const { updatedOrderData: financialUpdatedOrder, newTransactions } =
-      processFinancialsForStatusChange(orderWithFlexShip, newStatus);
+      processFinancialsForStatusChange(orderWithFlexShip, newStatus, orderToUpdate.status);
 
     const nowIso = new Date().toISOString();
     const updatedOrderData = { 
@@ -3402,8 +3520,18 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       stockDeducted,
       status: newStatus,
       updatedAt: nowIso,
-      statusUpdatedAt: nowIso 
+      statusUpdatedAt: nowIso,
+      ...(shouldRefundPoints && refundPointsAmount > 0
+        ? {
+            shippingPointsRefundedAt: nowIso,
+            shippingAndInsuranceDeducted: false,
+            inspectionFeeDeducted: false
+          }
+        : {})
     };
+    if (shouldRefundPoints && refundPointsAmount > 0) {
+      inAppToast(`تم استرداد ${refundPointsAmount.toLocaleString()} ج.م إلى محفظة الشحن المقدم.`, 'info');
+    }
 
     // 2.1 Return handling: cancel unpaid rows, then reverse each explicitly identified merchant separately.
     const wasDeliveredOrSettled = ["تم_توصيلها", "تم_التوصيل", "تم_التحصيل", "تم_الاستبدال", "مدفوعة"].includes(orderToUpdate.status) || orderToUpdate.settlementStatus === 'settled';
@@ -3475,15 +3603,32 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
     if (newTransactions.length > 0) {
       setWallet((prev) => {
+        const existingTxs = prev.transactions || [];
+        const existingIds = new Set(existingTxs.map((t) => t.id));
+        const reversedIds = new Set(
+          existingTxs
+            .filter((t) => t.id?.startsWith("revert_"))
+            .map((t) => t.id.replace(/^revert_/, ""))
+        );
+        const filteredNew = newTransactions.filter((t) => {
+          if (!existingIds.has(t.id)) {
+            existingIds.add(t.id);
+            return true;
+          }
+          // Allow re-posting only if it's a reversal or a previously reverted order action
+          if (t.id.startsWith("revert_")) return false;
+          const baseKey = t.id.replace(/^(ship_diff_|insp_expense_|collect_heal_|flexship_company_|ship_|insure_|vat_|collect_|cod_|return_|flexship_)/, "");
+          return reversedIds.has(baseKey) || reversedIds.has(`${t.id.split("_")[0]}_${baseKey}`);
+        });
         let newBalance = prev.balance || 0;
-        newTransactions.forEach((t) => {
+        filteredNew.forEach((t) => {
           if (t.type === "إيداع") newBalance += t.amount;
           else if (t.type === "سحب") newBalance -= t.amount;
         });
         return {
           ...prev,
           balance: newBalance,
-          transactions: [...newTransactions, ...prev.transactions],
+          transactions: [...filteredNew, ...existingTxs],
         };
       });
     }
@@ -3744,7 +3889,8 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       });
     }
 
-    const codFee = calculateCodFee(order, settings);
+    const isPrepaidShipping = isShippingPointsPaidOrder(order) && !order.shippingPointsRefundedAt;
+    const codFee = !isPrepaidShipping ? calculateCodFee(order, settings) : 0;
     if (codFee > 0) {
       newTransactions.push({
         id: `cod_${order.id}`,
@@ -3753,6 +3899,20 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         date: new Date().toISOString(),
         note: `خصم رسوم COD أوردر #${order.orderNumber}`,
         category: "cod",
+        status: "completed",
+        orderId: order.id,
+        orderNumber: order.orderNumber,
+      });
+    }
+    const overageAmt = isPrepaidShipping ? Math.max(0, Number(order.shippingOverageDeducted || 0)) : 0;
+    if (overageAmt > 0) {
+      newTransactions.push({
+        id: `ship_diff_${order.id}`,
+        type: "سحب",
+        amount: overageAmt,
+        date: new Date().toISOString(),
+        note: `خصم فرق وزن/حجم شركة الشحن عن الشحن المقدم أوردر #${order.orderNumber}`,
+        category: "shipping",
         status: "completed",
         orderId: order.id,
         orderNumber: order.orderNumber,
@@ -3768,15 +3928,23 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     };
 
     setWallet((prev) => {
+      const existingTxs = prev.transactions || [];
+      const existingIds = new Set(existingTxs.map((t) => t.id));
+      const filteredNew = newTransactions.filter((t) => {
+        if (existingIds.has(t.id)) return false;
+        if (t.id === `collect_${order.id}` && existingIds.has(`collect_heal_${order.id}`)) return false;
+        existingIds.add(t.id);
+        return true;
+      });
       let newBalance = prev.balance || 0;
-      newTransactions.forEach((t) => {
+      filteredNew.forEach((t) => {
         if (t.type === "إيداع") newBalance += t.amount;
         else if (t.type === "سحب") newBalance -= t.amount;
       });
       return {
         ...prev,
         balance: newBalance,
-        transactions: [...newTransactions, ...prev.transactions],
+        transactions: [...filteredNew, ...existingTxs],
       };
     });
     setOrders((prevOrders) =>
@@ -4338,9 +4506,15 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       confirmText: "تأكيد التغيير",
       onConfirm: () => {
         const allNewTransactions: Transaction[] = [];
+        const pointsRefunds: Array<{ orderId: string; orderNumber: string; points: number }> = [];
+        const bulkNowIso = new Date().toISOString();
         let currentProducts = [...settings.products];
         const updatedOrders = orders.map((o) => {
           if (editableIds.has(o.id)) {
+            const canRefundOrderPoints =
+              newStatus === "ملغي" && canRefundShippingPointsOnCancel(o.status, o);
+            const refundPts = canRefundOrderPoints ? getEffectivePrepaidShippingPoints(o) : 0;
+
             // 1. Inventory Sync
             const { updatedProducts: nextProducts, stockDeducted } =
               updateInventoryForOrder(
@@ -4362,7 +4536,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
               id: `log_bulk_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`,
               action: "تغيير الحالة (جماعي)",
               details: `تم تغيير حالة الطلب من ${o.status.replace(/_/g, " ")} إلى ${newStatus.replace(/_/g, " ")} خلال عملية تحديث جماعية`,
-              timestamp: new Date().toISOString(),
+              timestamp: bulkNowIso,
               userEmail: currentUser?.email || "موظف",
             };
             orderToUpdate.auditLogs = [...(o.auditLogs || []), newLog];
@@ -4372,8 +4546,18 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
               processFinancialsForStatusChange(
                 orderToUpdate,
                 newStatus as OrderStatus,
+                o.status,
               );
             orderToUpdate = updatedOrderData;
+            if (canRefundOrderPoints && refundPts > 0) {
+              orderToUpdate = {
+                ...orderToUpdate,
+                shippingPointsRefundedAt: bulkNowIso,
+                shippingAndInsuranceDeducted: false,
+                inspectionFeeDeducted: false
+              };
+              pointsRefunds.push({ orderId: o.id, orderNumber: o.orderNumber, points: refundPts });
+            }
             allNewTransactions.push(...newTransactions);
 
             return orderToUpdate;
@@ -4403,9 +4587,27 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
               nextSettings = processEmployeeCommission(o, o.status, newStatus as OrderStatus, nextSettings);
             }
           });
+          pointsRefunds.forEach(ref => {
+            nextSettings = applyShippingPointsDeltaToSettings({
+              settings: nextSettings,
+              storeId: activeStore?.id,
+              deltaPoints: ref.points,
+              type: 'order_refund',
+              orderId: ref.orderId,
+              orderNumber: ref.orderNumber,
+              txId: `SPT-REF-${ref.orderId}`,
+              titleAr: `استرداد مصاريف الشحن المقدم لإلغاء أوردر #${ref.orderNumber} قبل الإرسال`,
+              notes: 'إلغاء جماعي قبل إنشاء البوليصة أو التسليم للناقل',
+              performedBy: currentUser?.fullName || currentUser?.name || 'النظام'
+            }).nextSettings;
+          });
           return nextSettings;
         });
         setOrders(updatedOrders);
+        if (pointsRefunds.length > 0) {
+          const totalRefunded = pointsRefunds.reduce((s, r) => s + r.points, 0);
+          inAppToast(`تم استرداد ${totalRefunded.toLocaleString()} ج.م إلى محفظة الشحن المقدم لعدد ${pointsRefunds.length} طلب.`, 'info');
+        }
 
         setSelectedOrders([]);
         if (selectElement) selectElement.value = "default";
@@ -4444,7 +4646,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       const compFees = settings?.companySpecificFees?.[o.shippingCompany];
       const useCustom = compFees?.useCustomFees ?? false;
       const isBostaSheetImport = o.platform === 'bosta_sheet_import';
-      const isAllInclusiveSheet = isBostaSheetImport && o.sheetFeeBillingMode !== 'store_company_fees';
+      const isAllInclusiveSheet = isAllInclusiveSheetOrder(o);
       const inspectionFeeParams = !isPosOrder && (o.includeInspectionFee ?? !isAllInclusiveSheet) ? (useCustom ? (compFees?.inspectionFee ?? 0) : (settings?.enableInspection ? settings.inspectionFee : 0)) : 0;
       const computedTotal = (Number(o.productPrice) || 0) + (Number(o.shippingFee) || 0) - (Number(o.discount) || 0) - (Number(o.advancePayment) || 0) + inspectionFeeParams;
       const amountToCollect = o.totalAmountOverride != null ? Math.max(0, Math.round(Number(o.totalAmountOverride))) : computedTotal;
@@ -6296,6 +6498,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                     onShowAudit={() => setShowAuditLog(order)}
                     onShowAssignment={() => setShowAssignment(order)}
                     onShowDetails={() => setQuickViewOrder(order)}
+                    onShowOperations360={() => {
+                      setDetailsInitialTab('operations');
+                      setShowDetailsModal(order);
+                    }}
                     onSendWhatsAppAPI={(templateId) => handleSendWhatsAppAPI(order, templateId)}
                     onToggleFlexShipPaid={() =>
                       handleToggleFlexShipPaid(order.id)
@@ -6394,6 +6600,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           orders={filteredOrders}
           onStatusChange={updateOrderStatus}
           onEdit={handleEditOrder}
+          onShowOperations360={(ord) => {
+            setDetailsInitialTab('operations');
+            setShowDetailsModal(ord);
+          }}
           settings={settings}
           treasury={treasury}
         />
@@ -6853,8 +7063,13 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         <OrderDetailsModal
           order={showDetailsModal}
           settings={settings}
+          treasury={treasury}
           allOrders={orders}
-          onClose={() => setShowDetailsModal(null)}
+          initialTab={detailsInitialTab}
+          onClose={() => {
+            setShowDetailsModal(null);
+            setDetailsInitialTab('details');
+          }}
           onSendWhatsAppAPI={(templateId) => handleSendWhatsAppAPI(showDetailsModal, templateId)}
           onAddTransaction={(type, amount, note, category) => {
             const newTx: Transaction = {
@@ -7444,7 +7659,7 @@ const OrderCard = ({
       ? calculateInsuranceFee(order, insuranceRate, settings)
       : 0;
   const isBostaSheetImport = order.platform === "bosta_sheet_import";
-  const isAllInclusiveSheet = isBostaSheetImport && order.sheetFeeBillingMode !== "store_company_fees";
+  const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
   const inspectionFeeAmount =
     !isPosOrder && (order.includeInspectionFee ?? !isAllInclusiveSheet)
       ? useCustom
@@ -8277,9 +8492,7 @@ const ProfitBreakdown: React.FC<{
 
   const calcResult = calculateOrderProfitLoss(order, settings);
 
-  const netProfit = isReturnedOrFailed
-    ? flexPaidAmount - carrierCost - flexCompanyFeePaid
-    : calcResult.net;
+  const netProfit = calcResult.net;
 
   const profitLabel = isReturnedOrFailed
     ? netProfit >= 0
@@ -9145,6 +9358,7 @@ const OrderRow = ({
   onShowAudit,
   onShowAssignment,
   onShowDetails,
+  onShowOperations360,
   onSendWhatsAppAPI,
   onToggleFlexShipPaid,
   whatsappLink,
@@ -9182,6 +9396,7 @@ const OrderRow = ({
   onShowAudit: () => void;
   onShowAssignment: () => void;
   onShowDetails: () => void;
+  onShowOperations360?: () => void;
   onSendWhatsAppAPI: (templateId: string) => void;
   onToggleFlexShipPaid?: () => void;
   whatsappLink: string;
@@ -9742,6 +9957,22 @@ const OrderRow = ({
                   <span className="text-[9px] font-black">ضريبة: {safeTax.toLocaleString()} ج.م</span>
                 </div>
               )}
+              {isShippingPointsPaidOrder(order) && !order.shippingPointsRefundedAt && (
+                <div className="flex items-center gap-1 px-2 py-0.5 mt-1 bg-indigo-50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 rounded-md border border-indigo-200/70 dark:border-indigo-800/40 w-max ml-auto text-[9px] font-black">
+                  <Sparkles size={10} />
+                  <span>
+                    شحن مسدد مقدماً (-{getEffectivePrepaidShippingPoints(order).toLocaleString()} ج.م)
+                    {Number(order.shippingOverageDeducted || 0) > 0
+                      ? ` · فرق وزن/حجم -${Number(order.shippingOverageDeducted).toLocaleString()} ج.م`
+                      : ''}
+                  </span>
+                </div>
+              )}
+              {isShippingPointsPaidOrder(order) && Boolean(order.shippingPointsRefundedAt) && (
+                <div className="flex items-center gap-1 px-2 py-0.5 mt-1 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 rounded-md border border-emerald-200/70 dark:border-emerald-800/40 w-max ml-auto text-[9px] font-black">
+                  <span>مسترد لمحفظة الشحن المقدم</span>
+                </div>
+              )}
               {safeAdvance > 0 && !(isPosOrder && displayTotal === 0) && (
                 <div className="flex flex-col items-end gap-0.5 px-2 py-1 mt-1 bg-teal-50 dark:bg-teal-900/20 text-teal-700 dark:text-teal-300 rounded-lg border border-teal-200/50 dark:border-teal-800/40 w-max ml-auto text-[9px]">
                   <div className="flex items-center gap-1 font-black">
@@ -10026,24 +10257,52 @@ const OrderRow = ({
               "جاري_الاسترجاع",
             ].includes(order.status);
 
-            if (isUncollectedStatus) {
-              return (
-                <span className="px-3 py-1.5 rounded-full text-[9px] font-black uppercase tracking-wider text-center inline-block cursor-default transition-all duration-300 shadow-xs border bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800/80 dark:text-slate-400 dark:border-slate-700/80">
-                  بدون تحصيل
-                </span>
-              );
-            }
+            const codOps = order.codOperations;
+            const codMeta = codOps ? getOrderLifecycleBadgeMeta(codOps.lifecycleStage) : null;
+            const codToneClass =
+              codMeta?.tone === 'emerald'
+                ? 'text-emerald-700 dark:text-emerald-400 hover:underline'
+                : codMeta?.tone === 'rose'
+                ? 'text-rose-600 dark:text-rose-400 hover:underline'
+                : codMeta?.tone === 'indigo'
+                ? 'text-indigo-600 dark:text-indigo-400 hover:underline'
+                : codMeta?.tone === 'amber'
+                ? 'text-amber-700 dark:text-amber-400 hover:underline'
+                : 'text-slate-500 dark:text-slate-400 hover:underline';
 
             return (
-              <span
-                className={`px-3 py-1.5 rounded-full text-[9px] font-black uppercase tracking-wider text-center inline-block cursor-default transition-all duration-300 shadow-xs border ${
-                  order.paymentStatus === "مدفوع"
-                    ? "bg-emerald-50 text-emerald-600 border-emerald-100 dark:bg-emerald-500/10 dark:text-emerald-400 dark:border-emerald-500/20"
-                    : "bg-rose-50 text-rose-600 border-rose-100 dark:bg-rose-500/10 dark:text-rose-400 dark:border-rose-500/20"
-                }`}
-              >
-                {order.paymentStatus === "مدفوع" ? "مدفوع" : "غير مدفوع"}
-              </span>
+              <div className="flex flex-col items-center gap-1">
+                {isUncollectedStatus ? (
+                  <span className="px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-wider text-center inline-block cursor-default transition-all duration-300 shadow-xs border bg-slate-100 text-slate-600 border-slate-200 dark:bg-slate-800/80 dark:text-slate-400 dark:border-slate-700/80">
+                    بدون تحصيل
+                  </span>
+                ) : (
+                  <span
+                    className={`px-3 py-1 rounded-full text-[9px] font-black uppercase tracking-wider text-center inline-block cursor-default transition-all duration-300 shadow-xs border ${
+                      order.paymentStatus === "مدفوع"
+                        ? "bg-emerald-50 text-emerald-600 border-emerald-100 dark:bg-emerald-500/10 dark:text-emerald-400 dark:border-emerald-500/20"
+                        : "bg-rose-50 text-rose-600 border-rose-100 dark:bg-rose-500/10 dark:text-rose-400 dark:border-rose-500/20"
+                    }`}
+                  >
+                    {order.paymentStatus === "مدفوع" ? "مدفوع" : "غير مدفوع"}
+                  </span>
+                )}
+                {codOps && codMeta && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (onShowOperations360) onShowOperations360();
+                      else onShowDetails();
+                    }}
+                    className={`text-[10px] font-bold whitespace-nowrap cursor-pointer ${codToneClass}`}
+                    title={`${codMeta.label}${codOps.cashoutId ? ` · دفعة ${codOps.cashoutId}` : ''} — اضغط لعرض سجل العمليات 360°`}
+                  >
+                    {codMeta.shortLabel}
+                    {codOps.cashoutId ? ` · ${codOps.cashoutId}` : ''}
+                  </button>
+                )}
+              </div>
             );
           })()}
         </td>
@@ -10617,9 +10876,10 @@ const KanbanView: React.FC<{
   orders: Order[];
   onStatusChange: (id: string, newStatus: OrderStatus) => void;
   onEdit: (order: Order) => void;
+  onShowOperations360?: (order: Order) => void;
   settings: Settings;
   treasury?: any;
-}> = ({ orders, onStatusChange, onEdit, settings, treasury }) => {
+}> = ({ orders, onStatusChange, onEdit, onShowOperations360, settings, treasury }) => {
   const [activeStatusDropdown, setActiveStatusDropdown] = useState<string | null>(null);
   const [draggedOrderId, setDraggedOrderId] = useState<string | null>(null);
   const [dragOverColumn, setDragOverColumn] = useState<string | null>(null);
@@ -10778,6 +11038,27 @@ const KanbanView: React.FC<{
                           ⏳ معلق
                         </span>
                       )}
+                      {order.codOperations && (() => {
+                        const m = getOrderLifecycleBadgeMeta(order.codOperations.lifecycleStage);
+                        return (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onShowOperations360?.(order);
+                            }}
+                            className={`text-[9px] font-black px-2 py-0.5 rounded-md border cursor-pointer ${
+                              m.tone === 'emerald'
+                                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                                : m.tone === 'rose'
+                                ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'
+                                : 'bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 border-indigo-200 dark:border-indigo-800'
+                            }`}
+                          >
+                            {m.shortLabel}
+                          </button>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex gap-1">
@@ -12237,6 +12518,28 @@ const OrderModal: React.FC<OrderModalProps> = ({
                   </div>
                 </div>
               </div>
+              {(() => {
+                if (!isBostaCarrierName(orderData.shippingCompany)) return null;
+                const modalBostaMatch = findBostaOutOfCoverageMatches(
+                  {
+                    governorate: orderData.governorate,
+                    city: orderData.city,
+                    shippingArea: orderData.shippingArea,
+                    customerAddress: orderData.customerAddress,
+                  },
+                  settings?.bostaConfig
+                )[0];
+                if (!modalBostaMatch) return null;
+                return (
+                  <div className="mt-4 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 flex items-start gap-2.5 text-xs text-rose-800 dark:text-rose-200">
+                    <ShieldAlert size={18} className="shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                    <div>
+                      <p className="font-black">تنبيه بوسطة: المنطقة ({modalBostaMatch.item.governorate} · {modalBostaMatch.item.fullName}) مسجلة خارج التغطية</p>
+                      <p className="text-[11px] opacity-85 mt-0.5">هذا التنبيه خاص بشركة بوسطة فقط — يمكنك تغيير شركة الشحن أو تعديل حالة التغطية من بوابة بوسطة ← مناطق التغطية.</p>
+                    </div>
+                  </div>
+                );
+              })()}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-5 mt-6">
                 <div>
                   <label

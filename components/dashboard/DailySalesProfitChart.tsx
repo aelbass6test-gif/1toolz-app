@@ -25,7 +25,7 @@ import {
   CheckCircle2
 } from 'lucide-react';
 import { Order, Settings } from '../../types';
-import { calculateOrderProfitLoss, getOrderProductCost } from '../../utils/financials';
+import { calculateOrderProfitLoss, getOrderCollectionAmount, getLatestProductCost } from '../../utils/financials';
 
 interface DailySalesProfitChartProps {
   orders: Order[];
@@ -81,16 +81,6 @@ export const DailySalesProfitChart: React.FC<DailySalesProfitChartProps> = ({
       dayMap.set(item.dateKey, { sales: 0, profit: 0, ordersCount: 0, successfulCount: 0 });
     });
 
-    // Helper to calculate order revenue
-    const getOrderRevenue = (order: Order) => {
-      const safeProductPrice = Number(order.productPrice) || 0;
-      const safeShippingFee = Number(order.shippingFee) || 0;
-      const safeTax = Number(order.tax) || 0;
-      const safeDiscount = Number(order.discount) || 0;
-      const computedTotal = safeProductPrice + safeShippingFee + safeTax - safeDiscount;
-      return order.totalAmountOverride != null ? Math.max(0, Number(order.totalAmountOverride)) : computedTotal;
-    };
-
     // Aggregate Orders
     (orders || []).forEach(order => {
       if (!order.date) return;
@@ -106,25 +96,41 @@ export const DailySalesProfitChart: React.FC<DailySalesProfitChartProps> = ({
         const current = dayMap.get(key)!;
         current.ordersCount += 1;
 
-        const isCancelled = ['ملغي', 'مرفوض'].includes(order.status);
-        if (!isCancelled) {
-          const rev = getOrderRevenue(order);
-          current.sales += rev;
+        const isCancelledOrReturned = [
+          'ملغي',
+          'مرفوض',
+          'مرتجع',
+          'فشل_التوصيل',
+          'تمت_الاعادة_لشركة_الشحن'
+        ].includes(order.status);
 
-          const { profit, loss } = calculateOrderProfitLoss(order, settings);
-          current.profit += (profit - loss);
+        if (!isCancelledOrReturned) {
+          const rev = getOrderCollectionAmount(order, settings, 'revenue');
+          current.sales += rev;
 
           const isSuccessful = ['تم_التوصيل', 'تم_التحصيل', 'مدفوعة', 'تم_توصيلها'].includes(order.status);
           if (isSuccessful) {
             current.successfulCount += 1;
           }
         }
+
+        // Include profit and carrier/return losses across all settled & cancelled/returned orders
+        if (settings) {
+          const { profit, loss } = calculateOrderProfitLoss(order, settings);
+          current.profit += (profit - loss);
+        }
       }
     });
 
-    // Also include POS Sales if recorded in settings
+    // Also include POS Sales if recorded in settings (excluding ones already mirrored in orders)
+    const existingOrderKeys = new Set(
+      (orders || []).flatMap(o => [o.id, o.orderNumber]).filter(Boolean)
+    );
     (settings?.posSales || []).forEach(sale => {
       if (!sale.date) return;
+      if (existingOrderKeys.has(sale.id) || (sale.saleNumber && existingOrderKeys.has(sale.saleNumber))) {
+        return;
+      }
       const d = new Date(sale.date);
       if (isNaN(d.getTime())) return;
 
@@ -140,7 +146,8 @@ export const DailySalesProfitChart: React.FC<DailySalesProfitChartProps> = ({
 
         let posCost = 0;
         (sale.items || []).forEach(item => {
-          posCost += (item.cost || 0) * (item.quantity || 1);
+          const itemCost = (settings ? getLatestProductCost(item.productId, settings) : 0) || item.cost || 0;
+          posCost += itemCost * (item.quantity || 1);
         });
         current.profit += ((sale.totalAmount || 0) - posCost);
         current.successfulCount += 1;
@@ -155,6 +162,8 @@ export const DailySalesProfitChart: React.FC<DailySalesProfitChartProps> = ({
         name: item.label,
         dayName: item.dayName,
         fullDate: item.fullDate,
+        rawSales: stats.sales,
+        rawProfit: stats.profit,
         sales: Math.round(stats.sales),
         profit: Math.round(stats.profit),
         ordersCount: stats.ordersCount,
@@ -164,25 +173,27 @@ export const DailySalesProfitChart: React.FC<DailySalesProfitChartProps> = ({
     });
   }, [orders, settings, timeRange]);
 
-  // Aggregate Summary Metrics for the chosen period
+  // Aggregate Summary Metrics for the chosen period using exact floating-point totals
   const summary = useMemo(() => {
-    let totalSales = 0;
-    let totalProfit = 0;
+    let rawTotalSales = 0;
+    let rawTotalProfit = 0;
     let totalOrders = 0;
     let peakDay = { name: '', sales: 0, date: '' };
 
     dailyData.forEach(d => {
-      totalSales += d.sales;
-      totalProfit += d.profit;
+      rawTotalSales += d.rawSales;
+      rawTotalProfit += d.rawProfit;
       totalOrders += d.ordersCount;
       if (d.sales > peakDay.sales) {
         peakDay = { name: d.dayName, sales: d.sales, date: d.name };
       }
     });
 
-    const avgDailySales = dailyData.length > 0 ? Math.round(totalSales / dailyData.length) : 0;
-    const avgDailyProfit = dailyData.length > 0 ? Math.round(totalProfit / dailyData.length) : 0;
-    const overallMargin = totalSales > 0 ? Math.round((totalProfit / totalSales) * 1000) / 10 : 0;
+    const totalSales = Math.round(rawTotalSales);
+    const totalProfit = Math.round(rawTotalProfit);
+    const avgDailySales = dailyData.length > 0 ? Math.round(rawTotalSales / dailyData.length) : 0;
+    const avgDailyProfit = dailyData.length > 0 ? Math.round(rawTotalProfit / dailyData.length) : 0;
+    const overallMargin = rawTotalSales > 0 ? Math.round((rawTotalProfit / rawTotalSales) * 1000) / 10 : 0;
 
     return {
       totalSales,

@@ -6,7 +6,7 @@ import { Order, Settings, Wallet, User, CustomerProfile, Store, Treasury } from 
 import { Link } from 'react-router-dom';
 import { motion, Variants, Reorder } from 'framer-motion';
 import { generateDashboardSuggestions } from '../services/geminiService';
-import { calculateOrderProfitLoss, getOrderProductCost, getLatestProductCost, calculateInsuranceFee, calculateBostaVat, getStandardShippingFee, getVirtualOrderHandovers } from '../utils/financials';
+import { calculateOrderProfitLoss, getOrderProductCost, getLatestProductCost, getVirtualOrderHandovers, getOrderCollectionAmount as getSharedOrderCollectionAmount } from '../utils/financials';
 import { DashboardManager, DashboardWidget, WidgetWrapper } from './dashboard/DashboardWidgets';
 import { useInventoryVisibility } from '../utils/useInventoryVisibility';
 import { getStoreOwnedOrders } from '../utils/merchantProducts';
@@ -990,33 +990,8 @@ const Dashboard = ({ orders: allOrders, settings, wallet, treasury, currentUser,
       'فشل_التوصيل': 0, 'تمت_الاعادة_لشركة_الشحن': 0, 'ملغي': 0, 'مؤجل': 0, 'مجدول': 0
     };
 
-    const getOrderCollectionAmount = (order: Order, type: 'revenue' | 'cod' = 'revenue') => {
-      if (!settings) return 0;
-      const safeProductPrice = Number(order.productPrice) || 0;
-      const safeShippingFee = Number(order.shippingFee) || 0;
-      const safeTax = Number(order.tax) || 0;
-      const safeDiscount = Number(order.discount) || 0;
-      const safeAdvance = Number(order.advancePayment) || 0;
-      
-      const compFees = settings.companySpecificFees?.[order.shippingCompany];
-      const useCustom = compFees?.useCustomFees ?? false;
-      const isPosOrder = order.channel === 'pos' || order.shippingCompany === 'كاشير - بيع مباشر';
-      const insuranceRate = useCustom ? (compFees?.insuranceFeePercent ?? 0) : (settings.enableInsurance ? settings.insuranceFeePercent : 0);
-      const insuranceFee = (isPosOrder ? 0 : ((order.isInsured ?? true) ? calculateInsuranceFee(order, insuranceRate, settings) : 0));
-      const inspectionFee = !isPosOrder && (order.includeInspectionFee ?? true) ? (useCustom ? (compFees?.inspectionFee ?? 0) : (settings.enableInspection ? settings.inspectionFee : 0)) : 0;
-      
-      const safeCredit = Number(order.creditAmount) || 0;
-      const safeReturnCash = order.returnCashToCustomer && order.cashToReturnAmount ? Number(order.cashToReturnAmount) : 0;
-      
-      const computedCOD = safeProductPrice + safeShippingFee + safeTax - safeDiscount - safeAdvance + inspectionFee - safeCredit - safeReturnCash;
-      const codAmount = order.totalAmountOverride != null ? Math.max(0, Math.round(Number(order.totalAmountOverride))) : computedCOD;
-      const displayTotal = order.source === 'synced' && order.totalPrice != null ? Number(order.totalPrice) + inspectionFee : codAmount;
-
-      if (type === 'cod') return displayTotal;
-      
-      // Revenue should include the advance payment, credit, and return cash back to reflect the full order value
-      return displayTotal + (order.totalAmountOverride != null || order.source !== 'synced' ? (safeAdvance + safeCredit + safeReturnCash) : 0);
-    };
+    const getOrderCollectionAmount = (order: Order, type: 'revenue' | 'cod' = 'revenue') =>
+      getSharedOrderCollectionAmount(order, settings, type);
 
     (orders || []).forEach((o: Order) => {
       if (counts[o.status] !== undefined) counts[o.status]++;
@@ -1139,7 +1114,6 @@ const Dashboard = ({ orders: allOrders, settings, wallet, treasury, currentUser,
     // 💡 Pro KPI Calculations
     const totalOrdersCount = (orders || []).length;
     const deliveryRate = totalOrdersCount > 0 ? Math.round((successfulOrdersCount / totalOrdersCount) * 10000) / 100 : 0;
-    const aov = successfulOrdersCount > 0 ? Math.round(actualCollection / successfulOrdersCount) : 0;
     const cancellationRate = totalOrdersCount > 0 ? Math.round((cancelledCount / totalOrdersCount) * 10000) / 100 : 0;
     const returnRate = totalOrdersCount > 0 ? Math.round((returnedCount / totalOrdersCount) * 10000) / 100 : 0;
 
@@ -1246,6 +1220,7 @@ const Dashboard = ({ orders: allOrders, settings, wallet, treasury, currentUser,
     const finalCOGS = totalCOGS + extraPosCOGS;
     const finalProfit = totalProfit + extraPosProfit;
     const finalSuccessfulCount = successfulOrdersCount + extraPosSales.length;
+    const aov = finalSuccessfulCount > 0 ? Math.round(finalRevenue / finalSuccessfulCount) : 0;
     
     // Gross Profit (Product Margin) = Revenue - Product Cost (COGS)
     // This represents the direct profit from products before shipping and fees without extra markups

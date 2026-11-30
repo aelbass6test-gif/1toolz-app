@@ -1,44 +1,25 @@
+import {
+  CodAuditActivityEntry,
+  CodBankConfirmationRecord,
+  CodCarrierPresetId,
+  CodClaimTicket,
+  CodLockedPeriod,
+  CodPeriodSnapshot,
+  CodPlatformTreasuryAccount,
+  CodPlatformTreasuryTransaction,
+  CodScannedReturnRecord,
+  CodWalletCostConfig,
+  CodWalletEntryKind,
+  CodWalletLedgerEntry
+} from '../types';
 import { UploadedSheetFile, ZoneRateConfig } from './codReconciliation';
 
-export interface BankConfirmationRecord {
-  cashoutId: string;
-  confirmedAt: string;
-  amount: number;
-  note?: string;
-}
-
-export type WalletEntryKind =
-  | 'goods_cost'
-  | 'ads'
-  | 'operating_expense'
-  | 'supplier_payment'
-  | 'partner_withdrawal'
-  | 'personal_withdrawal'
-  | 'extra_income'
-  | 'opening_balance';
-
-export interface WalletLedgerEntry {
-  id: string;
-  date: string;
-  kind: WalletEntryKind;
-  direction: 'in' | 'out';
-  amount: number;
-  brandName?: string;
-  note: string;
-  createdAt: string;
-}
-
+export type BankConfirmationRecord = CodBankConfirmationRecord;
+export type WalletEntryKind = CodWalletEntryKind;
+export type WalletLedgerEntry = CodWalletLedgerEntry;
 export type WalletCalculationMode = 'verified_only' | 'full_sheets';
 export type WalletDataScope = 'orders_period' | 'full_transactions';
-
-export interface WalletCostConfig {
-  calculationMode?: WalletCalculationMode;
-  dataScope?: WalletDataScope;
-  useAutoCogsFromOrders: boolean;
-  includeStoreExpensesFromWallet: boolean;
-  includeTreasuryBalances: boolean;
-  deductEstimatedShippingOnDeliveriesOnly?: boolean;
-}
+export type WalletCostConfig = CodWalletCostConfig;
 
 export interface PersistedCodHunterState {
   storeId: string;
@@ -46,6 +27,7 @@ export interface PersistedCodHunterState {
   bankConfirmedCashouts: Record<string, BankConfirmationRecord>;
   manualMatches: Record<string, string>;
   manualCreditTrackingMap?: Record<string, string>;
+  manualBankMatches?: Record<string, string>;
   walletLedgerEntries?: WalletLedgerEntry[];
   walletCostConfig?: WalletCostConfig;
   maxExpectedShippingFee: number;
@@ -54,6 +36,17 @@ export interface PersistedCodHunterState {
   enableProductPriceAudit?: boolean;
   productPriceAuditSource?: 'hybrid' | 'inventory_only' | 'sheet_median';
   sheetBrandFilter: string;
+  activeCarrierPreset?: CodCarrierPresetId;
+  expectedCreditorIban?: string;
+  autoDepositOnBankMatch?: boolean;
+  autoDepositTreasuryId?: string;
+  claimTickets?: CodClaimTicket[];
+  periodSnapshots?: CodPeriodSnapshot[];
+  lockedPeriods?: CodLockedPeriod[];
+  auditLog?: CodAuditActivityEntry[];
+  scannedReturnAwbs?: Record<string, CodScannedReturnRecord>;
+  platformTreasuryAccounts?: CodPlatformTreasuryAccount[];
+  platformTreasuryTransactions?: CodPlatformTreasuryTransaction[];
   updatedAt: string;
 }
 
@@ -107,6 +100,7 @@ export async function saveCodHunterState(state: PersistedCodHunterState): Promis
       bankConfirmedCashouts: state.bankConfirmedCashouts,
       manualMatches: state.manualMatches,
       manualCreditTrackingMap: state.manualCreditTrackingMap || {},
+      manualBankMatches: state.manualBankMatches || {},
       walletLedgerEntries: state.walletLedgerEntries || [],
       walletCostConfig: state.walletCostConfig,
       maxExpectedShippingFee: state.maxExpectedShippingFee,
@@ -115,6 +109,17 @@ export async function saveCodHunterState(state: PersistedCodHunterState): Promis
       enableProductPriceAudit: state.enableProductPriceAudit,
       productPriceAuditSource: state.productPriceAuditSource,
       sheetBrandFilter: state.sheetBrandFilter,
+      activeCarrierPreset: state.activeCarrierPreset,
+      expectedCreditorIban: state.expectedCreditorIban,
+      autoDepositOnBankMatch: Boolean(state.autoDepositOnBankMatch),
+      autoDepositTreasuryId: state.autoDepositTreasuryId || '',
+      claimTickets: state.claimTickets || [],
+      periodSnapshots: state.periodSnapshots || [],
+      lockedPeriods: state.lockedPeriods || [],
+      auditLog: state.auditLog || [],
+      scannedReturnAwbs: state.scannedReturnAwbs || {},
+      platformTreasuryAccounts: state.platformTreasuryAccounts || [],
+      platformTreasuryTransactions: state.platformTreasuryTransactions || [],
       updatedAt: state.updatedAt
     };
     window.localStorage.setItem(`${LS_META_PREFIX}${state.storeId}`, JSON.stringify(lightState));
@@ -157,6 +162,7 @@ export async function loadCodHunterState(
       bankConfirmedCashouts: parsed.bankConfirmedCashouts || {},
       manualMatches: parsed.manualMatches || {},
       manualCreditTrackingMap: parsed.manualCreditTrackingMap || {},
+      manualBankMatches: parsed.manualBankMatches || {},
       walletLedgerEntries: Array.isArray(parsed.walletLedgerEntries) ? parsed.walletLedgerEntries : [],
       walletCostConfig: parsed.walletCostConfig,
       maxExpectedShippingFee:
@@ -168,6 +174,21 @@ export async function loadCodHunterState(
         typeof parsed.enableProductPriceAudit === 'boolean' ? parsed.enableProductPriceAudit : true,
       productPriceAuditSource: parsed.productPriceAuditSource || 'hybrid',
       sheetBrandFilter: parsed.sheetBrandFilter || 'all',
+      activeCarrierPreset: parsed.activeCarrierPreset || 'auto',
+      expectedCreditorIban: parsed.expectedCreditorIban || '',
+      autoDepositOnBankMatch: Boolean(parsed.autoDepositOnBankMatch),
+      autoDepositTreasuryId: parsed.autoDepositTreasuryId || '',
+      claimTickets: Array.isArray(parsed.claimTickets) ? parsed.claimTickets : [],
+      periodSnapshots: Array.isArray(parsed.periodSnapshots) ? parsed.periodSnapshots : [],
+      lockedPeriods: Array.isArray(parsed.lockedPeriods) ? parsed.lockedPeriods : [],
+      auditLog: Array.isArray(parsed.auditLog) ? parsed.auditLog : [],
+      scannedReturnAwbs: parsed.scannedReturnAwbs || {},
+      platformTreasuryAccounts: Array.isArray(parsed.platformTreasuryAccounts)
+        ? parsed.platformTreasuryAccounts
+        : [],
+      platformTreasuryTransactions: Array.isArray(parsed.platformTreasuryTransactions)
+        ? parsed.platformTreasuryTransactions
+        : [],
       updatedAt: parsed.updatedAt || ''
     };
   } catch {

@@ -1,6 +1,6 @@
 import React, { useState, useMemo, useEffect, useRef, useCallback } from "react";
 import { getProductsForMerchant } from '../utils/merchantProducts';
-import { useNavigate } from "react-router-dom";
+import { useNavigate, useParams } from "react-router-dom";
 import {
   Plus,
   Trash2,
@@ -103,6 +103,17 @@ import {
   getStandardShippingFee,
   calculateBostaVat,
 } from "../utils/financials";
+import {
+  findBostaOutOfCoverageMatches,
+  BostaCoverageMatchResult,
+} from "../utils/bostaOutOfCoverage";
+import { inAppToast } from "../utils/inAppAlert";
+import {
+  SHIPPING_POINTS_PRE_DISPATCH_STATUSES,
+  calculateOrderShippingPointsCost,
+  getShippingPointsBalance,
+  isShippingPointsPaidOrder
+} from "../utils/shippingPointsWallet";
 
 export interface NewOrderState extends Partial<Omit<Order, "id">> {
   items: OrderItem[];
@@ -423,6 +434,7 @@ interface OrderFormProps {
   orderData: NewOrderState | Order;
   setOrderData: React.Dispatch<React.SetStateAction<any>>;
   settings: Settings;
+  setSettings?: React.Dispatch<React.SetStateAction<Settings>>;
   isEditing: boolean;
   customers: CustomerProfile[];
   orders: Order[];
@@ -436,6 +448,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   orderData,
   setOrderData,
   settings,
+  setSettings,
   isEditing,
   customers,
   orders,
@@ -445,6 +458,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   allStoresData,
 }) => {
   const navigate = useNavigate();
+  const { storeId } = useParams<{ storeId?: string }>();
 
   if (!settings) {
     return (
@@ -759,6 +773,50 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   const addressQuality = useMemo(() => {
     return validateAddressQuality(orderData.customerAddress || '', orderData.governorate || '');
   }, [orderData.customerAddress, orderData.governorate]);
+
+  const bostaCoverageMatches = useMemo<BostaCoverageMatchResult[]>(() => {
+    return findBostaOutOfCoverageMatches(
+      {
+        governorate: orderData.governorate,
+        city: orderData.city,
+        shippingArea: orderData.shippingArea,
+        customerAddress: orderData.customerAddress,
+      },
+      settings?.bostaConfig
+    );
+  }, [
+    orderData.governorate,
+    orderData.city,
+    orderData.shippingArea,
+    orderData.customerAddress,
+    settings?.bostaConfig,
+  ]);
+
+  const selectedCarrierStr = String(orderData.shippingCompany || "").trim();
+  const isSelectedCarrierBosta = isBostaCarrier(selectedCarrierStr);
+  const isCarrierNotSelectedYet = !selectedCarrierStr;
+  const shouldShowBostaCoverageWarning =
+    bostaCoverageMatches.length > 0 && (isSelectedCarrierBosta || isCarrierNotSelectedYet);
+
+  const handleMarkMatchCoveredInBosta = (match: BostaCoverageMatchResult) => {
+    if (!setSettings) return;
+    setSettings((prev: Settings) => {
+      const currentCovered = Array.isArray(prev?.bostaConfig?.coveredDefaultAreaIds)
+        ? prev.bostaConfig!.coveredDefaultAreaIds!
+        : [];
+      if (currentCovered.includes(match.item.id)) return prev;
+      return {
+        ...prev,
+        bostaConfig: {
+          ...(prev.bostaConfig || { apiKey: '', isActive: false }),
+          coveredDefaultAreaIds: [...currentCovered, match.item.id],
+        },
+      };
+    });
+    inAppToast(`تم تحديد «${match.item.fullName}» كمغطاة الآن في بوسطة`, 'success');
+  };
+
+  const bostaCoverageSettingsPath = `${storeId ? `/store/${storeId}` : ''}/shipping?view=bosta-system&tab=coverage`;
 
   const shippingOptions = useMemo(() => {
     const company = orderData.shippingCompany;
@@ -1611,6 +1669,55 @@ export const OrderForm: React.FC<OrderFormProps> = ({
     orderData.cashToReturnAmount,
   ]);
 
+  const shippingPointsBalance = useMemo(
+    () => getShippingPointsBalance(settings, storeId),
+    [settings, storeId]
+  );
+
+  const shippingPointsPreview = useMemo(() => {
+    const productPriceForCalc = isMaintenance
+      ? Number(orderData.maintenanceCost) || 0
+      : Math.max(0, subtotal - itemDiscounts);
+    return calculateOrderShippingPointsCost(
+      {
+        ...(orderData as any),
+        productPrice: productPriceForCalc,
+        totalPrice: finalAmount,
+        insuranceFee,
+        inspectionFee: orderData.includeInspectionFee !== false && orderData.allowOpenShipment !== false ? inspectionFee : 0,
+        vatValue: activeVatAmount
+      },
+      settings
+    );
+  }, [
+    orderData,
+    isMaintenance,
+    subtotal,
+    itemDiscounts,
+    finalAmount,
+    insuranceFee,
+    inspectionFee,
+    activeVatAmount,
+    settings
+  ]);
+
+  const isShippingPointsSelected = isShippingPointsPaidOrder(orderData as any);
+  const alreadyDeductedPoints = Number(orderData.shippingPointsDeducted || 0);
+  const isPointsRefunded = Boolean(orderData.shippingPointsRefundedAt);
+  const billingModeLocked = Boolean(
+    isEditing &&
+      (Boolean((orderData as any).waybillNumber) ||
+        !SHIPPING_POINTS_PRE_DISPATCH_STATUSES.includes(String(orderData.status || "")))
+  );
+  const additionalPointsNeeded = useMemo(() => {
+    if (!isShippingPointsSelected) return 0;
+    if (isEditing && alreadyDeductedPoints > 0 && !isPointsRefunded) {
+      return Math.max(0, Math.round((shippingPointsPreview.totalPoints - alreadyDeductedPoints) * 100) / 100);
+    }
+    return shippingPointsPreview.totalPoints;
+  }, [isShippingPointsSelected, isEditing, alreadyDeductedPoints, isPointsRefunded, shippingPointsPreview.totalPoints]);
+  const hasInsufficientShippingPoints = isShippingPointsSelected && additionalPointsNeeded > shippingPointsBalance;
+
   const shipmentGuide = getShipmentTypeGuide(orderData.shipmentType || "delivery");
   const availableStaff = useMemo(() => {
     const list = (settings as any).staff || (settings as any).team || (settings as any).employees || [];
@@ -1682,6 +1789,14 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       return;
     }
 
+    if (hasInsufficientShippingPoints) {
+      setValidationError(
+        `رصيد محفظة الشحن المقدم الحالي (${shippingPointsBalance.toLocaleString()} ج.م) غير كافٍ لسداد مصاريف الشحن (${additionalPointsNeeded.toLocaleString()} ج.م). يرجى شحن محفظة الشحن المقدم أو اختيار الخصم بعد التحصيل (COD).`
+      );
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
     onSubmit(e);
   };
 
@@ -1724,6 +1839,21 @@ export const OrderForm: React.FC<OrderFormProps> = ({
             )}
           </div>
         </div>
+        {isSelectedCarrierBosta && bostaCoverageMatches.length > 0 && (
+          <div className="mt-4 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-black text-rose-700 dark:text-rose-300">
+              <ShieldAlert size={16} className="shrink-0" />
+              <span>تنبيه بوسطة: العنوان المدخل ({bostaCoverageMatches[0].item.governorate} - {bostaCoverageMatches[0].item.fullName}) مسجل خارج تغطية شركة بوسطة.</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => navigate(bostaCoverageSettingsPath)}
+              className="px-3 py-1 bg-white dark:bg-slate-900 border border-rose-200 dark:border-rose-700 rounded-xl text-[11px] font-black text-rose-700 dark:text-rose-300 hover:bg-rose-100 transition cursor-pointer"
+            >
+              إدارة مناطق التغطية
+            </button>
+          </div>
+        )}
       </section>
 
       {/* 1. Customer Details Box */}
@@ -2137,6 +2267,79 @@ export const OrderForm: React.FC<OrderFormProps> = ({
               />
               )}
             </div>
+
+            {shouldShowBostaCoverageWarning && (
+              <div
+                className={`mt-4 p-4 rounded-2xl border-2 space-y-3 transition-all ${
+                  isSelectedCarrierBosta
+                    ? "bg-rose-50/95 dark:bg-rose-950/35 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200"
+                    : "bg-amber-50/90 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200"
+                }`}
+              >
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="flex items-start gap-2.5">
+                    <div
+                      className={`p-2 rounded-xl shrink-0 ${
+                        isSelectedCarrierBosta
+                          ? "bg-rose-100 dark:bg-rose-900/60 text-rose-600 dark:text-rose-300"
+                          : "bg-amber-100 dark:bg-amber-900/60 text-amber-600 dark:text-amber-300"
+                      }`}
+                    >
+                      <ShieldAlert size={18} />
+                    </div>
+                    <div className="space-y-1">
+                      <h4 className="text-xs sm:text-sm font-black">
+                        {isSelectedCarrierBosta
+                          ? "⚠️ هذه المنطقة خارج تغطية شركة بوسطة حالياً"
+                          : "ملاحظة خاصة بشركة بوسطة فقط: المنطقة خارج تغطية بوسطة"}
+                      </h4>
+                      <p className="text-[11px] font-bold opacity-90 leading-relaxed">
+                        {isSelectedCarrierBosta
+                          ? "التوصيل عبر بوسطة غير متاح لهذه المنطقة في السجل الحالي — يُفضل اختيار شركة شحن أخرى تغطي المنطقة أو مراجعة العميل."
+                          : "هذا التنبيه يخص شركة بوسطة فقط ولا يؤثر على شركات الشحن الأخرى في حالة اختيار شركة بديلة."}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap gap-2">
+                  {bostaCoverageMatches.slice(0, 3).map((match) => (
+                    <div
+                      key={match.item.id}
+                      className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900/80 border border-slate-200/80 dark:border-slate-700 text-[11px]"
+                    >
+                      <span className="font-black text-slate-800 dark:text-white">
+                        {match.item.governorate} · {match.item.fullName}
+                      </span>
+                      <span className="text-slate-500 dark:text-slate-400">({match.item.category})</span>
+                      {setSettings && (
+                        <button
+                          type="button"
+                          onClick={() => handleMarkMatchCoveredInBosta(match)}
+                          className="px-2 py-0.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-black transition cursor-pointer"
+                        >
+                          أصبحت مغطاة في بوسطة
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-current/15 text-[11px]">
+                  <span className="font-bold opacity-85">
+                    للتحكم في قائمة المناطق المغطاة مستقبلاً: الشحن والتوصيل ← بوابة بوسطة ← مناطق التغطية
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => navigate(bostaCoverageSettingsPath)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-white font-black hover:bg-slate-100 dark:hover:bg-slate-800 transition cursor-pointer"
+                  >
+                    <Settings2 size={13} />
+                    <span>إدارة مناطق تغطية بوسطة</span>
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       </div>
@@ -4085,6 +4288,117 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                   )}
                 </div>
               )}
+
+              {/* Section 5: Shipping Billing Mode (COD vs Shipping Points Wallet) */}
+              <div className="p-5 sm:p-6 rounded-[24px] bg-gradient-to-br from-slate-50 via-white to-emerald-50/40 dark:from-slate-900 dark:via-slate-900 dark:to-emerald-950/20 border-2 border-emerald-200/80 dark:border-emerald-900/60 space-y-4 shadow-xs">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="p-2 rounded-xl bg-emerald-600 text-white shadow-sm">
+                      <Coins size={16} />
+                    </div>
+                    <div>
+                      <h4 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
+                        طريقة سداد مصاريف الشحن والرسوم (بدون خصم مزدوج)
+                      </h4>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                        اختر الخصم بعد التحصيل أو السداد مقدماً من محفظة الشحن المقدم حسب إعدادات شركة الشحن
+                      </p>
+                    </div>
+                  </div>
+                  <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-[11px] font-black text-emerald-800 dark:text-emerald-300 font-mono tabular-nums">
+                    رصيد الشحن المقدم: {shippingPointsBalance.toLocaleString()} ج.م
+                  </div>
+                </div>
+
+                {billingModeLocked && (
+                  <div className="p-3 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[11px] font-bold text-amber-800 dark:text-amber-300">
+                    🔒 تم تثبيت طريقة سداد الشحن لأن الشحنة خرجت بالفعل للتنفيذ/الشحن ولا يمكن تبديلها الآن.
+                  </div>
+                )}
+
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  <button
+                    type="button"
+                    disabled={billingModeLocked}
+                    onClick={() => {
+                      handleFieldChange("shippingBillingMode", "postpaid_cod");
+                      handleFieldChange("payWithBostaPoints", false);
+                    }}
+                    className={`p-4 rounded-2xl border-2 text-right transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                      !isShippingPointsSelected
+                        ? "bg-white dark:bg-slate-800 border-slate-900 dark:border-emerald-500 shadow-sm"
+                        : "bg-slate-50/70 dark:bg-slate-900/50 border-slate-200 dark:border-slate-700 hover:border-slate-300"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-xs font-black text-slate-900 dark:text-white">
+                        1. الخصم بعد التحصيل (COD)
+                      </span>
+                      {!isShippingPointsSelected && (
+                        <span className="px-2 py-0.5 rounded-full bg-slate-900 dark:bg-emerald-600 text-white text-[10px] font-black">
+                          محدد
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 leading-relaxed font-medium">
+                      الوضع المعتاد: تُخصم مصاريف الشحن ({shippingPointsPreview.totalPoints.toLocaleString()} ج.م) من مبلغ التحصيل عند التوصيل وتستلم الصافي.
+                    </p>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={billingModeLocked}
+                    onClick={() => {
+                      handleFieldChange("shippingBillingMode", "shipping_points");
+                      handleFieldChange("payWithBostaPoints", true);
+                    }}
+                    className={`p-4 rounded-2xl border-2 text-right transition-all cursor-pointer disabled:opacity-60 disabled:cursor-not-allowed ${
+                      isShippingPointsSelected
+                        ? "bg-emerald-50/80 dark:bg-emerald-950/35 border-emerald-600 shadow-sm"
+                        : "bg-slate-50/70 dark:bg-slate-900/50 border-slate-200 dark:border-slate-700 hover:border-emerald-300"
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-1.5">
+                      <span className="text-xs font-black text-emerald-900 dark:text-emerald-200">
+                        2. السداد من محفظة الشحن المقدم
+                      </span>
+                      {isShippingPointsSelected && (
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-black">
+                          محدد · -{shippingPointsPreview.totalPoints.toLocaleString()} ج.م
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 leading-relaxed font-medium">
+                      يُخصم ({shippingPointsPreview.totalPoints.toLocaleString()} ج.م) مقدماً حسب إعدادات شركة الشحن، وعند التحصيل يصلك كامل المبلغ ({finalAmount.toLocaleString()} ج.م) على المحفظة المالية المركزية (وإذا اختلف الوزن أو الحجم لدى شركة الشحن يُخصم الفرق فقط من التحصيل).
+                    </p>
+                  </button>
+                </div>
+
+                {isShippingPointsSelected && (
+                  <div className="p-3.5 rounded-2xl bg-white/90 dark:bg-slate-900/90 border border-emerald-200 dark:border-emerald-800/70 space-y-2 text-[11px]">
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-black text-slate-800 dark:text-slate-200">
+                      <span>تفصيل مصاريف الشحن المقدم (حسب إعدادات شركة الشحن):</span>
+                      <span className="font-mono text-emerald-700 dark:text-emerald-400 tabular-nums">
+                        الإجمالي: {shippingPointsPreview.totalPoints.toLocaleString()} ج.م
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-slate-500 dark:text-slate-400 font-bold font-mono tabular-nums">
+                      <span>الشحن الأساسي: {shippingPointsPreview.baseShipping} ج.م</span>
+                      {shippingPointsPreview.insuranceFee > 0 && <span>التأمين: {shippingPointsPreview.insuranceFee} ج.م</span>}
+                      {shippingPointsPreview.inspectionFee > 0 && <span>المعاينة: {shippingPointsPreview.inspectionFee} ج.م</span>}
+                      {shippingPointsPreview.vatValue > 0 && <span>الضريبة: {shippingPointsPreview.vatValue} ج.م</span>}
+                      {shippingPointsPreview.codFee > 0 && <span>COD: {shippingPointsPreview.codFee} ج.م</span>}
+                    </div>
+                    {hasInsufficientShippingPoints && (
+                      <div className="p-2.5 rounded-xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-300 font-black flex flex-wrap items-center justify-between gap-2">
+                        <span>
+                          ⚠️ الرصيد الحالي ({shippingPointsBalance.toLocaleString()} ج.م) لا يكفي لسداد ({additionalPointsNeeded.toLocaleString()} ج.م). اشحن محفظة الشحن المقدم من المحفظة المالية أو اختر الخصم بعد التحصيل.
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
           </div>
         </div>
@@ -4817,6 +5131,12 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                     >
                       إلغاء التعديل
                     </button>
+                  </div>
+                )}
+                {isShippingPointsSelected && (
+                  <div className="flex items-center justify-between gap-2 bg-emerald-950/35 px-3 py-2 rounded-xl border border-emerald-400/35 text-[11px] font-bold text-emerald-50">
+                    <span>✓ الشحن مسدد من محفظة الشحن المقدم (-{shippingPointsPreview.totalPoints.toLocaleString()} ج.م)</span>
+                    <span className="font-mono font-black">تحصيل المحفظة المركزية: {finalAmount.toLocaleString("ar-EG")} ج.م</span>
                   </div>
                 )}
               </div>

@@ -238,7 +238,7 @@ export default function OrdersLifecycleHub({
   >(null);
   const [bulkImportBillingMode, setBulkImportBillingMode] = useState<
     'store_company_fees' | 'carrier_all_inclusive'
-  >('store_company_fees');
+  >('carrier_all_inclusive');
   const [bulkImportDeductStock, setBulkImportDeductStock] = useState<boolean>(true);
 
   // Build lookup map for cashouts by normalized ID
@@ -787,125 +787,103 @@ export default function OrdersLifecycleHub({
     selectedBrand !== 'all' && !primaryBrands.some(b => b.name === selectedBrand);
 
   return (
-    <div className="space-y-5">
-      {/* 1. Brand Selection Bar — Modern, Clean, Single-Line Controls */}
-      <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4 sm:p-5">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-3.5">
-          <div>
-            <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white tracking-tight">
-              متابعة الأوردرات: التوصيل · الدفع · سحب الفلوس
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              اختر البراند لعرض كل أوردراته وحالة تحصيلها وتحويل فلوسها للبنك في شاشة واحدة
-            </p>
-          </div>
+    <div className="space-y-4">
+      {/* 1. Streamlined Brand Filter & Contextual Export Bar */}
+      {(brandStats.length > 0 || filteredOrders.length > 0) && (
+        <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 dark:text-slate-400 ml-1 shrink-0">
+              <Building2 className="w-3.5 h-3.5" />
+              <span>البراند:</span>
+            </span>
 
-          <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
-              onClick={onUploadSheets}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold hover:opacity-90 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={() => handleSelectBrand('all')}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                selectedBrand === 'all'
+                  ? 'bg-emerald-600 text-white shadow-xs'
+                  : 'bg-slate-100/90 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-700'
+              }`}
             >
-              <Upload className="w-3.5 h-3.5" />
-              <span>{uploadedFilesCount > 0 ? `تحديث الشيتات (${uploadedFilesCount})` : 'رفع شيتات بوسطة'}</span>
+              <span>الكل</span>
+              <span className="font-mono tabular-nums opacity-85 mr-1.5">
+                ({unifiedOrders.length.toLocaleString('en-US')})
+              </span>
             </button>
-            <button
-              type="button"
-              onClick={handleExportBrandXlsx}
-              disabled={filteredOrders.length === 0}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            >
-              <Download className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-              <span>تصدير Excel</span>
-            </button>
-          </div>
-        </div>
 
-        {/* Interactive Brand Switcher */}
-        <div className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-slate-100 dark:border-slate-800/80">
-          <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-500 dark:text-slate-400 ml-1 shrink-0">
-            <Building2 className="w-3.5 h-3.5" />
-            <span>البراند:</span>
-          </span>
+            {primaryBrands.map(b => {
+              const active = selectedBrand === b.name;
+              return (
+                <button
+                  key={b.name}
+                  type="button"
+                  onClick={() => handleSelectBrand(b.name)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
+                    active
+                      ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-xs'
+                      : 'bg-slate-100/90 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <span>{b.name}</span>
+                  <span className="font-mono tabular-nums opacity-75 mr-1.5">
+                    ({b.total.toLocaleString('en-US')})
+                  </span>
+                </button>
+              );
+            })}
+
+            {overflowBrands.length > 0 && (
+              <select
+                value={isOverflowSelected ? selectedBrand : ''}
+                onChange={e => {
+                  if (e.target.value) handleSelectBrand(e.target.value);
+                }}
+                aria-label="اختيار براند آخر"
+                className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
+                  isOverflowSelected
+                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
+                    : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
+                }`}
+              >
+                <option value="">براندات أخرى ({overflowBrands.length})...</option>
+                {overflowBrands.map(b => (
+                  <option key={b.name} value={b.name}>
+                    {b.name} ({b.total})
+                  </option>
+                ))}
+              </select>
+            )}
+          </div>
 
           <button
             type="button"
-            onClick={() => handleSelectBrand('all')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-              selectedBrand === 'all'
-                ? 'bg-[#008060] dark:bg-[#00ab84] text-white'
-                : 'bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-700'
-            }`}
+            onClick={handleExportBrandXlsx}
+            disabled={filteredOrders.length === 0}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
-            <span>كل البراندات</span>
-            <span className="font-mono tabular-nums opacity-80 mr-1.5">
-              ({unifiedOrders.length.toLocaleString('en-US')})
-            </span>
+            <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+            <span>تصدير الجدول ({filteredOrders.length.toLocaleString('en-US')})</span>
           </button>
+        </section>
+      )}
 
-          {primaryBrands.map(b => {
-            const active = selectedBrand === b.name;
-            return (
-              <button
-                key={b.name}
-                type="button"
-                onClick={() => handleSelectBrand(b.name)}
-                className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                  active
-                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
-                    : 'bg-slate-100 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 hover:bg-slate-200/80 dark:hover:bg-slate-700'
-                }`}
-              >
-                <span>{b.name}</span>
-                <span className="font-mono tabular-nums opacity-75 mr-1.5">
-                  ({b.total.toLocaleString('en-US')})
-                </span>
-              </button>
-            );
-          })}
-
-          {overflowBrands.length > 0 && (
-            <select
-              value={isOverflowSelected ? selectedBrand : ''}
-              onChange={e => {
-                if (e.target.value) handleSelectBrand(e.target.value);
-              }}
-              aria-label="اختيار براند آخر"
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition-colors cursor-pointer ${
-                isOverflowSelected
-                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
-                  : 'bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-700 hover:border-slate-300'
-              }`}
-            >
-              <option value="">
-                براندات أخرى ({overflowBrands.length})...
-              </option>
-              {overflowBrands.map(b => (
-                <option key={b.name} value={b.name}>
-                  {b.name} ({b.total})
-                </option>
-              ))}
-            </select>
-          )}
-        </div>
-      </section>
-
-      {/* Smart Bulk Actions Bar (Sheet-only safe actions) */}
+      {/* Smart Bulk Actions Bar — Calm Single-Elevation Action Strip */}
       {uploadedFilesCount > 0 &&
         (bulkCandidates.syncableReturns.length > 0 ||
           bulkCandidates.syncableDelivered.length > 0 ||
           bulkCandidates.readyAutoImportRows.length > 0) && (
-          <section className="bg-gradient-to-l from-indigo-50/80 via-white to-emerald-50/70 dark:from-indigo-950/30 dark:via-[#0b1120] dark:to-emerald-950/20 rounded-2xl border border-indigo-200/80 dark:border-indigo-900/50 p-3.5 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-            <div className="flex items-start sm:items-center gap-2.5">
-              <div className="w-9 h-9 rounded-xl bg-indigo-600 text-white flex items-center justify-center shrink-0">
-                <Sparkles className="w-4 h-4" />
+          <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 px-4 py-3.5 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex items-start sm:items-center gap-3">
+              <div className="w-9 h-9 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 border border-emerald-200/70 dark:border-emerald-800/60 text-emerald-700 dark:text-emerald-400 flex items-center justify-center shrink-0">
+                <RefreshCw className="w-4 h-4" />
               </div>
               <div>
-                <h3 className="text-xs sm:text-sm font-black text-slate-900 dark:text-white">
-                  إجراءات المزامنة والتنزيل الجماعي الذكية
+                <h3 className="text-xs sm:text-sm font-extrabold text-slate-900 dark:text-white">
+                  إجراءات مزامنة سريعة جاهزة للتنفيذ
                 </h3>
-                <p className="text-[11px] text-slate-600 dark:text-slate-400 mt-0.5">
-                  تحديث حالات الشحنات الموجودة أو تنزيل صفوف الشيت المطابقة للمخزون الموحّد بضغطة واحدة دون التأثير على أي أوردرات يدوية.
+                <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                  تحديث حالات الشحنات أو تنزيل الأوردرات المطابقة للمخزون بضغطة واحدة دون التأثير على الأوردرات اليدوية.
                 </p>
               </div>
             </div>
@@ -928,7 +906,7 @@ export default function OrdersLifecycleHub({
                 <button
                   type="button"
                   onClick={() => setBulkActionModal('sync_delivered')}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#008060] hover:bg-[#006e52] text-white text-xs font-bold transition-colors whitespace-nowrap cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>
@@ -945,7 +923,7 @@ export default function OrdersLifecycleHub({
                 >
                   <Package className="w-3.5 h-3.5" />
                   <span>
-                    تنزيل جماعي للجاهز ({bulkCandidates.readyAutoImportRows.length.toLocaleString('en-US')})
+                    تنزيل الجاهز ({bulkCandidates.readyAutoImportRows.length.toLocaleString('en-US')})
                   </span>
                 </button>
               )}
@@ -953,54 +931,90 @@ export default function OrdersLifecycleHub({
           </section>
         )}
 
-      {/* 2. Executive 4-KPI Strip (Live for Selected Brand) */}
+      {/* 2. Executive 4-KPI Strip (Clickable Quick Filters) */}
       <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
-        <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4">
+        <button
+          type="button"
+          onClick={() => {
+            setDeliveryFilter('all');
+            setCashoutFilter('all');
+            setPage(1);
+          }}
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
+            deliveryFilter === 'all' && cashoutFilter === 'all'
+              ? 'border-slate-400 dark:border-slate-600 ring-2 ring-slate-900/5 dark:ring-white/5'
+              : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+          }`}
+        >
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span className="font-bold">إجمالي الأوردرات والتوصيل</span>
             <Truck className="w-4 h-4 text-slate-400" />
           </div>
-          <div className="mt-2 font-mono tabular-nums text-2xl font-black text-slate-900 dark:text-white">
+          <div className="mt-2.5 font-mono tabular-nums text-2xl font-extrabold text-slate-900 dark:text-white leading-none">
             {kpis.totalCount.toLocaleString('en-US')}
             <span className="text-xs font-sans font-semibold text-slate-400 mr-1.5">أوردر</span>
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
             <span className="text-emerald-600 dark:text-emerald-400 font-bold">
               {kpis.deliveredCount} مسلّم ({kpis.deliveryRate}%)
             </span>
             <span aria-hidden="true">·</span>
-            <span className="text-amber-600 dark:text-amber-400">{kpis.inTransitCount} في الطريق</span>
+            <span className="text-amber-600 dark:text-amber-400">{kpis.inTransitCount} بالطريق</span>
             <span aria-hidden="true">·</span>
             <span className="text-rose-600 dark:text-rose-400">{kpis.returnedCount} مرتجع</span>
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4">
+        <button
+          type="button"
+          onClick={() => {
+            setDeliveryFilter(prev => (prev === 'delivered' ? 'all' : 'delivered'));
+            setCashoutFilter('all');
+            setPage(1);
+          }}
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
+            deliveryFilter === 'delivered' && cashoutFilter === 'all'
+              ? 'border-emerald-400 dark:border-emerald-500/80 ring-2 ring-emerald-500/10'
+              : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+          }`}
+        >
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-bold">تحصيل الكاش والصافي</span>
+            <span className="font-bold">صافي التحصيل والمصاريف</span>
             <CreditCard className="w-4 h-4 text-slate-400" />
           </div>
-          <div className="mt-2 font-mono tabular-nums text-2xl font-black text-slate-900 dark:text-white">
+          <div className="mt-2.5 font-mono tabular-nums text-2xl font-extrabold text-slate-900 dark:text-white leading-none">
             {formatEgp(kpis.totalNet)}
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            <span>تحصيل COD: {formatEgp(kpis.totalGross)}</span>
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+            <span>تحصيل: {formatEgp(kpis.totalGross)}</span>
             <span aria-hidden="true">·</span>
-            <span className="text-rose-600 dark:text-rose-400">مصاريف: -{formatEgp(kpis.totalFees)}</span>
+            <span className="text-rose-600 dark:text-rose-400">شحن: -{formatEgp(kpis.totalFees)}</span>
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4">
+        <button
+          type="button"
+          onClick={() => {
+            setCashoutFilter(prev => (prev === 'bank_confirmed' ? 'all' : 'bank_confirmed'));
+            setDeliveryFilter('all');
+            setPage(1);
+          }}
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
+            cashoutFilter === 'bank_confirmed'
+              ? 'border-emerald-400 dark:border-emerald-500/80 ring-2 ring-emerald-500/10'
+              : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+          }`}
+        >
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span className="font-bold">تم سحبه وتحويله للبنك</span>
+            <span className="font-bold">تم سحبه للبنك</span>
             <Landmark className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
           </div>
-          <div className="mt-2 font-mono tabular-nums text-2xl font-black text-emerald-600 dark:text-emerald-400">
+          <div className="mt-2.5 font-mono tabular-nums text-2xl font-extrabold text-emerald-600 dark:text-emerald-400 leading-none">
             {formatEgp(kpis.bankConfirmedNet + kpis.transferredPendingNet)}
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
             <span className="text-emerald-600 dark:text-emerald-400 font-bold">
-              مؤكّد بالبنك: {formatEgp(kpis.bankConfirmedNet)} ({kpis.bankConfirmedCount})
+              مؤكّد: {formatEgp(kpis.bankConfirmedNet)} ({kpis.bankConfirmedCount})
             </span>
             {kpis.transferredPendingCount > 0 && (
               <>
@@ -1011,15 +1025,27 @@ export default function OrdersLifecycleHub({
               </>
             )}
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4">
+        <button
+          type="button"
+          onClick={() => {
+            setCashoutFilter(prev => (prev === 'in_bosta_wallet' ? 'all' : 'in_bosta_wallet'));
+            setDeliveryFilter('all');
+            setPage(1);
+          }}
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
+            cashoutFilter === 'in_bosta_wallet'
+              ? 'border-amber-400 dark:border-amber-500/80 ring-2 ring-amber-500/10'
+              : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+          }`}
+        >
           <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
             <span className="font-bold">محصّل ولم يُسحب بعد</span>
             <Wallet className="w-4 h-4 text-amber-500" />
           </div>
           <div
-            className={`mt-2 font-mono tabular-nums text-2xl font-black ${
+            className={`mt-2.5 font-mono tabular-nums text-2xl font-extrabold leading-none ${
               kpis.unwithdrawnNet > 0
                 ? 'text-amber-600 dark:text-amber-400'
                 : 'text-slate-900 dark:text-white'
@@ -1027,22 +1053,22 @@ export default function OrdersLifecycleHub({
           >
             {formatEgp(kpis.unwithdrawnNet)}
           </div>
-          <div className="mt-2 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+          <div className="mt-2.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
             <span>{kpis.unwithdrawnCount} أوردر بانتظار السحب</span>
             {kpis.inTransitValue > 0 && (
               <>
                 <span aria-hidden="true">·</span>
-                <span>في الطريق: {formatEgp(kpis.inTransitValue)}</span>
+                <span>بالطريق: {formatEgp(kpis.inTransitValue)}</span>
               </>
             )}
           </div>
-        </div>
+        </button>
       </section>
 
-      {/* 3. Main Unified Orders Ledger — Search, Lifecycle Filters & High-Density Table */}
-      <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 overflow-hidden">
+      {/* 3. Main Unified Orders Ledger — Search, Clean Filters & High-Legibility Table */}
+      <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 overflow-hidden shadow-xs">
         {/* Filter & Search Toolbar */}
-        <div className="p-4 border-b border-slate-100 dark:border-slate-800/80 space-y-3">
+        <div className="p-4 sm:px-5 border-b border-slate-100 dark:border-slate-800/80 space-y-3">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="relative flex-1 max-w-md">
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -1053,12 +1079,31 @@ export default function OrdersLifecycleHub({
                   setSearchQuery(e.target.value);
                   setPage(1);
                 }}
-                placeholder="بحث برقم الأوردر، البوليصة، اسم العميل، الهاتف، أو كود الدفعة..."
-                className="w-full pr-9 pl-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-[#008060]/30"
+                placeholder="بحث برقم الأوردر، البوليصة، اسم العميل، الهاتف، أو الدفعة..."
+                className="w-full pr-9 pl-8 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/25 focus:bg-white dark:focus:bg-slate-900 transition-colors"
               />
+              {searchQuery && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSearchQuery('');
+                    setPage(1);
+                  }}
+                  className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              )}
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
+              <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                النتائج:{' '}
+                <strong className="text-slate-900 dark:text-white">
+                  {filteredOrders.length.toLocaleString('en-US')}
+                </strong>
+              </span>
+
               <div className="inline-flex items-center gap-1.5 text-xs">
                 <ArrowUpDown className="w-3.5 h-3.5 text-slate-400" />
                 <select
@@ -1084,23 +1129,23 @@ export default function OrdersLifecycleHub({
                     setSearchQuery('');
                     setPage(1);
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>مسح الفلاتر</span>
+                  <span>إعادة ضبط</span>
                 </button>
               )}
             </div>
           </div>
 
-          {/* Segmented Filters: Delivery Status & Cashout Status */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 pt-1">
-            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-slate-800/70">
+          {/* Clean Segmented Filters */}
+          <div className="flex flex-wrap items-center gap-2.5 pt-1">
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/80 dark:bg-slate-800/70">
               {(
                 [
                   { id: 'all', label: 'كل التوصيل' },
                   { id: 'delivered', label: `مسلّم (${kpis.deliveredCount})` },
-                  { id: 'in_transit', label: `في الطريق (${kpis.inTransitCount})` },
+                  { id: 'in_transit', label: `بالطريق (${kpis.inTransitCount})` },
                   { id: 'returned', label: `مرتجع (${kpis.returnedCount})` }
                 ] as const
               ).map(btn => (
@@ -1122,16 +1167,16 @@ export default function OrdersLifecycleHub({
               ))}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-slate-800/70">
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/80 dark:bg-slate-800/70">
               {(
                 [
-                  { id: 'all', label: 'كل حالات السحب' },
+                  { id: 'all', label: 'كل السحب' },
                   { id: 'bank_confirmed', label: `وصل البنك (${kpis.bankConfirmedCount})` },
                   {
                     id: 'transferred_pending_bank',
-                    label: `محوّل بانتظار التأكيد (${kpis.transferredPendingCount})`
+                    label: `بانتظار التأكيد (${kpis.transferredPendingCount})`
                   },
-                  { id: 'in_bosta_wallet', label: `لم يُسحب بعد (${kpis.unwithdrawnCount})` }
+                  { id: 'in_bosta_wallet', label: `لم يُسحب (${kpis.unwithdrawnCount})` }
                 ] as const
               ).map(btn => (
                 <button
@@ -1152,12 +1197,12 @@ export default function OrdersLifecycleHub({
               ))}
             </div>
 
-            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/90 dark:bg-slate-800/70">
+            <div className="flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100/80 dark:bg-slate-800/70">
               {(
                 [
-                  { id: 'all', label: 'كل حالة المتجر' },
-                  { id: 'synced', label: `نزل/مربوط بالمتجر (${storeSyncCounts.synced})` },
-                  { id: 'unsynced', label: `لم ينزل بعد (${storeSyncCounts.unsynced})` }
+                  { id: 'all', label: 'كل الربط' },
+                  { id: 'synced', label: `مربوط (${storeSyncCounts.synced})` },
+                  { id: 'unsynced', label: `غير مربوط (${storeSyncCounts.unsynced})` }
                 ] as const
               ).map(btn => (
                 <button
@@ -1184,36 +1229,36 @@ export default function OrdersLifecycleHub({
 
         {/* High-Density Unified Orders Table */}
         {unifiedOrders.length === 0 ? (
-          <div className="py-16 px-6 text-center space-y-3">
-            <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-500 flex items-center justify-center mx-auto">
-              <Package className="w-6 h-6" />
+          <div className="py-12 px-6 text-center space-y-2.5">
+            <div className="w-11 h-11 rounded-2xl bg-slate-100 dark:bg-slate-800 text-slate-400 flex items-center justify-center mx-auto">
+              <Package className="w-5 h-5" />
             </div>
-            <h3 className="text-sm font-black text-slate-900 dark:text-white">
-              لا توجد أوردرات أو شيتات محمّلة بعد
+            <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+              لا توجد أوردرات معروضة حالياً
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 max-w-md mx-auto leading-relaxed">
-              ارفع شيتات بوسطة (Cash Cycles / Deliveries / Transactions) لظهور كل الأوردرات بحالة توصيلها ودفعها وسحب فلوسها للبنك تلقائياً.
+              ارفع شيتات شركة الشحن من المنطقة بالأعلى لتظهر الأوردرات مع حالة التوصيل والتحصيل والتحويل للبنك تلقائياً.
             </p>
-            <div className="pt-1 flex items-center justify-center gap-2">
-              <button
-                type="button"
-                onClick={onUploadSheets}
-                className="px-4 py-2 rounded-xl bg-[#008060] hover:bg-[#006b50] text-white text-xs font-bold transition-colors cursor-pointer"
-              >
-                رفع شيتات بوسطة الآن
-              </button>
-              <button
-                type="button"
-                onClick={onOpenAuditWorkspace}
-                className="px-4 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
-              >
-                فتح التدقيق المتقدم
-              </button>
-            </div>
           </div>
         ) : filteredOrders.length === 0 ? (
-          <div className="py-12 px-6 text-center text-xs text-slate-500 dark:text-slate-400">
-            لا توجد أوردرات تطابق البحث أو الفلاتر الحالية للبراند المحدد.
+          <div className="py-12 px-6 text-center space-y-3">
+            <p className="text-xs font-semibold text-slate-500 dark:text-slate-400">
+              لا توجد أوردرات تطابق البحث أو الفلاتر الحالية.
+            </p>
+            <button
+              type="button"
+              onClick={() => {
+                setDeliveryFilter('all');
+                setCashoutFilter('all');
+                setStoreSyncFilter('all');
+                setSearchQuery('');
+                setPage(1);
+              }}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span>عرض جميع الأوردرات</span>
+            </button>
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -1222,8 +1267,8 @@ export default function OrdersLifecycleHub({
                 <tr>
                   <th className="py-3 px-4 font-bold">الأوردر والعميل</th>
                   <th className="py-3 px-3 font-bold">حالة التوصيل</th>
-                  <th className="py-3 px-3 font-bold">حالة الدفع والمبالغ</th>
-                  <th className="py-3 px-3 font-bold">سحب الفلوس للبنك</th>
+                  <th className="py-3 px-3 font-bold">التحصيل والصافي</th>
+                  <th className="py-3 px-3 font-bold">السحب للبنك</th>
                   <th className="py-3 px-3 font-bold text-center">المسار</th>
                   <th className="py-3 px-4 font-bold text-center">إجراء</th>
                 </tr>
@@ -1246,24 +1291,20 @@ export default function OrdersLifecycleHub({
                   return (
                     <tr
                       key={item.id}
-                      className={`transition-colors ${
-                        isLinkedToStore
-                          ? 'bg-emerald-50/20 dark:bg-emerald-950/10 hover:bg-emerald-50/40 dark:hover:bg-emerald-950/20 border-r-[3px] border-r-emerald-500'
-                          : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/35'
-                      }`}
+                      className="hover:bg-slate-50/80 dark:hover:bg-slate-800/35 transition-colors"
                     >
                       {/* 1. Order, Waybill, Brand, Customer */}
-                      <td className="py-3 px-4 align-top">
+                      <td className="py-3.5 px-4 align-top">
                         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                           {item.orderId ? (
                             <Link
                               to={`${orderBasePath}/${item.orderId}`}
-                              className="font-mono tabular-nums font-black text-slate-900 dark:text-white hover:text-[#008060] dark:hover:text-emerald-400 hover:underline"
+                              className="font-mono tabular-nums font-extrabold text-slate-900 dark:text-white hover:text-emerald-600 dark:hover:text-emerald-400 hover:underline"
                             >
                               #{item.orderNumber}
                             </Link>
                           ) : (
-                            <span className="font-mono tabular-nums font-black text-slate-900 dark:text-white">
+                            <span className="font-mono tabular-nums font-extrabold text-slate-900 dark:text-white">
                               {item.orderNumber !== '-' ? `#${item.orderNumber}` : item.trackingNumber}
                             </span>
                           )}
@@ -1287,25 +1328,26 @@ export default function OrdersLifecycleHub({
                           {isLandedFromSheet ? (
                             <span
                               title="تم تنزيل هذا الأوردر في أوردرات المتجر بنجاح"
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-300 border border-emerald-300/80 dark:border-emerald-700/70 text-[10px] font-black"
+                              className="inline-flex items-center gap-1 text-[10px] font-bold text-emerald-700 dark:text-emerald-400"
                             >
+                              <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
                               <CheckCircle2 className="w-3 h-3 shrink-0" />
                               <span>نزل بالمتجر</span>
-                              {item.matchedOrder?.stockDeducted && (
-                                <span className="text-emerald-700/80 dark:text-emerald-300/80 font-bold">· مخزون</span>
-                              )}
+                              {item.matchedOrder?.stockDeducted && <span>(مخزون)</span>}
                             </span>
                           ) : isLinkedToStore ? (
                             <span
                               title="هذا الصف مربوط بأوردر موجود في المتجر"
-                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 border border-teal-200 dark:border-teal-800 text-[10px] font-black"
+                              className="inline-flex items-center gap-1 text-[10px] font-bold text-teal-700 dark:text-teal-400"
                             >
+                              <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
                               <CheckCircle2 className="w-3 h-3 shrink-0" />
                               <span>مربوط بالمتجر</span>
                             </span>
                           ) : isNotYetInStore ? (
-                            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 text-[10px] font-bold">
-                              <span>لم ينزل بالمتجر</span>
+                            <span className="inline-flex items-center gap-1 text-[10px] font-medium text-slate-400">
+                              <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                              <span>غير مربوط بالمتجر</span>
                             </span>
                           ) : null}
                         </div>
@@ -1920,6 +1962,20 @@ export default function OrdersLifecycleHub({
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 <button
                   type="button"
+                  onClick={() => setBulkImportBillingMode('carrier_all_inclusive')}
+                  className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
+                    bulkImportBillingMode === 'carrier_all_inclusive'
+                      ? 'bg-indigo-50/80 dark:bg-indigo-950/40 border-indigo-400 dark:border-indigo-700 text-indigo-900 dark:text-indigo-200'
+                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                  }`}
+                >
+                  <div className="text-xs font-black">خصم إجمالي مصاريف بوسطة (الافتراضي)</div>
+                  <div className="text-[11px] opacity-80 mt-0.5">
+                    خصم صافي مصاريف الشحن المعتمدة كما وردت في تسوية شركة الشحن.
+                  </div>
+                </button>
+                <button
+                  type="button"
                   onClick={() => setBulkImportBillingMode('store_company_fees')}
                   className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
                     bulkImportBillingMode === 'store_company_fees'
@@ -1930,20 +1986,6 @@ export default function OrdersLifecycleHub({
                   <div className="text-xs font-black">تسعيرة المتجر + الرسوم القياسية</div>
                   <div className="text-[11px] opacity-80 mt-0.5">
                     يعتمد سعر شحن المحافظة بالمتجر + الضريبة والرسوم دون كشف تكلفة الناقل الداخلية.
-                  </div>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setBulkImportBillingMode('carrier_all_inclusive')}
-                  className={`p-3 rounded-xl border text-right transition-all cursor-pointer ${
-                    bulkImportBillingMode === 'carrier_all_inclusive'
-                      ? 'bg-indigo-50/80 dark:bg-indigo-950/40 border-indigo-400 dark:border-indigo-700 text-indigo-900 dark:text-indigo-200'
-                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-                  }`}
-                >
-                  <div className="text-xs font-black">خصم إجمالي مصاريف بوسطة</div>
-                  <div className="text-[11px] opacity-80 mt-0.5">
-                    خصم صافي مصاريف الشحن المعتمدة كما وردت في تسوية شركة الشحن.
                   </div>
                 </button>
               </div>

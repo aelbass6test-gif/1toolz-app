@@ -15,6 +15,13 @@ import { cfFetch } from '../services/cloudflareClient';
 import { showOrderWebNotification, isPendingOrderStatus } from '../utils/webNotification';
 import { buildOrderPlanSnapshot } from '../utils/merchantSubscriptions';
 import { ensureOrderMerchantSettlements } from '../utils/merchantAccounting';
+import {
+    applyShippingPointsDeltaToSettings,
+    calculateOrderShippingPointsCost,
+    getShippingPointsBalance,
+    isShippingPointsPaidOrder
+} from '../utils/shippingPointsWallet';
+import { inAppToast } from '../utils/inAppAlert';
 
 interface CreateOrderPageProps {
     orders: Order[];
@@ -335,6 +342,55 @@ const CreateOrderPage: React.FC<CreateOrderPageProps> = ({
             totalPrice: Math.round(finalCollectedTotal),
             advancePaymentHistory: advanceHistory.length > 0 ? advanceHistory : undefined
         } as Order;
+
+        // Shipping Points Wallet upfront deduction (if merchant/store selected shipping_points mode)
+        let latestCommerceState = settings.commerceState;
+        if (isShippingPointsPaidOrder(orderWithId)) {
+            const pointsBreakdown = calculateOrderShippingPointsCost(orderWithId, settings);
+            const currentPtsBalance = getShippingPointsBalance(settings, activeStore?.id);
+            if (pointsBreakdown.totalPoints > currentPtsBalance) {
+                inAppToast(
+                    `رصيد محفظة الشحن المقدم (${currentPtsBalance.toLocaleString()} ج.م) غير كافٍ لسداد (${pointsBreakdown.totalPoints.toLocaleString()} ج.م).`,
+                    'error'
+                );
+                confirmingOrderRef.current = false;
+                return;
+            }
+            const deductionNowIso = new Date().toISOString();
+            const { nextSettings } = applyShippingPointsDeltaToSettings({
+                settings,
+                storeId: activeStore?.id,
+                deltaPoints: -pointsBreakdown.totalPoints,
+                type: 'order_deduction',
+                orderId: orderWithId.id,
+                orderNumber: orderWithId.orderNumber,
+                titleAr: `خصم مصاريف شحن مقدم للأوردر #${orderWithId.orderNumber}`,
+                notes: `حسب إعدادات شركة الشحن: الشحن (${pointsBreakdown.baseShipping}) والتأمين (${pointsBreakdown.insuranceFee}) والمعاينة (${pointsBreakdown.inspectionFee}) والضريبة (${pointsBreakdown.vatValue}) وCOD (${pointsBreakdown.codFee})`,
+                performedBy: currentUser?.fullName || 'النظام',
+                txId: `SPT-ORD-${orderWithId.id}`,
+                breakdown: pointsBreakdown
+            });
+            latestCommerceState = nextSettings.commerceState;
+            orderWithId = {
+                ...orderWithId,
+                shippingBillingMode: 'shipping_points',
+                payWithBostaPoints: true,
+                shippingPointsDeducted: pointsBreakdown.totalPoints,
+                shippingPointsDeductedAt: deductionNowIso,
+                shippingAndInsuranceDeducted: true,
+                inspectionFeeDeducted: pointsBreakdown.inspectionFee > 0
+            };
+            setSettings(prev => ({
+                ...prev,
+                commerceState: latestCommerceState
+            }));
+        } else {
+            orderWithId = {
+                ...orderWithId,
+                shippingBillingMode: 'postpaid_cod',
+                payWithBostaPoints: false
+            };
+        }
 
         // Stamp merchant order with creation-time plan snapshot & deduct per-order manager fee if applicable
         if (orderWithId.merchantId || orderWithId.merchantName) {
@@ -712,6 +768,7 @@ const CreateOrderPage: React.FC<CreateOrderPageProps> = ({
                 orders: updatedOrders,
                 settings: {
                     ...(storeData.settings || settings),
+                    ...(latestCommerceState ? { commerceState: latestCommerceState } : {}),
                     cashHandovers: updatedHandovers
                 }
             };
@@ -867,6 +924,7 @@ const CreateOrderPage: React.FC<CreateOrderPageProps> = ({
                 orderData={newOrder}
                 setOrderData={setNewOrder}
                 settings={settings}
+                setSettings={setSettings}
                 isEditing={false}
                 customers={uniqueCustomers}
                 orders={orders}

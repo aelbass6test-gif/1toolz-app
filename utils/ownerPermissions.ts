@@ -58,11 +58,11 @@ export function getOwnerRouteRequiredPermission(pathname: string): Permission | 
   if (sub === '/inventory-transfers') return 'INVENTORY_MANAGE';
 
   if (sub === '/customers') return 'CUSTOMERS_VIEW';
-  if (sub === '/marketing') return 'MARKETING_MANAGE';
+  if (sub === '/marketing' || sub === '/omnichannel-auto') return 'MARKETING_MANAGE';
   if (sub === '/discounts') return 'DISCOUNTS_MANAGE';
   if (sub === '/reviews') return 'REVIEWS_MANAGE';
 
-  if (sub === '/wallet') return 'WALLET_VIEW';
+  if (sub === '/wallet' || sub === '/shipping-wallet') return 'WALLET_VIEW';
   if (sub === '/treasury' || sub === '/cash-management' || sub === '/reconciliation') return 'CASH_MANAGE';
   if (sub === '/expenses') return 'EXPENSES_MANAGE';
 

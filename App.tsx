@@ -52,6 +52,7 @@ const OrdersList = lazyWithRetry(() => import('./components/OrdersList'));
 const ProductsPage = lazyWithRetry(() => import('./components/ProductsPage'));
 const CustomersPage = lazyWithRetry(() => import('./components/CustomersPage'));
 const WalletPage = lazyWithRetry(() => import('./components/WalletPage'));
+const ShippingWalletPage = lazyWithRetry(() => import('./components/ShippingWalletPage'));
 const SettingsPage = lazyWithRetry(() => import('./components/SettingsPage'));
 const StorefrontPage = lazyWithRetry(() => import('./components/StorefrontPage'));
 const ProductDetailPage = lazyWithRetry(() => import('./components/ProductDetailPage'));
@@ -91,6 +92,7 @@ const PaymentSettingsPage = lazyWithRetry(() => import('./components/PaymentSett
 const DeveloperSettingsPage = lazyWithRetry(() => import('./components/DeveloperSettingsPage'));
 const TeamChatPage = lazyWithRetry(() => import('./components/TeamChatPage'));
 const WhatsAppPage = lazyWithRetry(() => import('./components/WhatsAppPage'));
+const OmnichannelAutoReplyPage = lazyWithRetry(() => import('./components/OmnichannelAutoReplyPage'));
 const EmployeesPage = lazyWithRetry(() => import('./components/EmployeesPage'));
 const EmployeesPayrollPage = lazyWithRetry(() => import('./components/EmployeesPayrollPage'));
 const ReportsPage = lazyWithRetry(() => import('./components/ReportsPage'));
@@ -2961,7 +2963,7 @@ export const AppComponent = () => {
                     const shouldFetchFull =
                         lastStoreMetaVersionRef.current === null ||
                         (remoteVersion !== null && remoteVersion !== lastStoreMetaVersionRef.current) ||
-                        now - lastFullStoreRefreshAtRef.current >= 120000;
+                        now - lastFullStoreRefreshAtRef.current >= 600000;
                     if (!shouldFetchFull) {
                         return null;
                     }
@@ -3004,21 +3006,21 @@ export const AppComponent = () => {
                         return { ...prev, [activeStoreId]: sanitizedStore };
                     });
                 },
-                15000
+                25000
             );
             unsubscribers.push(unsubStorePoll);
 
             const unsubWaPoll = subscribePolling(
                 async () => {
                     if (isSavingRef.current || isDirtyRef.current) return [];
-                    const res = await cfFetch<{ success: boolean; messages: any[] }>(`/api/db/whatsapp/${encodeURIComponent(activeStoreId)}/messages`);
+                    const res = await cfFetch<{ success: boolean; messages: any[] }>(`/api/db/whatsapp/${encodeURIComponent(activeStoreId)}/messages?limit=20`);
                     return res?.messages || [];
                 },
                 (messages) => {
                     if (!Array.isArray(messages)) return;
                     messages.slice(-10).forEach(notifyWhatsAppMessage);
                 },
-                25000
+                45000
             );
             unsubscribers.push(unsubWaPoll);
         }
@@ -3036,7 +3038,7 @@ export const AppComponent = () => {
                     isRefreshing.current = true;
                     setUsers(prev => JSON.stringify(prev) === sig ? prev : globalData.users);
                 },
-                30000
+                120000
             );
             unsubscribers.push(unsubUsersPoll);
         }
@@ -4058,6 +4060,7 @@ export const AppComponent = () => {
                       />
                     } />
                     <Route path="wallet" element={<WalletPage {...pageProps} activeStoreId={activeStoreId || undefined} />} />
+                    <Route path="shipping-wallet" element={<ShippingWalletPage {...pageProps} activeStoreId={activeStoreId || undefined} />} />
                     <Route path="subscription" element={<CommerceSubscriptionPage storeId={activeStoreId!} orders={pageProps.orders} settings={pageProps.settings} setSettings={pageProps.setSettings} wallet={pageProps.wallet} setWallet={pageProps.setWallet} currentUser={currentUser} users={users} allStoresData={allStoresData} setAllStoresData={setAllStoresData} />} />
                     <Route path="settings" element={<SettingsPage {...pageProps} onManualSave={currentUser?.isAdmin ? handleManualMigration : undefined} />} />
                     <Route path="customize-store" element={<StoreCustomizationPage {...pageProps} initialSection="colors" />} />
@@ -4087,6 +4090,7 @@ export const AppComponent = () => {
                     <Route path="employees-payroll" element={<ModuleFeatureGate moduleId="advanced_finance" settings={pageProps.settings} setSettings={pageProps.setSettings} currentUser={currentUser} users={users} allStoresData={allStoresData} setAllStoresData={setAllStoresData}><EmployeesPayrollPage {...pageProps} /></ModuleFeatureGate>} />
                     <Route path="team-chat" element={<TeamChatPage {...pageProps} activeStoreId={activeStoreId} />} />
                     <Route path="whatsapp" element={<ModuleFeatureGate moduleId="whatsapp_api" settings={pageProps.settings} setSettings={pageProps.setSettings} currentUser={currentUser} users={users} allStoresData={allStoresData} setAllStoresData={setAllStoresData}><WhatsAppPage {...pageProps} onRefresh={() => activeStoreId ? refreshStoreData(activeStoreId) : Promise.resolve()} /></ModuleFeatureGate>} />
+                    <Route path="omnichannel-auto" element={<OmnichannelAutoReplyPage settings={pageProps.settings} setSettings={pageProps.setSettings} products={pageProps.products} activeStoreId={activeStoreId} storeData={activeStoreId ? allStoresData[activeStoreId] : undefined} forceSync={pageProps.forceSync} />} />
                     <Route path="treasury" element={<ModuleFeatureGate moduleId="advanced_finance" settings={pageProps.settings} setSettings={pageProps.setSettings} currentUser={currentUser} users={users} allStoresData={allStoresData} setAllStoresData={setAllStoresData}><TreasuryPage settings={pageProps.settings} setSettings={pageProps.setSettings} treasury={pageProps.treasury} setTreasury={pageProps.setTreasury} wallet={pageProps.wallet} setWallet={pageProps.setWallet} orders={pageProps.orders} currentUser={currentUser} /></ModuleFeatureGate>} />
                     
                     {/* Coming Soon Routes */}

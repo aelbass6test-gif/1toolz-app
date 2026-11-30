@@ -15,12 +15,21 @@ export const isBosta = (companyName: string): boolean => {
  */
 export const isAllInclusiveSheetOrder = (order: Order | null | undefined): boolean => {
     if (!order) return false;
-    return order.platform === 'bosta_sheet_import' && order.sheetFeeBillingMode !== 'store_company_fees';
+    if (order.sheetFeeBillingMode === 'store_company_fees') return false;
+    if (order.platform === 'bosta_sheet_import') return true;
+    if (
+        order.codPayoutNetReceived !== undefined &&
+        order.codPayoutNetReceived !== null &&
+        !isNaN(Number(order.codPayoutNetReceived))
+    ) {
+        return true;
+    }
+    return false;
 };
 
 /**
  * Extracts Bosta's all-inclusive actual carrier fee (already including 14% VAT, insurance, COD, and zone surcharges)
- * for orders imported from Bosta reconciliation sheets (`platform === 'bosta_sheet_import'`).
+ * for orders imported from or settled via Bosta reconciliation sheets.
  */
 export const getBostaSheetActualCarrierFee = (order: Order): number => {
     const grossCod =
@@ -32,7 +41,12 @@ export const getBostaSheetActualCarrierFee = (order: Order): number => {
 
     // 1. Exact identity from Bosta sheet: Net Payout = COD - Total Bosta Fees
     if (order.codPayoutNetReceived !== undefined && order.codPayoutNetReceived !== null && !isNaN(Number(order.codPayoutNetReceived))) {
-        const impliedFee = Math.round((grossCod - Number(order.codPayoutNetReceived)) * 100) / 100;
+        const netPayoutVal = Number(order.codPayoutNetReceived);
+        const isUncollectedReturn = ['مرتجع', 'فشل_التوصيل', 'تمت_الاعادة_لشركة_الشحن', 'مرتجع_بعد_الاستلام', 'ملغي'].includes(order.status);
+        if (isUncollectedReturn && netPayoutVal <= 0) {
+            return Math.round(Math.abs(netPayoutVal) * 100) / 100;
+        }
+        const impliedFee = Math.round((grossCod - netPayoutVal) * 100) / 100;
         if (impliedFee > 0) return impliedFee;
     }
 
@@ -56,6 +70,70 @@ export const getBostaSheetActualCarrierFee = (order: Order): number => {
 
     // 4. Fallback to shippingFee
     return Math.round(Math.max(0, Number(order.shippingFee) || 0) * 100) / 100;
+};
+
+/**
+ * Shared single source of truth for order collection amount (cod) and full gross revenue (revenue).
+ */
+export const getOrderCollectionAmount = (
+    order: Order,
+    settings?: Settings,
+    type: 'revenue' | 'cod' = 'revenue'
+): number => {
+    if (!order) return 0;
+    if (!settings) return Math.max(0, Number(order.totalAmountOverride ?? order.totalPrice ?? 0) || 0);
+
+    const safeProductPrice = Number(order.productPrice) || 0;
+    const safeShippingFee = Number(order.shippingFee) || 0;
+    const safeTax = Number(order.tax) || 0;
+    const safeDiscount = Number(order.discount) || 0;
+    const safeAdvance = Number(order.advancePayment) || 0;
+
+    const isPosOrder = isPosOrDirectOrder(order);
+    const isBostaSheetImport = order.platform === 'bosta_sheet_import';
+    const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
+    const inspectionFeeAmount =
+        !isPosOrder && !isAllInclusiveSheet && (order.includeInspectionFee ?? true)
+            ? (order.inspectionFee !== undefined && order.inspectionFee !== null
+                ? Math.max(0, Number(order.inspectionFee) || 0)
+                : getEffectiveInspectionFee(order, settings))
+            : 0;
+    const inspectionFee =
+        order.inspectionFeePaidByCustomer !== false && order.includeInspectionFee !== false
+            ? inspectionFeeAmount
+            : 0;
+
+    const safeCredit = Number(order.creditAmount) || 0;
+    const safeReturnCash =
+        order.returnCashToCustomer && order.cashToReturnAmount
+            ? Number(order.cashToReturnAmount)
+            : 0;
+
+    const computedCOD = Math.max(
+        0,
+        Math.round(
+            safeProductPrice + safeShippingFee + safeTax - safeDiscount - safeAdvance + inspectionFee - safeCredit - safeReturnCash
+        )
+    );
+    const codAmount =
+        order.totalAmountOverride != null
+            ? Math.max(0, Math.round(Number(order.totalAmountOverride)))
+            : computedCOD;
+    const displayTotal =
+        (isBostaSheetImport || isAllInclusiveSheet) && order.totalPrice != null
+            ? Math.max(0, Number(order.totalPrice))
+            : order.source === 'synced' && order.totalPrice != null
+            ? Number(order.totalPrice) + inspectionFee
+            : codAmount;
+
+    if (type === 'cod') return displayTotal;
+
+    return (
+        displayTotal +
+        (isBostaSheetImport || isAllInclusiveSheet || order.totalAmountOverride != null || order.source !== 'synced'
+            ? safeAdvance + safeCredit + safeReturnCash
+            : 0)
+    );
 };
 
 export const getCompanySpecificFees = (settings?: Settings, companyName?: string) => {
@@ -683,13 +761,28 @@ export const calculateOrderProfitLoss = (order: Order, settings: Settings): {
   const compFees = getCompanySpecificFees(settings, order.shippingCompany);
   const useCustom = compFees?.useCustomFees ?? false;
   
-  const insuranceRate = isPos ? 0 : getEffectiveInsuranceRate(order, settings);
-  const inspectionCost = isPos ? 0 : getEffectiveInspectionFee(order, settings);
+  const isBostaSheetImport = order.platform === 'bosta_sheet_import';
+  const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
+
+  const insuranceRate = isPos || isAllInclusiveSheet ? 0 : getEffectiveInsuranceRate(order, settings);
+  const inspectionCost = isPos || isAllInclusiveSheet ? 0 : getEffectiveInspectionFee(order, settings);
   
-  const isInsured = isPos ? false : (order.isInsured ?? true);
-  const insuranceFee = isPos ? 0 : (isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0);
-  const effectiveInspectionCost = isPos || !(order.includeInspectionFee ?? true) ? 0 : inspectionCost;
-  const bostaVat = isPos ? 0 : calculateBostaVat(order, insuranceFee, settings);
+  const isInsured = isPos || isAllInclusiveSheet ? false : (order.isInsured ?? true);
+  const insuranceFee = isPos || isAllInclusiveSheet
+    ? 0
+    : (order.insuranceFee !== undefined && order.insuranceFee !== null
+        ? Math.max(0, Number(order.insuranceFee) || 0)
+        : (isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0));
+  const effectiveInspectionCost = isPos || isAllInclusiveSheet
+    ? 0
+    : (order.inspectionFee !== undefined && order.inspectionFee !== null
+        ? Math.max(0, Number(order.inspectionFee) || 0)
+        : (!(order.includeInspectionFee ?? true) ? 0 : inspectionCost));
+  const bostaVat = isPos || isAllInclusiveSheet
+    ? 0
+    : (order.vatValue !== undefined && order.vatValue !== null
+        ? Math.max(0, Number(order.vatValue) || 0)
+        : calculateBostaVat(order, insuranceFee, settings));
 
   const isFinanciallySettledSuccess = order.status === 'تم_التحصيل' || 
                                       order.status === 'مدفوعة' || 
@@ -699,19 +792,19 @@ export const calculateOrderProfitLoss = (order: Order, settings: Settings): {
                                       order.status === 'تم_الارسال' ||
                                       order.status === 'تم_الاستبدال';
 
-  const isBostaSheetImport = order.platform === 'bosta_sheet_import';
-  const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
-
   if (isFinanciallySettledSuccess || order.paymentStatus === 'مدفوع') {
     const isPos = order.channel === 'pos' || order.shippingCompany === 'كاشير - بيع مباشر' || order.shippingArea === 'نقطة البيع' || (order.id && order.id.startsWith('POS-'));
     const compFees = getCompanySpecificFees(settings, order.shippingCompany);
     const useCustom = compFees?.useCustomFees ?? false;
-    const effectiveInspectionCost = isPos || isAllInclusiveSheet ? 0 : getEffectiveInspectionFee(order, settings);
 
     const inspectionExpense = (!isPos && !isAllInclusiveSheet && (order.includeInspectionFee !== false)) ? effectiveInspectionCost : 0;
     const inspectionRevenue = (!isPos && !isAllInclusiveSheet && (order.includeInspectionFee !== false) && (order.inspectionFeePaidByCustomer !== false)) ? effectiveInspectionCost : 0;
 
-    const codFee = (order.status === 'مدفوعة' || isPos || isExchange || isAllInclusiveSheet) ? 0 : calculateCodFee(order, settings);
+    const codFee = (order.status === 'مدفوعة' || isPos || isExchange || isAllInclusiveSheet)
+      ? 0
+      : (order.codFee !== undefined && order.codFee !== null
+          ? Math.max(0, Number(order.codFee) || 0)
+          : calculateCodFee(order, settings));
 
     const itemsPriceSum = (order.items || []).reduce((sum, item) => sum + (Number(item.price || 0) * Number(item.quantity || 1)), 0);
     const safeProductPrice = order.status === 'تم_الاستبدال' ? 0 : ((Number(order.productPrice) && Number(order.productPrice) > 0) ? Number(order.productPrice) : itemsPriceSum);
@@ -733,7 +826,7 @@ export const calculateOrderProfitLoss = (order: Order, settings: Settings): {
     const baseExpectedRevenue = safeProductPrice + safeShippingFee + safeTax - safeDiscount + inspectionRevenue + flexShipRevenue + safeAdminFee;
     const extraMarkup = Number((order as any).externalProfitMarkup) || Number((order as any).dropshipCommission) || 0;
 
-    if (isBostaSheetImport) {
+    if (isBostaSheetImport || isAllInclusiveSheet) {
       // Exact sheet reconciliation math:
       // Gross Revenue = actual COD collected from customer (+ any advance).
       // Carrier Fees = Bosta's all-inclusive sheet fee OR itemized store shipping company fees if store_company_fees is selected.
@@ -878,14 +971,14 @@ export const calculateOrderShippingAndFees = (o: Order, settings: Settings): num
   const inspectionCost = getEffectiveInspectionFee(o, settings);
   
   const isInsured = o.isInsured ?? true;
-  const insuranceFee = (o.insuranceFee !== undefined && o.insuranceFee !== null && Number(o.insuranceFee) > 0)
-    ? Number(o.insuranceFee)
+  const insuranceFee = (o.insuranceFee !== undefined && o.insuranceFee !== null)
+    ? Math.max(0, Number(o.insuranceFee) || 0)
     : (isInsured ? calculateInsuranceFee(o, insuranceRate, settings) : 0);
-  const effectiveInspectionCost = (o.inspectionFee !== undefined && o.inspectionFee !== null && Number(o.inspectionFee) > 0)
-    ? Number(o.inspectionFee)
+  const effectiveInspectionCost = (o.inspectionFee !== undefined && o.inspectionFee !== null)
+    ? Math.max(0, Number(o.inspectionFee) || 0)
     : (o.includeInspectionFee === false ? 0 : inspectionCost);
-  const bostaVat = (o.vatValue !== undefined && o.vatValue !== null && Number(o.vatValue) > 0)
-    ? Number(o.vatValue)
+  const bostaVat = (o.vatValue !== undefined && o.vatValue !== null)
+    ? Math.max(0, Number(o.vatValue) || 0)
     : calculateBostaVat(o, insuranceFee, settings);
   
   const manualShippingFee = (o.isManualShippingOverride && o.shippingFee !== undefined) ? o.shippingFee : null;
@@ -900,7 +993,11 @@ export const calculateOrderShippingAndFees = (o: Order, settings: Settings): num
   const flexConfig = getEffectiveFlexShipConfig(o, settings);
 
   if (o.status === 'تم_الاستبدال' || o.status === 'تم_التحصيل' || o.status === 'مدفوعة' || o.status === 'تم_توصيلها' || o.status === 'تم_التوصيل') {
-    const codFee = (o.status === 'مدفوعة' || isPos) ? 0 : calculateCodFee(o, settings);
+    const codFee = (o.status === 'مدفوعة' || isPos)
+      ? 0
+      : (o.codFee !== undefined && o.codFee !== null
+          ? Math.max(0, Number(o.codFee) || 0)
+          : calculateCodFee(o, settings));
     const flexShipCompanyDeduction = (flexConfig.enabled && o.flexShipFeePaidByCustomer) ? flexConfig.flexShipCompanyFee : 0;
     const flexShipCollected = (flexConfig.enabled && o.flexShipFeePaidByCustomer) ? flexConfig.flexShipFee : 0;
     
@@ -1614,4 +1711,69 @@ export const stripConfidentialSheetDetailsFromNote = (text?: string | null): str
   return cleanedLines.join('\n').trim();
 };
 
+export type OrderWalletSlot =
+  | 'shipping_fee'
+  | 'shipping_overage'
+  | 'insurance_fee'
+  | 'vat_fee'
+  | 'inspection_fee'
+  | 'collection_deposit'
+  | 'cod_fee'
+  | 'return_fee'
+  | 'flexship_company_fee'
+  | 'flexship_fee';
 
+export const extractOrderNumberFromWalletTx = (tx?: {
+  orderNumber?: string;
+  note?: string;
+} | null): string => {
+  if (!tx) return '';
+  const direct = String(tx.orderNumber || '').trim();
+  if (direct) return direct.toUpperCase();
+  const note = String(tx.note || '');
+  const match = note.match(/#([^\s()\[\]]+)/);
+  return match && match[1] ? match[1].trim().toUpperCase() : '';
+};
+
+export const isOrderReversalWalletTx = (tx?: {
+  id?: string;
+  note?: string;
+} | null): boolean => {
+  if (!tx) return false;
+  const id = String(tx.id || '');
+  const note = String(tx.note || '');
+  return id.startsWith('revert_') || note.includes('عكس') || note.includes('إعادة');
+};
+
+export const getOrderWalletSlot = (tx?: {
+  id?: string;
+  note?: string;
+  orderNumber?: string;
+  orderId?: string;
+  category?: string;
+} | null): { slot: OrderWalletSlot; orderNumberKey: string; compositeKey: string } | null => {
+  if (!tx || !tx.id) return null;
+  const id = String(tx.id);
+  if (id.startsWith('revert_') || isOrderReversalWalletTx(tx)) return null;
+
+  let slot: OrderWalletSlot | null = null;
+  if (id.startsWith('ship_diff_')) slot = 'shipping_overage';
+  else if (id.startsWith('ship_')) slot = 'shipping_fee';
+  else if (id.startsWith('insure_')) slot = 'insurance_fee';
+  else if (id.startsWith('vat_')) slot = 'vat_fee';
+  else if (id.startsWith('insp_expense_')) slot = 'inspection_fee';
+  else if (id.startsWith('collect_heal_') || id.startsWith('collect_')) slot = 'collection_deposit';
+  else if (id.startsWith('cod_')) slot = 'cod_fee';
+  else if (id.startsWith('return_')) slot = 'return_fee';
+  else if (id.startsWith('flexship_company_')) slot = 'flexship_company_fee';
+  else if (id.startsWith('flexship_')) slot = 'flexship_fee';
+
+  if (!slot) return null;
+  const orderNumberKey = extractOrderNumberFromWalletTx(tx);
+  if (!orderNumberKey) return null;
+  return {
+    slot,
+    orderNumberKey,
+    compositeKey: `${slot}::${orderNumberKey}`
+  };
+};

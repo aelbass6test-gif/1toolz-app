@@ -1,10 +1,12 @@
 import React from 'react';
 import { useParams } from 'react-router-dom';
 import {
+  CodCloudState,
   CodSettlementBatch,
   CodSheetAmountMode,
   CodSheetColumnProfile,
   Order,
+  OrderCodOperationsSnapshot,
   OrderItem,
   OrderStatus,
   PaymentStatus,
@@ -23,17 +25,26 @@ import {
   SheetOrderUpdatePayload
 } from './SheetOrderLinkAndImportModal';
 import { deleteStoreItem, deleteStoreItems } from '../services/databaseService';
+import { BlacklistEntry, saveBlacklistEntry } from '../utils/fraudShield';
+import { isDateLockedByPeriods } from '../utils/codExecutiveTools';
 import {
   calculateBostaVat,
   calculateCodFee,
   calculateInsuranceFee,
+  extractOrderNumberFromWalletTx,
   getCompanySpecificFees,
   getEffectiveInspectionFee,
   getEffectiveInsuranceRate,
   getEffectiveReturnShippingFee,
+  getOrderWalletSlot,
   isAllInclusiveSheetOrder,
+  isOrderReversalWalletTx,
   stripConfidentialSheetDetailsFromNote
 } from '../utils/financials';
+import {
+  getEffectivePrepaidShippingPoints,
+  isShippingPointsPaidOrder
+} from '../utils/shippingPointsWallet';
 
 interface ExcelReconciliationPageProps {
   allStoresData: Record<string, StoreData>;
@@ -80,6 +91,64 @@ export default function ExcelReconciliationPage({
     updateStoreData(storeId, draft => {
       draft.settings.codExpectedPayoutGraceDays = graceDays;
     });
+  };
+
+  const handleUpdateCodCloudState = (nextState: CodCloudState) => {
+    updateStoreData(storeId, draft => {
+      draft.settings.codCloudState = nextState;
+    });
+  };
+
+  const handleRecordMerchantWalletPayout = (params: {
+    amount: number;
+    accountName: string;
+    reference?: string;
+    note?: string;
+  }): { walletTxId: string } | null => {
+    const cleanAmount = Math.round(Math.max(0, Number(params.amount) || 0) * 100) / 100;
+    if (cleanAmount <= 0) return null;
+    const nowIso = new Date().toISOString();
+    const walletTxId = `payout_cod_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    updateStoreData(storeId, draft => {
+      if (!draft.wallet) {
+        draft.wallet = { balance: 0, transactions: [] };
+      }
+      if (!Array.isArray(draft.wallet.transactions)) {
+        draft.wallet.transactions = [];
+      }
+      const tx: Transaction = {
+        id: walletTxId,
+        type: 'سحب',
+        amount: cleanAmount,
+        date: nowIso,
+        note:
+          params.note?.trim() ||
+          `صرف طلب سحب من خزينة التحصيلات (${params.accountName})${
+            params.reference ? ` — مرجع: ${params.reference}` : ''
+          }`,
+        category: 'wallet_withdrawal',
+        status: 'completed'
+      };
+      draft.wallet.transactions = [tx, ...draft.wallet.transactions];
+      draft.wallet.balance =
+        Math.round(((Number(draft.wallet.balance) || 0) - cleanAmount) * 100) / 100;
+
+      const logs = draft.settings.activityLogs || [];
+      logs.unshift({
+        id: `log_payout_${Date.now()}`,
+        user: operator,
+        action: 'صرف سحب للتاجر من خزينة التحصيلات البنكية',
+        details: `مبلغ ${cleanAmount} ج.م من ${params.accountName}${
+          params.reference ? ` (مرجع: ${params.reference})` : ''
+        }`,
+        date: nowIso,
+        timestamp: Date.now()
+      });
+      draft.settings.activityLogs = logs.slice(0, 400);
+    });
+
+    return { walletTxId };
   };
 
   const handleSettleBatch = (params: {
@@ -164,7 +233,47 @@ export default function ExcelReconciliationPage({
           walletBalanceDelta += sheetGrossCod;
         }
 
-        if (sheetGrossCod > 0 && !isAllInclusiveSheetOrder(updatedOrder)) {
+        const isPrepaidShipping =
+          isShippingPointsPaidOrder(updatedOrder) && !updatedOrder.shippingPointsRefundedAt;
+
+        if (sheetGrossCod > 0 && isPrepaidShipping) {
+          const carrierActualFees =
+            Math.round(
+              (Number(row.sheetFeesAmount) > 0
+                ? Number(row.sheetFeesAmount)
+                : Math.max(0, sheetGrossCod - (Number(row.sheetNetPayout) || 0))) * 100
+            ) / 100;
+          const prepaidAmt = getEffectivePrepaidShippingPoints(updatedOrder);
+          const overageDiff =
+            carrierActualFees > prepaidAmt + 0.01
+              ? Math.round((carrierActualFees - prepaidAmt) * 100) / 100
+              : 0;
+          if (overageDiff > 0) {
+            const diffTxId = `ship_diff_${order.id}`;
+            const hasDiffTx =
+              preExistingTxs.some(t => t.id === diffTxId) ||
+              walletTxsToAdd.some(t => t.id === diffTxId);
+            if (!hasDiffTx) {
+              walletTxsToAdd.push({
+                id: diffTxId,
+                type: 'سحب',
+                amount: overageDiff,
+                date: nowIso,
+                note: `خصم فرق وزن/حجم شركة الشحن عن الشحن المقدم أوردر #${order.orderNumber} (المقدم ${prepaidAmt} ج.م مقابل ${carrierActualFees} ج.م بالشيت)`,
+                category: 'shipping',
+                status: 'completed',
+                orderId: order.id,
+                orderNumber: order.orderNumber,
+                details: { codBatchId: batchId, isWeightSizeOverage: true }
+              });
+              createdWalletTxIds.push(diffTxId);
+              walletBalanceDelta -= overageDiff;
+            }
+            updatedOrder.shippingOverageDeducted = overageDiff;
+          } else {
+            delete updatedOrder.shippingOverageDeducted;
+          }
+        } else if (sheetGrossCod > 0 && !isAllInclusiveSheetOrder(updatedOrder)) {
           const codTxId = `cod_${order.id}`;
           const hasCodTx =
             preExistingTxs.some(
@@ -261,6 +370,17 @@ export default function ExcelReconciliationPage({
   };
 
   const handleReverseBatch = (batch: CodSettlementBatch) => {
+    const locked = isDateLockedByPeriods(
+      batch.createdAt,
+      storeData.settings.codCloudState?.lockedPeriods || []
+    );
+    if (locked) {
+      showToast?.(
+        `لا يمكن عكس الدفعة ${batch.batchNumber} لأنها تقع داخل الفترة المحاسبية المقفلة (${locked.label}).`,
+        'error'
+      );
+      return;
+    }
     const settledSet = new Set(batch.settledOrderIds || []);
     const batchWalletIdSet = new Set(batch.walletTxIds || []);
     const nowIso = new Date().toISOString();
@@ -284,6 +404,7 @@ export default function ExcelReconciliationPage({
         delete reverted.codPayoutExpectedNet;
         delete reverted.codPayoutDiff;
         delete reverted.codPayoutSheetRef;
+        delete reverted.shippingOverageDeducted;
         return reverted;
       });
 
@@ -516,6 +637,7 @@ export default function ExcelReconciliationPage({
       isActiveShipment &&
       (walletShippingFee > 0 || safeInsFee > 0 || safeVatVal > 0 || safeInspFee > 0 || safeReturnFee > 0);
 
+    const resolvedCarrier = payload.shippingCompany || payload.sheetRow.carrierName || 'بوسطة';
     const newOrder: Order = {
       id: newId,
       createdAt: nowIso,
@@ -529,7 +651,7 @@ export default function ExcelReconciliationPage({
       waybillNumber: payload.sheetRow.trackingKey,
       bostaTrackingNumber: payload.sheetRow.trackingKey,
       date: payload.sheetRow.sheetDeliveredAt || payload.sheetRow.sheetDate || nowIso.slice(0, 10),
-      shippingCompany: 'بوسطة',
+      shippingCompany: resolvedCarrier,
       shippingArea: payload.city || 'غير محدد',
       customerName: payload.customerName,
       customerPhone: payload.customerPhone,
@@ -580,7 +702,32 @@ export default function ExcelReconciliationPage({
     };
 
     let deductedUnits = 0;
+    let skippedExistingOrder = false;
     updateStoreData(storeId, draft => {
+      const trackNorm = normalizeTrackingCode(payload.sheetRow.trackingKey);
+      const refNorm = normalizeTrackingCode(payload.sheetRow.businessRefKey);
+      const numNorm = normalizeTrackingCode(payload.orderNumber);
+      const alreadyExists = (draft.orders || []).some(o => {
+        const candidates = [
+          o.waybillNumber,
+          o.bostaTrackingNumber,
+          o.turboTrackingNumber,
+          o.referenceNumber,
+          o.orderNumber
+        ]
+          .map(normalizeTrackingCode)
+          .filter(Boolean);
+        return (
+          (trackNorm && candidates.includes(trackNorm)) ||
+          (refNorm && candidates.includes(refNorm)) ||
+          (numNorm && candidates.includes(numNorm))
+        );
+      });
+      if (alreadyExists) {
+        skippedExistingOrder = true;
+        return;
+      }
+
       draft.orders = [newOrder, ...(draft.orders || [])];
 
       if (!draft.wallet) {
@@ -599,7 +746,11 @@ export default function ExcelReconciliationPage({
           type: 'سحب',
           amount: walletShippingFee,
           date: nowIso,
-          note: `مصاريف شحن أوردر #${payload.orderNumber}${safeCodAmount === 0 ? ' (تحصيل 0 - بوسطة)' : ' (بوسطة)'}`,
+          note: `مصاريف شحن أوردر #${payload.orderNumber}${
+            safeCodAmount === 0
+              ? ` (تحصيل 0 - ${resolvedCarrier})`
+              : ` (${resolvedCarrier})`
+          }`,
           category: 'shipping',
           status: 'completed',
           orderId: newId,
@@ -701,10 +852,32 @@ export default function ExcelReconciliationPage({
 
       if (walletTxsToAdd.length > 0) {
         const existingIds = new Set(draft.wallet.transactions.map(t => t.id));
-        const uniqueNew = walletTxsToAdd.filter(t => !existingIds.has(t.id));
+        const reversedOrderKeys = new Set(
+          draft.wallet.transactions
+            .filter(isOrderReversalWalletTx)
+            .map(extractOrderNumberFromWalletTx)
+            .filter(Boolean)
+        );
+        const existingSlots = new Set(
+          draft.wallet.transactions
+            .map(t => getOrderWalletSlot(t))
+            .filter((s): s is NonNullable<typeof s> => Boolean(s && !reversedOrderKeys.has(s.orderNumberKey)))
+            .map(s => s.compositeKey)
+        );
+        const uniqueNew = walletTxsToAdd.filter(t => {
+          if (existingIds.has(t.id)) return false;
+          const slot = getOrderWalletSlot(t);
+          if (slot && existingSlots.has(slot.compositeKey)) return false;
+          if (slot) existingSlots.add(slot.compositeKey);
+          return true;
+        });
         if (uniqueNew.length > 0) {
+          const appliedDelta = uniqueNew.reduce(
+            (sum, t) => sum + (t.type === 'إيداع' ? t.amount : -t.amount),
+            0
+          );
           draft.wallet.transactions = [...uniqueNew, ...draft.wallet.transactions];
-          draft.wallet.balance = Math.round(((Number(draft.wallet.balance) || 0) + balanceDelta) * 100) / 100;
+          draft.wallet.balance = Math.round(((Number(draft.wallet.balance) || 0) + appliedDelta) * 100) / 100;
         }
       }
 
@@ -756,6 +929,9 @@ export default function ExcelReconciliationPage({
       });
       draft.settings.activityLogs = logs.slice(0, 400);
     });
+    if (skippedExistingOrder) {
+      showToast?.(`الأوردر #${payload.orderNumber} مسجّل بالفعل في المتجر؛ تم منع التكرار`, 'error');
+    }
   };
 
   const handleLinkOrderWithSettlement = (payload: SheetOrderLinkUpdatePayload) => {
@@ -812,14 +988,27 @@ export default function ExcelReconciliationPage({
       ? Math.round(Math.max(0, Number(payload.customerShippingFee) || 0) * 100) / 100
       : Math.round(Math.max(0, Number(payload.walletShippingFee) || 0) * 100) / 100;
     const isActiveShipment = payload.status !== 'قيد_التنفيذ';
-    const shouldDeductShipping = walletShippingFee > 0 && isActiveShipment;
+    const preUpdateOrder = (storeData.orders || []).find(o => o.id === payload.orderId);
+    const isPrepaidShipping =
+      Boolean(preUpdateOrder && isShippingPointsPaidOrder(preUpdateOrder) && !preUpdateOrder.shippingPointsRefundedAt);
+    const prepaidAmt = isPrepaidShipping ? getEffectivePrepaidShippingPoints(preUpdateOrder) : 0;
+    const sheetActualFees =
+      Math.round(
+        Math.max(0, Number(payload.sheetRow?.sheetFeesAmount) || Number(payload.walletShippingFee) || 0) * 100
+      ) / 100;
+    const weightSizeOverage =
+      isPrepaidShipping && isActiveShipment && sheetActualFees > prepaidAmt + 0.01
+        ? Math.round((sheetActualFees - prepaidAmt) * 100) / 100
+        : 0;
+
+    const shouldDeductShipping = !isPrepaidShipping && walletShippingFee > 0 && isActiveShipment;
     const shouldDepositCollection = safeCodAmount > 0 && payload.status === 'تم_التحصيل';
 
-    const safeInsFee = isStoreCompanyMode && isActiveShipment ? Math.round(Math.max(0, Number(payload.insuranceFee) || 0) * 100) / 100 : 0;
-    const safeVatVal = isStoreCompanyMode && isActiveShipment ? Math.round(Math.max(0, Number(payload.vatValue) || 0) * 100) / 100 : 0;
-    const safeInspFee = isStoreCompanyMode && isActiveShipment ? Math.round(Math.max(0, Number(payload.inspectionFee) || 0) * 100) / 100 : 0;
-    const safeCodFee = isStoreCompanyMode && shouldDepositCollection ? Math.round(Math.max(0, Number(payload.codFee) || 0) * 100) / 100 : 0;
-    const safeReturnFee = isStoreCompanyMode && isActiveShipment ? Math.round(Math.max(0, Number(payload.returnShippingFee) || 0) * 100) / 100 : 0;
+    const safeInsFee = !isPrepaidShipping && isStoreCompanyMode && isActiveShipment ? Math.round(Math.max(0, Number(payload.insuranceFee) || 0) * 100) / 100 : 0;
+    const safeVatVal = !isPrepaidShipping && isStoreCompanyMode && isActiveShipment ? Math.round(Math.max(0, Number(payload.vatValue) || 0) * 100) / 100 : 0;
+    const safeInspFee = !isPrepaidShipping && isStoreCompanyMode && isActiveShipment ? Math.round(Math.max(0, Number(payload.inspectionFee) || 0) * 100) / 100 : 0;
+    const safeCodFee = !isPrepaidShipping && isStoreCompanyMode && shouldDepositCollection ? Math.round(Math.max(0, Number(payload.codFee) || 0) * 100) / 100 : 0;
+    const safeReturnFee = !isPrepaidShipping && isStoreCompanyMode && isActiveShipment ? Math.round(Math.max(0, Number(payload.returnShippingFee) || 0) * 100) / 100 : 0;
 
     const feeSpecs: Array<{
       id: string;
@@ -831,7 +1020,11 @@ export default function ExcelReconciliationPage({
         id: `ship_${payload.orderId}`,
         amount: shouldDeductShipping ? walletShippingFee : 0,
         category: 'shipping',
-        note: `مصاريف شحن أوردر #${payload.orderNumber}${safeCodAmount === 0 ? ' (تحصيل 0 - بوسطة)' : ' (بوسطة)'}`
+        note: `مصاريف شحن أوردر #${payload.orderNumber}${
+          safeCodAmount === 0
+            ? ` (تحصيل 0 - ${payload.sheetRow.carrierName || 'بوسطة'})`
+            : ` (${payload.sheetRow.carrierName || 'بوسطة'})`
+        }`
       },
       {
         id: `insure_${payload.orderId}`,
@@ -862,6 +1055,12 @@ export default function ExcelReconciliationPage({
         amount: safeCodFee,
         category: 'cod',
         note: `خصم رسوم COD أوردر #${payload.orderNumber}`
+      },
+      {
+        id: `ship_diff_${payload.orderId}`,
+        amount: weightSizeOverage,
+        category: 'shipping',
+        note: `خصم فرق وزن/حجم شركة الشحن عن الشحن المقدم أوردر #${payload.orderNumber} (المقدم ${prepaidAmt} ج.م مقابل ${sheetActualFees} ج.م)`
       }
     ];
     const targetFeeMap = new Map(feeSpecs.map(s => [s.id, s]));
@@ -928,14 +1127,17 @@ export default function ExcelReconciliationPage({
           inspectionFeeDeducted: isStoreCompanyMode && safeInspFee > 0 && isActiveShipment,
           vatValue: isStoreCompanyMode ? safeVatVal : 0,
           shippingVatRate: isStoreCompanyMode ? payload.shippingVatRate : 0,
-          codFee: isStoreCompanyMode ? safeCodFee : 0,
-          returnFeeDeducted: isStoreCompanyMode && safeReturnFee > 0 && isActiveShipment,
+          codFee: isPrepaidShipping ? order.codFee : (isStoreCompanyMode ? safeCodFee : 0),
+          returnFeeDeducted: !isPrepaidShipping && isStoreCompanyMode && safeReturnFee > 0 && isActiveShipment,
           shippingAndInsuranceDeducted:
-            shouldDeductShipping || safeInsFee > 0 || safeVatVal > 0 || safeInspFee > 0 || order.shippingAndInsuranceDeducted,
+            isPrepaidShipping || shouldDeductShipping || safeInsFee > 0 || safeVatVal > 0 || safeInspFee > 0 || order.shippingAndInsuranceDeducted,
+          shippingOverageDeducted: weightSizeOverage > 0 ? weightSizeOverage : undefined,
           notes: stripConfidentialSheetDetailsFromNote(payload.notes),
           internalNotes: stripConfidentialSheetDetailsFromNote(order.internalNotes),
           codPayoutNetReceived: payload.sheetRow.sheetNetPayout,
-          codPayoutExpectedNet: Math.round((safeCodAmount - payload.customerShippingFee) * 100) / 100,
+          codPayoutExpectedNet: isPrepaidShipping
+            ? Math.round((safeCodAmount - weightSizeOverage) * 100) / 100
+            : Math.round((safeCodAmount - payload.customerShippingFee) * 100) / 100,
           codPayoutDiff: payload.shippingSpread,
           updatedAt: nowIso
         };
@@ -1349,6 +1551,18 @@ export default function ExcelReconciliationPage({
       }
 
       const existingTxIds = new Set(draft.wallet.transactions.map(t => t.id));
+      const bulkReversedOrderKeys = new Set(
+        draft.wallet.transactions
+          .filter(isOrderReversalWalletTx)
+          .map(extractOrderNumberFromWalletTx)
+          .filter(Boolean)
+      );
+      const existingOrderSlots = new Set(
+        draft.wallet.transactions
+          .map(t => getOrderWalletSlot(t))
+          .filter((s): s is NonNullable<typeof s> => Boolean(s && !bulkReversedOrderKeys.has(s.orderNumberKey)))
+          .map(s => s.compositeKey)
+      );
       const newOrders: Order[] = [];
       const walletTxsToAdd: Transaction[] = [];
       let walletDelta = 0;
@@ -1466,6 +1680,7 @@ export default function ExcelReconciliationPage({
         const orderNumber = row.businessRefKey || `BST-${row.trackingKey.slice(-6)}`;
         const shippingSpread = Math.round((customerShippingFee - actualCarrierFee) * 100) / 100;
 
+        const resolvedBulkCarrier = row.carrierName || 'بوسطة';
         const baseDraftOrder: Order = {
           id: newId,
           createdAt: nowIso,
@@ -1479,7 +1694,7 @@ export default function ExcelReconciliationPage({
           waybillNumber: row.trackingKey,
           bostaTrackingNumber: row.trackingKey,
           date: row.sheetDeliveredAt || row.sheetDate || nowIso.slice(0, 10),
-          shippingCompany: 'بوسطة',
+          shippingCompany: resolvedBulkCarrier,
           shippingArea: row.dropoffCity || 'غير محدد',
           customerName: row.customerName || `عميل #${row.trackingKey.slice(-4)}`,
           customerPhone: row.phoneRaw || '',
@@ -1506,8 +1721,8 @@ export default function ExcelReconciliationPage({
             safeCod === 0
               ? 'تحصيل 0 (تسوية شركة الشحن — خصم الشحن فقط من المحفظة)'
               : 'مبلغ التحصيل المعتمد من شركة الشحن',
-          isInsured: isStoreCompanyMode ? getEffectiveInsuranceRate({ shippingCompany: 'بوسطة' } as Order, draft.settings) > 0 : false,
-          includeInspectionFee: isStoreCompanyMode ? getEffectiveInspectionFee({ shippingCompany: 'بوسطة' } as Order, draft.settings) > 0 : false,
+          isInsured: isStoreCompanyMode ? getEffectiveInsuranceRate({ shippingCompany: resolvedBulkCarrier } as Order, draft.settings) > 0 : false,
+          includeInspectionFee: isStoreCompanyMode ? getEffectiveInspectionFee({ shippingCompany: resolvedBulkCarrier } as Order, draft.settings) > 0 : false,
           inspectionFeePaidByCustomer: false,
           weight: totalWeight,
           discount: 0,
@@ -1573,7 +1788,10 @@ export default function ExcelReconciliationPage({
 
         const pushTx = (tx: Transaction) => {
           if (existingTxIds.has(tx.id)) return;
+          const slot = getOrderWalletSlot(tx);
+          if (slot && existingOrderSlots.has(slot.compositeKey)) return;
           existingTxIds.add(tx.id);
+          if (slot) existingOrderSlots.add(slot.compositeKey);
           walletTxsToAdd.push(tx);
           walletDelta += tx.type === 'إيداع' ? tx.amount : -tx.amount;
         };
@@ -1584,7 +1802,9 @@ export default function ExcelReconciliationPage({
             type: 'سحب',
             amount: walletShipFee,
             date: nowIso,
-            note: `مصاريف شحن أوردر #${orderNumber}${safeCod === 0 ? ' (تحصيل 0 - بوسطة)' : ' (بوسطة)'}`,
+            note: `مصاريف شحن أوردر #${orderNumber}${
+              safeCod === 0 ? ` (تحصيل 0 - ${resolvedBulkCarrier})` : ` (${resolvedBulkCarrier})`
+            }`,
             category: 'shipping',
             status: 'completed',
             orderId: newId,
@@ -1704,14 +1924,72 @@ export default function ExcelReconciliationPage({
     };
   };
 
+  const handleBlockFraudCustomers = (entries: BlacklistEntry[]): number => {
+    if (!entries.length) return 0;
+    let latestList: BlacklistEntry[] = [];
+    for (const entry of entries) {
+      latestList = saveBlacklistEntry(entry, storeId);
+    }
+    updateStoreData(storeId, draft => {
+      draft.settings.fraudBlacklist = latestList;
+    });
+    return entries.length;
+  };
+
+  const handleSyncOrdersCodOperations = (
+    updates: Array<{
+      orderId: string;
+      waybillNumber?: string;
+      codOperations: OrderCodOperationsSnapshot;
+    }>
+  ): number => {
+    if (!updates.length) return 0;
+    const byId = new Map(updates.map(u => [u.orderId, u]));
+    let changedCount = 0;
+    updateStoreData(storeId, draft => {
+      draft.orders = (draft.orders || []).map(ord => {
+        const upd = byId.get(ord.id);
+        if (!upd) return ord;
+        const prev = ord.codOperations;
+        const next = upd.codOperations;
+        const waybillToFill =
+          upd.waybillNumber && !ord.waybillNumber && !ord.bostaTrackingNumber
+            ? upd.waybillNumber
+            : undefined;
+        const unchanged =
+          !waybillToFill &&
+          prev &&
+          prev.lifecycleStage === next.lifecycleStage &&
+          prev.cashoutId === next.cashoutId &&
+          prev.bankVerified === next.bankVerified &&
+          prev.treasuryDeposited === next.treasuryDeposited &&
+          prev.sheetNetPayout === next.sheetNetPayout &&
+          prev.adjustmentsTotal === next.adjustmentsTotal &&
+          prev.activeClaimId === next.activeClaimId &&
+          prev.bankMatchedFileName === next.bankMatchedFileName &&
+          prev.trueNetProfit === next.trueNetProfit;
+        if (unchanged) return ord;
+        changedCount += 1;
+        return {
+          ...ord,
+          ...(waybillToFill ? { waybillNumber: waybillToFill } : {}),
+          codOperations: next
+        };
+      });
+    });
+    return changedCount;
+  };
+
   return (
-    <div className="min-h-screen bg-[#f8fafc] dark:bg-[#060a12] px-3 sm:px-5 lg:px-7 py-4 sm:py-6">
-      <CodHunterWorkspace
+    <div className="min-h-screen bg-slate-50/70 dark:bg-[#060a12] px-3 sm:px-6 lg:px-8 py-5 sm:py-6">
+      <div className="max-w-[1600px] mx-auto">
+        <CodHunterWorkspace
         storeId={storeId}
         storeName={storeDisplayName}
         orders={storeData.orders || []}
         settings={storeData.settings}
         treasuryAccounts={storeData.treasury?.accounts || []}
+        treasuryTransactions={storeData.treasury?.transactions || []}
         storeWallet={storeData.wallet}
         allowBatchSettlement={true}
         showBackToDashboard={true}
@@ -1726,6 +2004,12 @@ export default function ExcelReconciliationPage({
         onDeleteOrderFromStore={handleDeleteOrderFromStore}
         onBulkSyncSheetStatuses={handleBulkSyncSheetStatuses}
         onBulkCreateOrdersFromSheet={handleBulkCreateOrdersFromSheet}
+        onBlockFraudCustomers={handleBlockFraudCustomers}
+        onSyncOrdersCodOperations={handleSyncOrdersCodOperations}
+        currentUserName={operator}
+        codCloudState={storeData.settings.codCloudState}
+        onUpdateCodCloudState={handleUpdateCodCloudState}
+        onRecordMerchantWalletPayout={handleRecordMerchantWalletPayout}
         onNotify={(msg, type) => {
           if (showToast) {
             try {
@@ -1736,6 +2020,7 @@ export default function ExcelReconciliationPage({
           }
         }}
       />
+      </div>
     </div>
   );
 }

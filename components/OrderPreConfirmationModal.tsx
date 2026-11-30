@@ -1,7 +1,13 @@
 import React from 'react';
 import { Order, Settings } from '../types';
 import { calculateInsuranceFee, getStandardShippingFee, calculateCodFee } from '../utils/financials';
-import { AlertTriangle } from 'lucide-react';
+import { findBostaOutOfCoverageMatches, isBostaCarrierName } from '../utils/bostaOutOfCoverage';
+import {
+    calculateOrderShippingPointsCost,
+    getShippingPointsBalance,
+    isShippingPointsPaidOrder
+} from '../utils/shippingPointsWallet';
+import { AlertTriangle, Coins, ShieldAlert } from 'lucide-react';
 
 interface OrderPreConfirmationModalProps {
     order: Omit<Order, 'id'>;
@@ -41,6 +47,25 @@ export const OrderPreConfirmationModal: React.FC<OrderPreConfirmationModalProps>
         ? Math.max(0, Math.round(Number((order as any).totalAmountOverride)))
         : baseTotal;
 
+    const isPointsBilling = isShippingPointsPaidOrder(order);
+    const pointsCost = isPointsBilling
+        ? calculateOrderShippingPointsCost({ ...order, totalPrice: total, vatValue, insuranceFee, inspectionFee }, settings)
+        : null;
+    const currentPointsBalance = getShippingPointsBalance(settings, order.store_id);
+    const insufficientPoints = Boolean(isPointsBilling && pointsCost && pointsCost.totalPoints > currentPointsBalance);
+
+    const bostaOutMatch = isBostaCarrierName(order.shippingCompany)
+        ? findBostaOutOfCoverageMatches(
+            {
+                governorate: order.governorate,
+                city: order.city,
+                shippingArea: order.shippingArea,
+                customerAddress: order.customerAddress,
+            },
+            settings?.bostaConfig
+        )[0]
+        : undefined;
+
     return (
         <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 bg-slate-950/70 backdrop-blur-md animate-in fade-in duration-200">
             <div className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-[32px] shadow-2xl p-7 text-center animate-in zoom-in-95 duration-300 border border-slate-200/80 dark:border-slate-800 relative overflow-hidden">
@@ -51,6 +76,37 @@ export const OrderPreConfirmationModal: React.FC<OrderPreConfirmationModalProps>
                 </div>
                 <h2 className="text-2xl font-black text-slate-900 dark:text-white mb-2">مراجعة الحسابات وتأكيد الطلب</h2>
                 <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 mb-6">يرجى التأكد من الحسابات المالية والرسوم قبل ترحيل الطلب للنظام</p>
+
+                {bostaOutMatch && (
+                    <div className="mb-4 p-3.5 rounded-2xl bg-rose-50 dark:bg-rose-950/40 border border-rose-300 dark:border-rose-800 text-right flex items-start gap-2.5 text-xs text-rose-800 dark:text-rose-200">
+                        <ShieldAlert size={18} className="shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                        <div>
+                            <div className="font-black">تنبيه بوسطة: المنطقة ({bostaOutMatch.item.governorate} · {bostaOutMatch.item.fullName}) مسجلة خارج التغطية</div>
+                            <div className="text-[11px] opacity-85 mt-0.5">هذا التنبيه خاص بشركة بوسطة فقط — يمكنك المتابعة أو الرجوع لتغيير شركة الشحن.</div>
+                        </div>
+                    </div>
+                )}
+
+                {isPointsBilling && pointsCost && (
+                    <div className={`mb-4 p-3.5 rounded-2xl border text-right flex items-start gap-2.5 text-xs ${
+                        insufficientPoints
+                            ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                            : 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200'
+                    }`}>
+                        <Coins size={18} className="shrink-0 mt-0.5" />
+                        <div className="flex-1 space-y-1">
+                            <div className="font-black flex items-center justify-between gap-2">
+                                <span>سداد مصاريف الشحن من محفظة الشحن المقدم</span>
+                                <span className="font-mono">-{pointsCost.totalPoints.toLocaleString()} ج.م</span>
+                            </div>
+                            <div className="text-[11px] opacity-90">
+                                {insufficientPoints
+                                    ? `رصيد محفظة الشحن المقدم (${currentPointsBalance.toLocaleString()} ج.م) غير كافٍ! ارجع للتعديل واختر الخصم بعد التحصيل أو اشحن المحفظة.`
+                                    : `رصيدك المتبقي بعد الخصم: ${(currentPointsBalance - pointsCost.totalPoints).toLocaleString()} ج.م · عند التحصيل يصلك كامل مبلغ (${total.toLocaleString()} ج.م) في المحفظة المركزية (مع خصم فرق الوزن/الحجم فقط إن وُجد).`}
+                            </div>
+                        </div>
+                    </div>
+                )}
                 
                 <div className="space-y-3 text-right bg-slate-50/80 dark:bg-slate-800/40 p-5 rounded-2xl border border-slate-200/80 dark:border-slate-700/80 divide-y divide-slate-200/60 dark:divide-slate-700/60 text-xs sm:text-sm">
                     {isMaintenance ? (
@@ -111,7 +167,8 @@ export const OrderPreConfirmationModal: React.FC<OrderPreConfirmationModalProps>
                 <div className="mt-6 flex gap-3">
                     <button 
                         onClick={onConfirm} 
-                        className="flex-1 py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 text-white rounded-2xl font-black transition-all shadow-lg shadow-emerald-500/25 active:scale-95 cursor-pointer text-sm"
+                        disabled={insufficientPoints}
+                        className="flex-1 py-3.5 bg-gradient-to-r from-emerald-600 to-teal-600 hover:from-emerald-700 hover:to-teal-700 disabled:opacity-50 disabled:cursor-not-allowed text-white rounded-2xl font-black transition-all shadow-lg shadow-emerald-500/25 active:scale-95 cursor-pointer text-sm"
                     >
                         تأكيد وإنشاء الطلب ✓
                     </button>
@@ -126,3 +183,4 @@ export const OrderPreConfirmationModal: React.FC<OrderPreConfirmationModalProps>
         </div>
     );
 };
+

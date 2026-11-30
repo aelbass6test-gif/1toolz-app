@@ -4,22 +4,28 @@ import {
   AlertTriangle,
   Archive,
   ArrowLeft,
+  Barcode,
   BookmarkCheck,
+  Camera,
   Check,
   CheckCircle2,
   ChevronDown,
   ChevronUp,
   Clipboard,
   Clock,
+  Cloud,
   CreditCard,
   Download,
+  Eye,
   FileSpreadsheet,
+  FileText,
   Filter,
   Landmark,
   Layers,
   LayoutGrid,
   Link2,
   ListFilter,
+  Lock,
   MessageSquare,
   Package,
   PanelRightClose,
@@ -29,14 +35,19 @@ import {
   Power,
   Printer,
   Receipt,
+  RefreshCw,
   RotateCcw,
   Scale,
   Search,
+  Send,
   Settings2,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
+  Sparkles,
+  Ticket,
   Trash2,
+  TrendingUp,
   Truck,
   Unlink,
   Upload,
@@ -46,16 +57,29 @@ import {
   XCircle
 } from 'lucide-react';
 import {
+  CodAuditActivityEntry,
+  CodBankConfirmationRecord,
+  CodCarrierPresetId,
+  CodClaimCategory,
+  CodClaimTicket,
+  CodCloudState,
+  CodLockedPeriod,
+  CodPeriodSnapshot,
+  CodPlatformTreasuryAccount,
+  CodPlatformTreasuryTransaction,
+  CodScannedReturnRecord,
   CodSettlementBatch,
   CodSheetAmountMode,
   CodSheetColumnProfile,
   Order,
+  OrderCodOperationsSnapshot,
   Settings,
   TreasuryAccount,
   Wallet as StoreWallet
 } from '../types';
 import {
   autoDetectSheetMapping,
+  BankStatementRow,
   BOSTA_PACKAGE_SIZE_META,
   BOSTA_SERVICE_TYPE_META,
   BOSTA_ZONE_META,
@@ -64,6 +88,7 @@ import {
   BostaServiceTypeId,
   BostaZoneId,
   buildWhatsappClaimMessage,
+  CashoutForensicAuditEntry,
   ColumnMappingConfig,
   CrossBrandPickupSwapAlert,
   DEFAULT_BOSTA_RATE_MATRIX,
@@ -88,15 +113,59 @@ import {
   WalletCostConfig,
   WalletLedgerEntry
 } from '../utils/codStorage';
+import { CARRIER_PRESETS } from '../utils/codCarrierPresets';
+import {
+  extractBostaProofPdfUrls,
+  fetchBostaProofPdfFromUrl,
+  isPdfFile,
+  parsePdfBankAdviceFiles
+} from '../utils/pdfBankParser';
+import {
+  isReceiptImageFile,
+  parseBankSmsOrEmailText,
+  parseReceiptImagesToBankSheets
+} from '../utils/receiptBankParser';
+import { LiveTrackingCheckResult, runLiveTrackingBatch } from '../utils/codLiveTracking';
+import { BlacklistEntry, getStoredBlacklist, saveBlacklistEntry } from '../utils/fraudShield';
+import { notificationService } from '../services/notificationService';
+import {
+  buildCodCashFlowForecast,
+  buildExecutiveDigestMessage,
+  computeCodRoiRecovered,
+  createAuditLogEntry,
+  createCodPeriodSnapshot,
+  fetchBostaDeliveriesAsUploadedFile,
+  isDateLockedByPeriods,
+  sendExecutiveCodDigest
+} from '../utils/codExecutiveTools';
 import CashoutForensicAuditPanel from './CashoutForensicAuditPanel';
+import BankReceiptPreviewModal, { BankReceiptPreviewData } from './BankReceiptPreviewModal';
 import NetPositionWalletPanel from './NetPositionWalletPanel';
 import OrdersLifecycleHub from './OrdersLifecycleHub';
-import ErrorsCenterPanel, { collectUnifiedErrors } from './ErrorsCenterPanel';
+import ClaimsTrackerPanel from './ClaimsTrackerPanel';
+import DailyPrioritiesStrip, { DailyPriorityAction } from './DailyPrioritiesStrip';
+import ErrorsCenterPanel, {
+  collectUnifiedErrors,
+  computeDailyAutomatedAuditSummary,
+  UnifiedErrorRecord
+} from './ErrorsCenterPanel';
+import CodScorecardsAndForecastPanel, {
+  ExecutiveInsightsSubTab
+} from './CodScorecardsAndForecastPanel';
+import CodBarcodeReturnModal from './CodBarcodeReturnModal';
 import SheetOrderLinkAndImportModal, {
   SheetOrderImportPayload,
   SheetOrderLinkUpdatePayload,
   SheetOrderUpdatePayload
 } from './SheetOrderLinkAndImportModal';
+import {
+  buildOrder360Dossier,
+  buildOrderCodOperationsSnapshot,
+  getOrderLifecycleBadgeMeta,
+  searchOrder360Entities
+} from '../utils/orderOperations360';
+import { OrderOperationsTimelineView } from './OrderOperationsDossierModal';
+import CollectionsTreasuryPanel from './CollectionsTreasuryPanel';
 
 export interface CodHunterWorkspaceProps {
   storeId: string;
@@ -104,6 +173,7 @@ export interface CodHunterWorkspaceProps {
   orders: Order[];
   settings: Settings;
   treasuryAccounts?: TreasuryAccount[];
+  treasuryTransactions?: any[];
   storeWallet?: StoreWallet;
   allowBatchSettlement?: boolean;
   isDark?: boolean;
@@ -152,12 +222,41 @@ export interface CodHunterWorkspaceProps {
   };
   onOpenOrder?: (order: Order) => void;
   onNotify?: (msg: string, type?: 'success' | 'error') => void;
+  currentUserName?: string;
+  codCloudState?: CodCloudState;
+  onUpdateCodCloudState?: (nextState: CodCloudState) => void;
+  onDepositBankAdviceToTreasury?: (params: {
+    cashoutId: string;
+    amount: number;
+    treasuryAccountId: string;
+    description: string;
+    reference?: string;
+    bankName?: string;
+    beneficiaryName?: string;
+    creditorIban?: string;
+  }) => { treasuryTxId: string; treasuryAccountId?: string; treasuryAccountName?: string } | null;
+  onRecordMerchantWalletPayout?: (params: {
+    amount: number;
+    accountName: string;
+    reference?: string;
+    note?: string;
+  }) => { walletTxId: string } | null;
+  onBlockFraudCustomers?: (entries: BlacklistEntry[]) => number;
+  onSyncOrdersCodOperations?: (
+    updates: Array<{
+      orderId: string;
+      waybillNumber?: string;
+      codOperations: OrderCodOperationsSnapshot;
+    }>
+  ) => number;
 }
 
 type AuditTabId =
   | 'net_wallet'
   | 'untransferred'
   | 'cashout_audit'
+  | 'claims_tracker'
+  | 'executive_insights'
   | 'uncollected'
   | 'discrepancy'
   | 'not_collected'
@@ -186,6 +285,8 @@ const TAB_TO_GROUP: Record<AuditTabId, AuditGroupId> = {
   net_wallet: 'claims',
   untransferred: 'claims',
   cashout_audit: 'claims',
+  claims_tracker: 'claims',
+  executive_insights: 'finance',
   uncollected: 'claims',
   discrepancy: 'claims',
   missing_comp: 'claims',
@@ -907,6 +1008,7 @@ export default function CodHunterWorkspace({
   orders,
   settings,
   treasuryAccounts = [],
+  treasuryTransactions = [],
   storeWallet,
   allowBatchSettlement = true,
   isDark = false,
@@ -923,7 +1025,14 @@ export default function CodHunterWorkspace({
   onBulkSyncSheetStatuses,
   onBulkCreateOrdersFromSheet,
   onOpenOrder,
-  onNotify
+  onNotify,
+  currentUserName,
+  codCloudState,
+  onUpdateCodCloudState,
+  onDepositBankAdviceToTreasury,
+  onRecordMerchantWalletPayout,
+  onBlockFraudCustomers,
+  onSyncOrdersCodOperations
 }: CodHunterWorkspaceProps) {
   const savedProfiles = settings?.codCarrierColumnProfiles || {};
   const savedBatches = useMemo(
@@ -958,6 +1067,8 @@ export default function CodHunterWorkspace({
   const [activeRatePlanZone, setActiveRatePlanZone] = useState<BostaZoneId>('cairo_giza');
   const [showMappingDrawer, setShowMappingDrawer] = useState(false);
   const [showUploadConfigPanel, setShowUploadConfigPanel] = useState(false);
+  const [showAdvancedControls, setShowAdvancedControls] = useState(false);
+  const [railSearchQuery, setRailSearchQuery] = useState('');
   const [showLifecycleDeck, setShowLifecycleDeck] = useState(false);
   const [showBankCashoutsPanel, setShowBankCashoutsPanel] = useState(false);
   const [tabViewMode, setTabViewMode] = useState<'grouped' | 'alerts_all'>('grouped');
@@ -981,10 +1092,10 @@ export default function CodHunterWorkspace({
     businessRefCol: ''
   });
 
-  // Primary workspace view: Main Orders Screen, Unified Errors Center, or Full Audit/Wallet mode
-  const [workspaceView, setWorkspaceView] = useState<'orders_hub' | 'errors_center' | 'audit'>(
-    'orders_hub'
-  );
+  // Primary workspace view: Main Orders Screen, Unified Errors Center, Collections Treasury, or Full Audit/Wallet mode
+  const [workspaceView, setWorkspaceView] = useState<
+    'orders_hub' | 'errors_center' | 'collections_treasury' | 'audit'
+  >('orders_hub');
   const [linkOrImportRow, setLinkOrImportRow] = useState<SheetAuditRow | null>(null);
   const [linkModalInitialMode, setLinkModalInitialMode] = useState<'create' | 'link' | 'edit' | undefined>(
     undefined
@@ -1036,6 +1147,75 @@ export default function CodHunterWorkspace({
   const [bankConfirmedCashouts, setBankConfirmedCashouts] = useState<
     Record<string, BankConfirmationRecord>
   >({});
+  const [manualBankMatches, setManualBankMatches] = useState<Record<string, string>>({});
+  const [activeCarrierPreset, setActiveCarrierPreset] = useState<CodCarrierPresetId>('auto');
+  const [expectedCreditorIban, setExpectedCreditorIban] = useState<string>('');
+  const [claimTickets, setClaimTickets] = useState<CodClaimTicket[]>([]);
+  const [periodSnapshots, setPeriodSnapshots] = useState<CodPeriodSnapshot[]>([]);
+  const [lockedPeriods, setLockedPeriods] = useState<CodLockedPeriod[]>([]);
+  const [auditLog, setAuditLog] = useState<CodAuditActivityEntry[]>([]);
+  const [scannedReturnAwbs, setScannedReturnAwbs] = useState<Record<string, CodScannedReturnRecord>>({});
+  const [platformTreasuryAccounts, setPlatformTreasuryAccounts] = useState<
+    CodPlatformTreasuryAccount[]
+  >([]);
+  const [platformTreasuryTransactions, setPlatformTreasuryTransactions] = useState<
+    CodPlatformTreasuryTransaction[]
+  >([]);
+  const platformTreasuryAccountsRef = useRef<CodPlatformTreasuryAccount[]>([]);
+  platformTreasuryAccountsRef.current = platformTreasuryAccounts;
+  const platformTreasuryTransactionsRef = useRef<CodPlatformTreasuryTransaction[]>([]);
+  platformTreasuryTransactionsRef.current = platformTreasuryTransactions;
+  const [executiveSubTab, setExecutiveSubTab] = useState<ExecutiveInsightsSubTab>('forecast');
+  const [isFetchingCarrierApi, setIsFetchingCarrierApi] = useState(false);
+  const [isSendingDigest, setIsSendingDigest] = useState(false);
+  const [showBarcodeReturnModal, setShowBarcodeReturnModal] = useState(false);
+  const [fraudBlacklistVersion, setFraudBlacklistVersion] = useState(0);
+  const notifiedBankAlertsRef = useRef<Set<string>>(new Set());
+  const autoLinkedSuggestionRowIdsRef = useRef<Set<string>>(new Set());
+  const autoDepositedIdsRef = useRef<Set<string>>(new Set());
+  const bankConfirmedCashoutsRef = useRef<Record<string, BankConfirmationRecord>>({});
+  bankConfirmedCashoutsRef.current = bankConfirmedCashouts;
+  const readAutoDepositEnabled = (sid: string): boolean => {
+    try {
+      return window.localStorage.getItem(`cod_auto_deposit_pref_v2_${sid}`) !== 'off';
+    } catch {
+      return true;
+    }
+  };
+  const [autoDepositOnBankMatch, setAutoDepositOnBankMatch] = useState<boolean>(() =>
+    readAutoDepositEnabled(storeId)
+  );
+  const [autoDepositTreasuryId, setAutoDepositTreasuryId] = useState('');
+  const [isStorageHydrated, setIsStorageHydrated] = useState(false);
+  const [dailyAutoAuditEnabled, setDailyAutoAuditEnabled] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem(`cod_daily_auto_audit_enabled_${storeId}`) !== 'off';
+    } catch {
+      return true;
+    }
+  });
+  const [lastDailyAuditAt, setLastDailyAuditAt] = useState<string | null>(() => {
+    try {
+      return window.localStorage.getItem(`cod_last_daily_audit_at_${storeId}`) || null;
+    } catch {
+      return null;
+    }
+  });
+  const [showBankSmsModal, setShowBankSmsModal] = useState(false);
+  const [bankSmsInput, setBankSmsInput] = useState('');
+  const [isParsingBankSms, setIsParsingBankSms] = useState(false);
+  const [previewedBankProof, setPreviewedBankProof] = useState<BankReceiptPreviewData | null>(null);
+  const [showOmniboxResults, setShowOmniboxResults] = useState(false);
+  const lastCodOrdersSyncSigRef = useRef<string>('');
+  const [parseProgress, setParseProgress] = useState<{ percent: number; label: string } | null>(null);
+  const [liveTrackingMap, setLiveTrackingMap] = useState<Record<string, LiveTrackingCheckResult>>({});
+  const [isLiveChecking, setIsLiveChecking] = useState(false);
+  const [liveCheckProgress, setLiveCheckProgress] = useState<{ done: number; total: number } | null>(
+    null
+  );
+  const lastCloudSyncStampRef = useRef<string>('');
+  const lastPushedCloudSigRef = useRef<string>('');
+  const skipNextCloudPushRef = useRef<boolean>(false);
   const [walletLedgerEntries, setWalletLedgerEntries] = useState<WalletLedgerEntry[]>([]);
   const [walletCostConfig, setWalletCostConfig] = useState<WalletCostConfig>({
     calculationMode: 'verified_only',
@@ -1054,7 +1234,7 @@ export default function CodHunterWorkspace({
     useState<TransactionCashoutEntry | null>(null);
   const [cashoutOrdersSearch, setCashoutOrdersSearch] = useState('');
   const [cashoutOrdersFilter, setCashoutOrdersFilter] = useState<
-    'all' | 'delivered' | 'returned' | 'linked_store' | 'unlinked_store'
+    'all' | 'delivered' | 'returned' | 'linked_store' | 'unlinked_store' | 'formula_mismatch'
   >('all');
   const [inspectedQuickRef, setInspectedQuickRef] = useState<
     | { mode: 'waybill'; trackingCode: string; cashoutId?: string }
@@ -1108,33 +1288,108 @@ export default function CodHunterWorkspace({
     }
   }, [settings?.codExpectedPayoutGraceDays]);
 
-  // Hydrate persisted uploaded sheets, bank confirmations & settings per store from IndexedDB
+  // Hydrate persisted uploaded sheets, bank confirmations & settings per store from IndexedDB + Cloud State
   useEffect(() => {
     let cancelled = false;
     hasHydratedStorageRef.current = false;
+    setIsStorageHydrated(false);
+    autoDepositedIdsRef.current.clear();
 
     loadCodHunterState(storeId)
       .then(saved => {
         if (cancelled) return;
+        const cloud = codCloudState;
+        const cloudIsNewer =
+          Boolean(cloud?.updatedAt) &&
+          (!saved?.updatedAt ||
+            new Date(cloud!.updatedAt!).getTime() >= new Date(saved.updatedAt).getTime());
+
         if (saved) {
           if (Array.isArray(saved.uploadedFiles) && saved.uploadedFiles.length > 0) {
             setUploadedFiles(saved.uploadedFiles);
-            setActiveTab(prev =>
-              prev === 'uncollected' ? 'untransferred' : prev
-            );
+            setActiveTab(prev => (prev === 'uncollected' ? 'untransferred' : prev));
           } else {
             setUploadedFiles([]);
             setActiveTab(prev =>
               prev === 'untransferred' && matchWithStoreOrders ? 'uncollected' : prev
             );
           }
-          setBankConfirmedCashouts(saved.bankConfirmedCashouts || {});
-          setManualMatches(saved.manualMatches || {});
-          setManualCreditTrackingMap(saved.manualCreditTrackingMap || {});
-          setWalletLedgerEntries(
-            Array.isArray(saved.walletLedgerEntries) ? saved.walletLedgerEntries : []
+
+          const mergedBankConfirms: Record<string, BankConfirmationRecord> = {
+            ...(saved.bankConfirmedCashouts || {}),
+            ...(cloud?.bankConfirmedCashouts || {})
+          };
+          setBankConfirmedCashouts(mergedBankConfirms);
+          setManualMatches(
+            cloudIsNewer && cloud?.manualMatches
+              ? { ...(saved.manualMatches || {}), ...cloud.manualMatches }
+              : saved.manualMatches || {}
           );
-          if (saved.walletCostConfig) {
+          setManualCreditTrackingMap(
+            cloudIsNewer && cloud?.manualCreditTrackingMap
+              ? { ...(saved.manualCreditTrackingMap || {}), ...cloud.manualCreditTrackingMap }
+              : saved.manualCreditTrackingMap || {}
+          );
+          setManualBankMatches(
+            cloudIsNewer && cloud?.manualBankMatches
+              ? { ...(saved.manualBankMatches || {}), ...cloud.manualBankMatches }
+              : saved.manualBankMatches || {}
+          );
+          setActiveCarrierPreset(
+            (cloudIsNewer && cloud?.activeCarrierPreset) || saved.activeCarrierPreset || 'auto'
+          );
+          setExpectedCreditorIban(
+            (cloudIsNewer && cloud?.expectedCreditorIban !== undefined
+              ? cloud.expectedCreditorIban
+              : saved.expectedCreditorIban) || ''
+          );
+          setAutoDepositOnBankMatch(readAutoDepositEnabled(storeId));
+          setAutoDepositTreasuryId(
+            (cloudIsNewer && cloud?.autoDepositTreasuryId !== undefined
+              ? cloud.autoDepositTreasuryId
+              : saved.autoDepositTreasuryId) || ''
+          );
+
+          const ticketMap = new Map<string, CodClaimTicket>();
+          (saved.claimTickets || []).forEach(t => ticketMap.set(t.id, t));
+          (cloud?.claimTickets || []).forEach(t => {
+            const existing = ticketMap.get(t.id);
+            if (!existing || new Date(t.updatedAt).getTime() >= new Date(existing.updatedAt).getTime()) {
+              ticketMap.set(t.id, t);
+            }
+          });
+          setClaimTickets(Array.from(ticketMap.values()));
+
+          setPeriodSnapshots(
+            (cloudIsNewer && cloud?.periodSnapshots ? cloud.periodSnapshots : saved.periodSnapshots) || []
+          );
+          setLockedPeriods(
+            (cloudIsNewer && cloud?.lockedPeriods ? cloud.lockedPeriods : saved.lockedPeriods) || []
+          );
+          setAuditLog(
+            (cloudIsNewer && cloud?.auditLog ? cloud.auditLog : saved.auditLog) || []
+          );
+          setScannedReturnAwbs(
+            (cloudIsNewer && cloud?.scannedReturnAwbs ? cloud.scannedReturnAwbs : saved.scannedReturnAwbs) || {}
+          );
+          setPlatformTreasuryAccounts(
+            (cloudIsNewer && Array.isArray(cloud?.platformTreasuryAccounts)
+              ? cloud.platformTreasuryAccounts
+              : saved.platformTreasuryAccounts) || []
+          );
+          setPlatformTreasuryTransactions(
+            (cloudIsNewer && Array.isArray(cloud?.platformTreasuryTransactions)
+              ? cloud.platformTreasuryTransactions
+              : saved.platformTreasuryTransactions) || []
+          );
+
+          const ledgerMap = new Map<string, WalletLedgerEntry>();
+          (saved.walletLedgerEntries || []).forEach(e => ledgerMap.set(e.id, e));
+          (cloud?.walletLedgerEntries || []).forEach(e => ledgerMap.set(e.id, e));
+          setWalletLedgerEntries(Array.from(ledgerMap.values()));
+
+          const srcCostCfg = (cloudIsNewer && cloud?.walletCostConfig) || saved.walletCostConfig;
+          if (srcCostCfg) {
             setWalletCostConfig({
               calculationMode: 'verified_only',
               dataScope: 'orders_period',
@@ -1142,7 +1397,7 @@ export default function CodHunterWorkspace({
               includeStoreExpensesFromWallet: false,
               includeTreasuryBalances: false,
               deductEstimatedShippingOnDeliveriesOnly: true,
-              ...saved.walletCostConfig
+              ...srcCostCfg
             });
           } else {
             setWalletCostConfig({
@@ -1154,10 +1409,27 @@ export default function CodHunterWorkspace({
               deductEstimatedShippingOnDeliveriesOnly: true
             });
           }
+
           setMaxExpectedShippingFee(
-            typeof saved.maxExpectedShippingFee === 'number' ? saved.maxExpectedShippingFee : 110
+            cloudIsNewer && typeof cloud?.maxExpectedShippingFee === 'number'
+              ? cloud.maxExpectedShippingFee
+              : typeof saved.maxExpectedShippingFee === 'number'
+              ? saved.maxExpectedShippingFee
+              : 110
           );
-          if (saved.zoneRates) {
+          const srcZones = cloudIsNewer && cloud?.zoneRates ? cloud.zoneRates : null;
+          if (srcZones) {
+            setZoneRates({
+              ...DEFAULT_ZONE_RATE_CONFIG,
+              cairoGizaMax: srcZones.cairo_giza ?? DEFAULT_ZONE_RATE_CONFIG.cairoGizaMax,
+              deltaAlexMax: srcZones.delta_alex ?? DEFAULT_ZONE_RATE_CONFIG.deltaAlexMax,
+              upperCanalRedSeaMax:
+                srcZones.upper_egypt ?? DEFAULT_ZONE_RATE_CONFIG.upperCanalRedSeaMax,
+              rateMatrix:
+                (srcZones.rateMatrix as ZoneRateConfig['rateMatrix']) ||
+                DEFAULT_ZONE_RATE_CONFIG.rateMatrix
+            });
+          } else if (saved.zoneRates) {
             setZoneRates({ ...DEFAULT_ZONE_RATE_CONFIG, ...saved.zoneRates });
           } else {
             setZoneRates(DEFAULT_ZONE_RATE_CONFIG);
@@ -1172,13 +1444,62 @@ export default function CodHunterWorkspace({
             setProductPriceAuditSource(saved.productPriceAuditSource);
           }
           setSheetBrandFilter(saved.sheetBrandFilter || 'all');
+          if (cloud?.updatedAt) {
+            lastCloudSyncStampRef.current = cloud.updatedAt;
+          }
+        } else if (cloud) {
+          setBankConfirmedCashouts(cloud.bankConfirmedCashouts || {});
+          setManualMatches(cloud.manualMatches || {});
+          setManualCreditTrackingMap(cloud.manualCreditTrackingMap || {});
+          setManualBankMatches(cloud.manualBankMatches || {});
+          setActiveCarrierPreset(cloud.activeCarrierPreset || 'auto');
+          setExpectedCreditorIban(cloud.expectedCreditorIban || '');
+          setAutoDepositOnBankMatch(readAutoDepositEnabled(storeId));
+          setAutoDepositTreasuryId(cloud.autoDepositTreasuryId || '');
+          setClaimTickets(cloud.claimTickets || []);
+          setPeriodSnapshots(cloud.periodSnapshots || []);
+          setLockedPeriods(cloud.lockedPeriods || []);
+          setAuditLog(cloud.auditLog || []);
+          setScannedReturnAwbs(cloud.scannedReturnAwbs || {});
+          setPlatformTreasuryAccounts(
+            Array.isArray(cloud.platformTreasuryAccounts) ? cloud.platformTreasuryAccounts : []
+          );
+          setPlatformTreasuryTransactions(
+            Array.isArray(cloud.platformTreasuryTransactions)
+              ? cloud.platformTreasuryTransactions
+              : []
+          );
+          setWalletLedgerEntries(cloud.walletLedgerEntries || []);
+          if (cloud.walletCostConfig) {
+            setWalletCostConfig(cloud.walletCostConfig);
+          }
+          if (typeof cloud.maxExpectedShippingFee === 'number') {
+            setMaxExpectedShippingFee(cloud.maxExpectedShippingFee);
+          }
+          if (cloud.zoneRates) {
+            setZoneRates({
+              ...DEFAULT_ZONE_RATE_CONFIG,
+              cairoGizaMax: cloud.zoneRates.cairo_giza ?? DEFAULT_ZONE_RATE_CONFIG.cairoGizaMax,
+              deltaAlexMax: cloud.zoneRates.delta_alex ?? DEFAULT_ZONE_RATE_CONFIG.deltaAlexMax,
+              upperCanalRedSeaMax:
+                cloud.zoneRates.upper_egypt ?? DEFAULT_ZONE_RATE_CONFIG.upperCanalRedSeaMax,
+              rateMatrix:
+                (cloud.zoneRates.rateMatrix as ZoneRateConfig['rateMatrix']) ||
+                DEFAULT_ZONE_RATE_CONFIG.rateMatrix
+            });
+          }
+          if (cloud.updatedAt) {
+            lastCloudSyncStampRef.current = cloud.updatedAt;
+          }
         } else if (matchWithStoreOrders) {
           setActiveTab('uncollected');
         }
+        skipNextCloudPushRef.current = true;
       })
       .finally(() => {
         if (!cancelled) {
           hasHydratedStorageRef.current = true;
+          setIsStorageHydrated(true);
         }
       });
 
@@ -1187,25 +1508,98 @@ export default function CodHunterWorkspace({
     };
   }, [storeId]);
 
-  // Debounced auto-save to IndexedDB whenever files, bank confirmations, or preferences change
+  // Apply live incoming cloud updates from other devices when App.tsx refreshes storeData
+  useEffect(() => {
+    if (!hasHydratedStorageRef.current || !codCloudState?.updatedAt) return;
+    if (codCloudState.updatedAt === lastCloudSyncStampRef.current) return;
+    lastCloudSyncStampRef.current = codCloudState.updatedAt;
+    skipNextCloudPushRef.current = true;
+
+    if (codCloudState.bankConfirmedCashouts) {
+      setBankConfirmedCashouts(codCloudState.bankConfirmedCashouts);
+    }
+    if (codCloudState.manualMatches) {
+      setManualMatches(codCloudState.manualMatches);
+    }
+    if (codCloudState.manualCreditTrackingMap) {
+      setManualCreditTrackingMap(codCloudState.manualCreditTrackingMap);
+    }
+    if (codCloudState.manualBankMatches) {
+      setManualBankMatches(codCloudState.manualBankMatches);
+    }
+    if (Array.isArray(codCloudState.claimTickets)) {
+      setClaimTickets(codCloudState.claimTickets);
+    }
+    if (Array.isArray(codCloudState.periodSnapshots)) {
+      setPeriodSnapshots(codCloudState.periodSnapshots);
+    }
+    if (Array.isArray(codCloudState.lockedPeriods)) {
+      setLockedPeriods(codCloudState.lockedPeriods);
+    }
+    if (Array.isArray(codCloudState.auditLog)) {
+      setAuditLog(codCloudState.auditLog);
+    }
+    if (codCloudState.scannedReturnAwbs) {
+      setScannedReturnAwbs(codCloudState.scannedReturnAwbs);
+    }
+    if (Array.isArray(codCloudState.platformTreasuryAccounts)) {
+      setPlatformTreasuryAccounts(codCloudState.platformTreasuryAccounts);
+    }
+    if (Array.isArray(codCloudState.platformTreasuryTransactions)) {
+      setPlatformTreasuryTransactions(codCloudState.platformTreasuryTransactions);
+    }
+    if (Array.isArray(codCloudState.walletLedgerEntries)) {
+      setWalletLedgerEntries(codCloudState.walletLedgerEntries);
+    }
+    if (codCloudState.activeCarrierPreset) {
+      setActiveCarrierPreset(codCloudState.activeCarrierPreset);
+    }
+    if (typeof codCloudState.expectedCreditorIban === 'string') {
+      setExpectedCreditorIban(codCloudState.expectedCreditorIban);
+    }
+    if (typeof codCloudState.autoDepositOnBankMatch === 'boolean') {
+      setAutoDepositOnBankMatch(
+        readAutoDepositEnabled(storeId) ? true : codCloudState.autoDepositOnBankMatch
+      );
+    }
+    if (typeof codCloudState.autoDepositTreasuryId === 'string') {
+      setAutoDepositTreasuryId(codCloudState.autoDepositTreasuryId);
+    }
+  }, [codCloudState?.updatedAt]);
+
+  // Debounced auto-save to IndexedDB + Cloud Sync whenever files, confirmations, claims, or config change
   useEffect(() => {
     if (!hasHydratedStorageRef.current || !storeId) return;
     const timer = window.setTimeout(() => {
+      const nowIso = new Date().toISOString();
+      const safeMaxFee = Math.max(0, Number(maxExpectedShippingFee) || 110);
       saveCodHunterState({
         storeId,
         uploadedFiles,
         bankConfirmedCashouts,
         manualMatches,
         manualCreditTrackingMap,
+        manualBankMatches,
         walletLedgerEntries,
         walletCostConfig,
-        maxExpectedShippingFee: Math.max(0, Number(maxExpectedShippingFee) || 110),
+        maxExpectedShippingFee: safeMaxFee,
         zoneRates,
         matchWithStoreOrders,
         enableProductPriceAudit,
         productPriceAuditSource,
         sheetBrandFilter,
-        updatedAt: new Date().toISOString()
+        activeCarrierPreset,
+        expectedCreditorIban,
+        autoDepositOnBankMatch,
+        autoDepositTreasuryId,
+        claimTickets,
+        periodSnapshots,
+        lockedPeriods,
+        auditLog,
+        scannedReturnAwbs,
+        platformTreasuryAccounts,
+        platformTreasuryTransactions,
+        updatedAt: nowIso
       });
     }, 350);
     return () => window.clearTimeout(timer);
@@ -1215,6 +1609,7 @@ export default function CodHunterWorkspace({
     bankConfirmedCashouts,
     manualMatches,
     manualCreditTrackingMap,
+    manualBankMatches,
     walletLedgerEntries,
     walletCostConfig,
     maxExpectedShippingFee,
@@ -1222,8 +1617,95 @@ export default function CodHunterWorkspace({
     matchWithStoreOrders,
     enableProductPriceAudit,
     productPriceAuditSource,
-    sheetBrandFilter
+    sheetBrandFilter,
+    activeCarrierPreset,
+    expectedCreditorIban,
+    autoDepositOnBankMatch,
+    autoDepositTreasuryId,
+    claimTickets,
+    periodSnapshots,
+    lockedPeriods,
+    auditLog,
+    scannedReturnAwbs,
+    platformTreasuryAccounts,
+    platformTreasuryTransactions
   ]);
+
+  const cloudSyncPayload = useMemo(
+    () => ({
+      bankConfirmedCashouts,
+      manualMatches,
+      manualCreditTrackingMap,
+      manualBankMatches,
+      walletLedgerEntries,
+      walletCostConfig,
+      zoneRates: {
+        cairo_giza: zoneRates.cairoGizaMax,
+        delta_alex: zoneRates.deltaAlexMax,
+        upper_egypt: zoneRates.upperCanalRedSeaMax,
+        remote_canal: zoneRates.upperCanalRedSeaMax,
+        return_multiplier: 1,
+        rateMatrix: zoneRates.rateMatrix as Record<string, Record<string, Record<string, number>>>
+      },
+      maxExpectedShippingFee: Math.max(0, Number(maxExpectedShippingFee) || 110),
+      activeCarrierPreset,
+      expectedCreditorIban,
+      autoDepositOnBankMatch,
+      autoDepositTreasuryId,
+      claimTickets,
+      periodSnapshots: periodSnapshots.slice(0, 6),
+      lockedPeriods,
+      auditLog: auditLog.slice(0, 150),
+      scannedReturnAwbs,
+      platformTreasuryAccounts,
+      platformTreasuryTransactions: platformTreasuryTransactions.slice(0, 400)
+    }),
+    [
+      bankConfirmedCashouts,
+      manualMatches,
+      manualCreditTrackingMap,
+      manualBankMatches,
+      walletLedgerEntries,
+      walletCostConfig,
+      zoneRates,
+      maxExpectedShippingFee,
+      activeCarrierPreset,
+      expectedCreditorIban,
+      autoDepositOnBankMatch,
+      autoDepositTreasuryId,
+      claimTickets,
+      periodSnapshots,
+      lockedPeriods,
+      auditLog,
+      scannedReturnAwbs,
+      platformTreasuryAccounts,
+      platformTreasuryTransactions
+    ]
+  );
+  const cloudSyncSig = useMemo(() => JSON.stringify(cloudSyncPayload), [cloudSyncPayload]);
+
+  // Push cloud-shared accounting state ONLY when user edits financial/team fields (never on hydration or remote sync)
+  useEffect(() => {
+    if (!hasHydratedStorageRef.current || !storeId || !onUpdateCodCloudState) return;
+    if (skipNextCloudPushRef.current) {
+      skipNextCloudPushRef.current = false;
+      lastPushedCloudSigRef.current = cloudSyncSig;
+      return;
+    }
+    if (cloudSyncSig === lastPushedCloudSigRef.current) return;
+
+    const timer = window.setTimeout(() => {
+      const nowIso = new Date().toISOString();
+      lastPushedCloudSigRef.current = cloudSyncSig;
+      lastCloudSyncStampRef.current = nowIso;
+      onUpdateCodCloudState({
+        ...cloudSyncPayload,
+        updatedAt: nowIso,
+        updatedBy: currentUserName || 'المحاسب'
+      });
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, [storeId, cloudSyncSig, cloudSyncPayload, currentUserName, onUpdateCodCloudState]);
 
   const handleAddWalletLedgerEntry = (
     entry: Omit<WalletLedgerEntry, 'id' | 'createdAt'>
@@ -1246,23 +1728,925 @@ export default function CodHunterWorkspace({
     notify('تم حذف القيد من سجل محفظة الصافي.');
   };
 
-  const toggleBankConfirm = (tx: TransactionCashoutEntry) => {
-    const key = tx.cashoutId && tx.cashoutId !== '-' ? tx.cashoutId : tx.id;
+  const appendAuditLog = (action: string, detail: string, targetId?: string) => {
+    const entry = createAuditLogEntry(currentUserName || 'المحاسب', action, detail, targetId);
+    setAuditLog(prev => [entry, ...prev].slice(0, 150));
+  };
+
+  const formatEgyptianBankLabel = (rawBank?: string): string => {
+    const clean = (rawBank || '').trim();
+    if (!clean) return '';
+    const low = clean.toLowerCase();
+    if (low.includes('national bank of egypt') || low === 'nbe') return 'البنك الأهلي المصري';
+    if (low.includes('banque misr') || low.includes('bank misr')) return 'بنك مصر';
+    if (low.includes('commercial international bank') || low === 'cib') return 'بنك CIB';
+    if (low.includes('qatar national') || low.includes('qnb')) return 'بنك QNB';
+    if (low.includes('bank of alexandria') || low.includes('alexbank')) return 'بنك الإسكندرية';
+    if (low.includes('arab african')) return 'البنك العربي الأفريقي';
+    if (low.includes('banque du caire')) return 'بنك القاهرة';
+    if (low.includes('hsbc')) return 'بنك HSBC';
+    if (low.includes('abu dhabi islamic') || low === 'adib') return 'مصرف أبوظبي الإسلامي';
+    if (low.includes('faisal islamic')) return 'بنك فيصل الإسلامي';
+    if (low.includes('emirates nbd')) return 'بنك الإمارات دبي الوطني';
+    if (low.includes('mashreq')) return 'بنك المشرق';
+    if (low.includes('arab bank')) return 'البنك العربي';
+    if (low.includes('credit agricole')) return 'بنك كريدي أجريكول';
+    return clean;
+  };
+
+  const areSameBankAccountIdentifiers = (idA?: string, idB?: string): boolean => {
+    const normA = (idA || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    const normB = (idB || '').replace(/[^a-zA-Z0-9]/g, '').toUpperCase();
+    if (!normA || !normB) return false;
+    if (normA === normB) return true;
+    const digitsA = normA.replace(/[^0-9]/g, '').replace(/^0+/, '');
+    const digitsB = normB.replace(/[^0-9]/g, '').replace(/^0+/, '');
+    if (!digitsA || !digitsB) return false;
+    if (digitsA === digitsB) return true;
+    const shorter = digitsA.length <= digitsB.length ? digitsA : digitsB;
+    const longer = digitsA.length <= digitsB.length ? digitsB : digitsA;
+    // An Egyptian IBAN (29 chars) embeds the local bank account number (typically 10–20 digits)
+    return shorter.length >= 8 && longer.includes(shorter);
+  };
+
+  const isCashoutInPlatformTreasury = (cashoutId: string): boolean => {
+    const norm = (cashoutId || '').trim().toUpperCase();
+    if (!norm) return false;
+    const deterministicId = `tx_pbank_${cashoutId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    return platformTreasuryTransactionsRef.current.some(
+      t =>
+        t.id === deterministicId ||
+        (t.type === 'carrier_deposit' && (t.cashoutId || '').trim().toUpperCase() === norm)
+    );
+  };
+
+  const handleToggleAutoDepositOnBankMatch = (enabled: boolean, tid?: string) => {
+    try {
+      window.localStorage.setItem(`cod_auto_deposit_pref_v2_${storeId}`, enabled ? 'on' : 'off');
+    } catch {
+      // Ignore storage quota errors
+    }
+    if (enabled) {
+      autoDepositedIdsRef.current.clear();
+    }
+    setAutoDepositOnBankMatch(enabled);
+    if (tid !== undefined) setAutoDepositTreasuryId(tid);
+    notify(
+      enabled
+        ? 'تم تفعيل الترحيل التلقائي لخزينة التحصيلات البنكية فور وصول الفاتورة البنكية.'
+        : 'تم إيقاف الترحيل التلقائي مؤقتاً (سيتم تأكيد الوصول فقط حتى ترحّلها يدوياً).'
+    );
+  };
+
+  /**
+   * Isolated Platform Collections Bank Treasury (NEVER touches storeData.treasury / store liquidity boxes).
+   * Automatically creates or matches a dedicated bank account named after "Bank Name — Account Holder" + IBAN.
+   */
+  const depositIntoPlatformTreasury = (params: {
+    cashoutId: string;
+    amount: number;
+    preferredAccountId?: string;
+    description: string;
+    reference?: string;
+    bankName?: string;
+    beneficiaryName?: string;
+    creditorIban?: string;
+  }): { treasuryTxId: string; treasuryAccountId: string; treasuryAccountName: string } | null => {
+    const cleanAmount = Math.round(Math.max(0, Number(params.amount) || 0) * 100) / 100;
+    if (cleanAmount <= 0 || !params.cashoutId) return null;
+
+    const deterministicTxId = `tx_pbank_${params.cashoutId.replace(/[^a-zA-Z0-9_-]/g, '')}`;
+    const existingTxs = platformTreasuryTransactionsRef.current;
+    const existingAccounts = platformTreasuryAccountsRef.current;
+
+    const dupTx = existingTxs.find(
+      t =>
+        t.id === deterministicTxId ||
+        (t.type === 'carrier_deposit' &&
+          t.cashoutId &&
+          t.cashoutId.toUpperCase() === params.cashoutId.toUpperCase())
+    );
+    if (dupTx) {
+      return {
+        treasuryTxId: dupTx.id,
+        treasuryAccountId: dupTx.accountId,
+        treasuryAccountName: dupTx.accountName
+      };
+    }
+
+    const nowIso = new Date().toISOString();
+    const cleanBankRaw = (params.bankName || '').trim();
+    const displayBank = formatEgyptianBankLabel(cleanBankRaw);
+    const cleanHolder = (params.beneficiaryName || '').trim();
+    const cleanIban = (params.creditorIban || '').replace(/\s+/g, '').toUpperCase();
+    const normStr = (v?: string) => (v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+
+    const generatedName =
+      displayBank && cleanHolder
+        ? `${displayBank} — ${cleanHolder}`
+        : displayBank
+        ? displayBank
+        : cleanHolder
+        ? `حساب بنكي — ${cleanHolder}`
+        : cleanIban
+        ? `حساب بنكي (${cleanIban.slice(-6)})`
+        : 'خزينة التحصيلات البنكية (عام)';
+
+    const nextAccounts = existingAccounts.map(a => ({ ...a }));
+    let accIdx = -1;
+
+    if (cleanIban) {
+      accIdx = nextAccounts.findIndex(a => areSameBankAccountIdentifiers(a.iban, cleanIban));
+    }
+    if (accIdx === -1 && displayBank && cleanHolder) {
+      accIdx = nextAccounts.findIndex(
+        a =>
+          (normStr(a.bankName) === normStr(displayBank) ||
+            normStr(a.bankName) === normStr(cleanBankRaw)) &&
+          normStr(a.beneficiaryName) === normStr(cleanHolder)
+      );
+    }
+    if (accIdx === -1 && generatedName) {
+      accIdx = nextAccounts.findIndex(a => normStr(a.name) === normStr(generatedName));
+    }
+    if (accIdx === -1 && params.preferredAccountId && !cleanIban && !displayBank && !cleanHolder) {
+      accIdx = nextAccounts.findIndex(a => a.id === params.preferredAccountId);
+    }
+
+    if (accIdx !== -1) {
+      const target = nextAccounts[accIdx];
+      if (displayBank && !target.bankName) target.bankName = displayBank;
+      if (cleanHolder && !target.beneficiaryName) target.beneficiaryName = cleanHolder;
+      // Prefer full IBAN (e.g. EG...) over raw account number
+      if (
+        cleanIban &&
+        (!target.iban ||
+          (cleanIban.startsWith('EG') && !target.iban.toUpperCase().startsWith('EG')) ||
+          cleanIban.length > target.iban.length)
+      ) {
+        target.iban = cleanIban;
+      }
+      // Upgrade fallback name like "حساب بنكي (501018)" once full bank/holder name arrives
+      const hasFallbackName =
+        target.name.startsWith('حساب بنكي (') || target.name.startsWith('خزينة التحصيلات البنكية');
+      if (hasFallbackName && (target.bankName || target.beneficiaryName)) {
+        target.name =
+          target.bankName && target.beneficiaryName
+            ? `${target.bankName} — ${target.beneficiaryName}`
+            : target.bankName || `حساب بنكي — ${target.beneficiaryName}`;
+      }
+      target.balance = Math.round((target.balance + cleanAmount) * 100) / 100;
+      target.totalDeposited = Math.round((target.totalDeposited + cleanAmount) * 100) / 100;
+      target.updatedAt = nowIso;
+    } else {
+      const seedKey = cleanIban || `${normStr(displayBank)}_${normStr(cleanHolder)}_${normStr(generatedName)}`;
+      let hash = 0;
+      for (let i = 0; i < seedKey.length; i++) {
+        hash = (hash * 31 + seedKey.charCodeAt(i)) >>> 0;
+      }
+      const newAccId = `pbank_${hash.toString(36)}`;
+      const newAcc: CodPlatformTreasuryAccount = {
+        id: newAccId,
+        name: generatedName,
+        bankName: displayBank || undefined,
+        beneficiaryName: cleanHolder || undefined,
+        iban: cleanIban || undefined,
+        balance: cleanAmount,
+        totalDeposited: cleanAmount,
+        totalPaidOutToMerchants: 0,
+        currency: 'EGP',
+        createdAt: nowIso,
+        updatedAt: nowIso
+      };
+      nextAccounts.push(newAcc);
+      accIdx = nextAccounts.length - 1;
+    }
+
+    const resolvedAcc = nextAccounts[accIdx];
+    const newTx: CodPlatformTreasuryTransaction = {
+      id: deterministicTxId,
+      accountId: resolvedAcc.id,
+      accountName: resolvedAcc.name,
+      date: nowIso,
+      type: 'carrier_deposit',
+      amount: cleanAmount,
+      cashoutId: params.cashoutId,
+      reference: params.reference || params.cashoutId,
+      description: params.description,
+      operatorName: currentUserName || 'المحاسب',
+      storeId,
+      storeName
+    };
+
+    const nextTxs = [newTx, ...existingTxs];
+    platformTreasuryAccountsRef.current = nextAccounts;
+    platformTreasuryTransactionsRef.current = nextTxs;
+    setPlatformTreasuryAccounts(nextAccounts);
+    setPlatformTreasuryTransactions(nextTxs);
+
+    return {
+      treasuryTxId: deterministicTxId,
+      treasuryAccountId: resolvedAcc.id,
+      treasuryAccountName: resolvedAcc.name
+    };
+  };
+
+  const handlePayoutMerchantFromPlatformTreasury = (params: {
+    accountId: string;
+    amount: number;
+    reference?: string;
+    note?: string;
+  }) => {
+    const cleanAmount = Math.round(Math.max(0, Number(params.amount) || 0) * 100) / 100;
+    if (cleanAmount <= 0) {
+      notify('أدخل مبلغ سحب صحيح أكبر من صفر.', 'error');
+      return;
+    }
+    const existingAccounts = platformTreasuryAccountsRef.current;
+    const accIdx = existingAccounts.findIndex(a => a.id === params.accountId);
+    if (accIdx === -1) {
+      notify('لم يتم العثور على الحساب البنكي المحدد في خزينة التحصيلات.', 'error');
+      return;
+    }
+    const targetAcc = existingAccounts[accIdx];
+    const nowIso = new Date().toISOString();
+    const txId = `tx_payout_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+
+    const nextAccounts = existingAccounts.map((a, idx) =>
+      idx === accIdx
+        ? {
+            ...a,
+            balance: Math.round((a.balance - cleanAmount) * 100) / 100,
+            totalPaidOutToMerchants:
+              Math.round((a.totalPaidOutToMerchants + cleanAmount) * 100) / 100,
+            updatedAt: nowIso
+          }
+        : a
+    );
+    const newTx: CodPlatformTreasuryTransaction = {
+      id: txId,
+      accountId: targetAcc.id,
+      accountName: targetAcc.name,
+      date: nowIso,
+      type: 'merchant_payout',
+      amount: cleanAmount,
+      reference: params.reference?.trim() || undefined,
+      description:
+        params.note?.trim() ||
+        `صرف طلب سحب لصاحب متجر «${storeName}» من ${targetAcc.name}`,
+      operatorName: currentUserName || 'المحاسب',
+      storeId,
+      storeName
+    };
+    const nextTxs = [newTx, ...platformTreasuryTransactionsRef.current];
+    platformTreasuryAccountsRef.current = nextAccounts;
+    platformTreasuryTransactionsRef.current = nextTxs;
+    setPlatformTreasuryAccounts(nextAccounts);
+    setPlatformTreasuryTransactions(nextTxs);
+
+    // Deduct matching payout from the store owner's wallet (محفظة المتجر) without touching store liquidity boxes
+    if (onRecordMerchantWalletPayout) {
+      onRecordMerchantWalletPayout({
+        amount: cleanAmount,
+        accountName: targetAcc.name,
+        reference: params.reference?.trim() || undefined,
+        note: params.note?.trim() || undefined
+      });
+    }
+
+    appendAuditLog(
+      'صرف سحب للتاجر من خزينة التحصيلات',
+      `صرف ${formatEgp(cleanAmount)} من «${targetAcc.name}» لصاحب المتجر «${storeName}»${
+        params.reference ? ` (مرجع: ${params.reference})` : ''
+      }`,
+      txId
+    );
+    notify(
+      `تم صرف ${formatEgp(cleanAmount)} من خزينة التحصيلات «${targetAcc.name}» وخصمها من محفظة صاحب المتجر بنجاح.`
+    );
+  };
+
+  const handleCreatePlatformTreasuryAccount = (params: {
+    bankName: string;
+    beneficiaryName: string;
+    iban?: string;
+    openingBalance?: number;
+  }) => {
+    const nowIso = new Date().toISOString();
+    const displayBank = formatEgyptianBankLabel(params.bankName);
+    const cleanHolder = (params.beneficiaryName || '').trim();
+    const cleanIban = (params.iban || '').replace(/\s+/g, '').toUpperCase();
+    const name =
+      displayBank && cleanHolder
+        ? `${displayBank} — ${cleanHolder}`
+        : displayBank || (cleanHolder ? `حساب بنكي — ${cleanHolder}` : 'حساب بنكي');
+    const openBal = Math.round(Math.max(0, Number(params.openingBalance) || 0) * 100) / 100;
+
+    const existing = platformTreasuryAccountsRef.current;
+    const dup = existing.find(
+      a =>
+        (cleanIban && areSameBankAccountIdentifiers(a.iban, cleanIban)) ||
+        a.name.trim().toLowerCase() === name.trim().toLowerCase()
+    );
+    if (dup) {
+      notify(`الحساب «${dup.name}» موجود بالفعل في خزينة التحصيلات.`, 'error');
+      return;
+    }
+
+    const seedKey = cleanIban || `${displayBank}_${cleanHolder}_${Date.now()}`;
+    let hash = 0;
+    for (let i = 0; i < seedKey.length; i++) {
+      hash = (hash * 31 + seedKey.charCodeAt(i)) >>> 0;
+    }
+    const newAcc: CodPlatformTreasuryAccount = {
+      id: `pbank_${hash.toString(36)}`,
+      name,
+      bankName: displayBank || undefined,
+      beneficiaryName: cleanHolder || undefined,
+      iban: cleanIban || undefined,
+      balance: openBal,
+      totalDeposited: openBal,
+      totalPaidOutToMerchants: 0,
+      currency: 'EGP',
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    const nextAccounts = [...existing, newAcc];
+    platformTreasuryAccountsRef.current = nextAccounts;
+    setPlatformTreasuryAccounts(nextAccounts);
+
+    if (openBal > 0) {
+      const openTx: CodPlatformTreasuryTransaction = {
+        id: `tx_popen_${Date.now()}`,
+        accountId: newAcc.id,
+        accountName: newAcc.name,
+        date: nowIso,
+        type: 'carrier_deposit',
+        amount: openBal,
+        description: `رصيد افتتاحي لحساب ${newAcc.name}`,
+        operatorName: currentUserName || 'المحاسب',
+        storeId,
+        storeName
+      };
+      const nextTxs = [openTx, ...platformTreasuryTransactionsRef.current];
+      platformTreasuryTransactionsRef.current = nextTxs;
+      setPlatformTreasuryTransactions(nextTxs);
+    }
+
+    appendAuditLog('إنشاء حساب بخزينة التحصيلات', `إضافة حساب بنكي «${newAcc.name}»`, newAcc.id);
+    notify(`تم إضافة الحساب البنكي «${newAcc.name}» داخل خزينة التحصيلات بنجاح.`);
+  };
+
+  const handleDepositAllReadyCashouts = (entries: CashoutForensicAuditEntry[]) => {
+    if (!entries.length) return;
+    const confirmAdditions: Record<string, BankConfirmationRecord> = {};
+    let count = 0;
+    let totalAmount = 0;
+    for (const entry of entries) {
+      const key = entry.cashoutId;
+      if (!key || isCashoutInPlatformTreasury(key)) continue;
+      const amt = entry.bankMatchedAmount ?? entry.cashoutAmount;
+      if (amt <= 0) continue;
+      const res = depositIntoPlatformTreasury({
+        cashoutId: key,
+        amount: amt,
+        description: `إيداع دفعة تحصيل ${key}${entry.bankMatchedRef ? ` (مرجع: ${entry.bankMatchedRef})` : ''}`,
+        reference: entry.bankMatchedRef || key,
+        bankName: entry.bankCreditorBank,
+        beneficiaryName: entry.bankCreditorName,
+        creditorIban: entry.bankCreditorIban
+      });
+      if (!res?.treasuryTxId) continue;
+      const existing = bankConfirmedCashoutsRef.current[key];
+      confirmAdditions[key] = {
+        ...(existing || {}),
+        cashoutId: key,
+        confirmedAt: existing?.confirmedAt || new Date().toISOString(),
+        confirmedBy: currentUserName || existing?.confirmedBy || 'المحاسب',
+        amount: amt,
+        transactionId: existing?.transactionId || entry.bankMatchedRef,
+        creditorIban: existing?.creditorIban || entry.bankCreditorIban,
+        sourceType: existing?.sourceType || entry.bankSourceType,
+        note: `مرحّل لخزينة: ${res.treasuryAccountName}`,
+        treasuryAccountId: res.treasuryAccountId,
+        treasuryTxId: res.treasuryTxId
+      };
+      count += 1;
+      totalAmount += amt;
+    }
+    if (count === 0) return;
+    setBankConfirmedCashouts(prev => ({ ...prev, ...confirmAdditions }));
+    appendAuditLog(
+      'ترحيل جماعي لخزينة التحصيلات',
+      `ترحيل ${count} دفعة بإجمالي ${formatEgp(Math.round(totalAmount * 100) / 100)}`
+    );
+    notify(
+      `تم ترحيل ${count} دفعة بإجمالي ${formatEgp(
+        Math.round(totalAmount * 100) / 100
+      )} إلى خزينة التحصيلات البنكية.`
+    );
+  };
+
+  const resolveEffectiveAutoTreasuryId = () => {
+    const explicit = autoDepositTreasuryId || selectedTreasuryId;
+    if (explicit && platformTreasuryAccountsRef.current.some(a => a.id === explicit)) return explicit;
+    return platformTreasuryAccountsRef.current[0]?.id || 'auto_bank';
+  };
+
+  const openBankAttachmentPreview = (params: {
+    cashoutId?: string;
+    forensic?: CashoutForensicAuditEntry;
+    bankRow?: BankStatementRow;
+  }) => {
+    const cid = params.cashoutId || params.forensic?.cashoutId || params.bankRow?.matchedCashoutId;
+    const forensic =
+      params.forensic ||
+      (cid
+        ? auditResult.cashoutForensicSummary.cashoutAudits.find(a => a.cashoutId === cid)
+        : undefined);
+    const bankRow =
+      params.bankRow ||
+      (cid
+        ? auditResult.cashoutForensicSummary.bankRows.find(
+            r => r.matchedCashoutId === cid || (r.matchedCashoutIds && r.matchedCashoutIds.includes(cid))
+          )
+        : undefined);
+    const confirmedRec = cid ? bankConfirmedCashouts[cid] : undefined;
+
+    const targetFileId = bankRow?.fileId || forensic?.bankMatchedFileId;
+    const targetFileName = bankRow?.fileName || forensic?.bankMatchedFileName;
+    const attachedFile =
+      (targetFileId ? uploadedFiles.find(f => f.id === targetFileId) : undefined) ||
+      (targetFileName
+        ? uploadedFiles.find(
+            f =>
+              f.fileName === targetFileName &&
+              Boolean(f.attachmentDataUrl)
+          ) || uploadedFiles.find(f => f.fileName === targetFileName)
+        : undefined);
+
+    const rawSource =
+      bankRow?.sourceType ||
+      forensic?.bankSourceType ||
+      (confirmedRec?.sourceType && confirmedRec.sourceType !== 'manual'
+        ? confirmedRec.sourceType === 'bank_csv'
+          ? 'csv_xlsx'
+          : confirmedRec.sourceType
+        : undefined);
+
+    setPreviewedBankProof({
+      cashoutId: cid,
+      fileName: attachedFile?.fileName || targetFileName,
+      sourceType: rawSource,
+      attachmentDataUrl: attachedFile?.attachmentDataUrl,
+      attachmentMimeType: attachedFile?.attachmentMimeType,
+      initialPageNumber: bankRow?.attachmentPageNumber || forensic?.bankMatchedPageNumber || 1,
+      amount: bankRow?.amount ?? forensic?.bankMatchedAmount ?? confirmedRec?.amount ?? forensic?.cashoutAmount,
+      expectedAmount: forensic?.cashoutAmount,
+      date: bankRow?.date || forensic?.bankMatchedDate || confirmedRec?.confirmedAt?.slice(0, 10),
+      reference:
+        bankRow?.transactionId ||
+        bankRow?.reference ||
+        forensic?.bankMatchedRef ||
+        confirmedRec?.transactionId,
+      creditorBank: bankRow?.creditorBank || forensic?.bankCreditorBank,
+      creditorIban: bankRow?.creditorIban || forensic?.bankCreditorIban || confirmedRec?.creditorIban,
+      debtorName: bankRow?.debtorName || forensic?.bankDebtorName,
+      description: bankRow?.description || forensic?.bankMatchedDescription || confirmedRec?.note,
+      achStatus: bankRow?.achStatus || forensic?.bankAchStatus,
+      achReason: bankRow?.achReason || forensic?.bankAchReason,
+      ibanMismatch: bankRow?.ibanMismatch || forensic?.bankIbanMismatch,
+      treasuryDeposited: Boolean(confirmedRec?.treasuryTxId)
+    });
+  };
+
+  const handleManualLinkBankRow = (bankRowId: string, cashoutIdsInput: string | string[]) => {
+    const ids = (Array.isArray(cashoutIdsInput) ? cashoutIdsInput : [cashoutIdsInput])
+      .map(id => String(id || '').trim())
+      .filter(Boolean);
+    if (!bankRowId || ids.length === 0) return;
+
+    const auditMap = new Map<string, CashoutForensicAuditEntry>(
+      auditResult.cashoutForensicSummary.cashoutAudits.map(a => [a.cashoutId, a])
+    );
+    const unlockedIds = ids.filter(cid => {
+      const ca = auditMap.get(cid);
+      return !isDateLockedByPeriods(ca?.date || '', lockedPeriods);
+    });
+    if (unlockedIds.length === 0) {
+      notify('الدفعة المحددة تقع ضمن فترة محاسبية مقفلة ولا يمكن تعديلها.', 'error');
+      return;
+    }
+
+    setManualBankMatches(prev => ({ ...prev, [bankRowId]: unlockedIds[0] }));
+    const targetTreasuryId = autoDepositOnBankMatch ? resolveEffectiveAutoTreasuryId() : '';
+    const existingConfirms = bankConfirmedCashoutsRef.current;
+    const depositMeta: Record<string, { treasuryAccountId?: string; treasuryTxId?: string }> = {};
+
+    for (const cid of unlockedIds) {
+      const ca = auditMap.get(cid);
+      const amount = ca?.cashoutAmount || ca?.bankMatchedAmount || 0;
+      if (
+        autoDepositOnBankMatch &&
+        amount > 0 &&
+        !isCashoutInPlatformTreasury(cid) &&
+        !autoDepositedIdsRef.current.has(cid)
+      ) {
+        autoDepositedIdsRef.current.add(cid);
+        const res = depositIntoPlatformTreasury({
+          cashoutId: cid,
+          amount,
+          preferredAccountId: targetTreasuryId,
+          description: `إيداع دفعة تحصيل ${cid} (ربط ذكي بكشف البنك)`,
+          reference: ca?.bankMatchedRef || cid,
+          bankName: ca?.bankCreditorBank,
+          beneficiaryName: ca?.bankCreditorName,
+          creditorIban: ca?.bankCreditorIban
+        });
+        if (res?.treasuryTxId) {
+          depositMeta[cid] = {
+            treasuryAccountId: res.treasuryAccountId,
+            treasuryTxId: res.treasuryTxId
+          };
+        }
+      }
+    }
+
     setBankConfirmedCashouts(prev => {
       const next = { ...prev };
-      if (next[key]) {
-        delete next[key];
-        notify(`تم إلغاء تأكيد دخول البنك للدفعة ${key}.`);
-      } else {
-        next[key] = {
-          cashoutId: key,
-          confirmedAt: new Date().toISOString(),
-          amount: tx.cashoutAmount
+      for (const cid of unlockedIds) {
+        if (next[cid] && !depositMeta[cid]) continue;
+        const ca = auditMap.get(cid);
+        const dep = depositMeta[cid];
+        const base = next[cid];
+        next[cid] = {
+          cashoutId: cid,
+          confirmedAt: base?.confirmedAt || new Date().toISOString(),
+          confirmedBy: base?.confirmedBy || currentUserName || 'المحاسب',
+          amount: base?.amount || ca?.cashoutAmount || ca?.bankMatchedAmount || 0,
+          sourceType: base?.sourceType || ca?.bankSourceType || 'csv_xlsx',
+          autoConfirmed: false,
+          note:
+            dep?.treasuryTxId
+              ? 'ربط ذكي بكشف البنك + ترحيل للخزينة'
+              : unlockedIds.length > 1
+              ? 'ربط ذكي مجمّع بكشف البنك'
+              : 'ربط ذكي بكشف البنك',
+          treasuryAccountId: dep?.treasuryAccountId || base?.treasuryAccountId,
+          treasuryTxId: dep?.treasuryTxId || base?.treasuryTxId
         };
-        notify(`تم تأكيد وصول الدفعة ${key} (${formatEgp(tx.cashoutAmount)}) لحسابك البنكي.`);
       }
       return next;
     });
+
+    const label = unlockedIds.join(' + ');
+    appendAuditLog(
+      'ربط ذكي بكشف البنك',
+      `ربط الحركة ${bankRowId} بـ (${label})${
+        Object.keys(depositMeta).length > 0 ? ' + ترحيل للخزينة' : ''
+      }`,
+      unlockedIds[0]
+    );
+    notify(
+      unlockedIds.length > 1
+        ? `تم ربط وتأكيد ${unlockedIds.length} دفعات مجمّعة (${label}) مع حركة كشف البنك.`
+        : `تم ربط وتأكيد الدفعة ${label} مع حركة كشف البنك.`
+    );
+  };
+
+  const handleBatchLinkBankMatches = (
+    links: Array<{ bankRowId: string; cashoutIds: string[] }>
+  ) => {
+    if (!links || links.length === 0) return;
+    const auditMap = new Map<string, CashoutForensicAuditEntry>(
+      auditResult.cashoutForensicSummary.cashoutAudits.map(a => [a.cashoutId, a])
+    );
+    const targetTreasuryId = autoDepositOnBankMatch ? resolveEffectiveAutoTreasuryId() : '';
+    const existingConfirms = bankConfirmedCashoutsRef.current;
+
+    const bankRowUpdates: Record<string, string> = {};
+    const confirmAdditions: Record<string, BankConfirmationRecord> = {};
+    let linkedCashoutCount = 0;
+    let depositedCount = 0;
+
+    for (const link of links) {
+      const ids = link.cashoutIds.map(id => String(id || '').trim()).filter(Boolean);
+      const unlockedIds = ids.filter(cid => {
+        const ca = auditMap.get(cid);
+        return !isDateLockedByPeriods(ca?.date || '', lockedPeriods);
+      });
+      if (!link.bankRowId || unlockedIds.length === 0) continue;
+      bankRowUpdates[link.bankRowId] = unlockedIds[0];
+
+      for (const cid of unlockedIds) {
+        const ca = auditMap.get(cid);
+        const base = confirmAdditions[cid] || existingConfirms[cid];
+        const amount = base?.amount || ca?.cashoutAmount || ca?.bankMatchedAmount || 0;
+        let treasuryTxId = base?.treasuryTxId;
+        let treasuryAccountId = base?.treasuryAccountId;
+
+        if (
+          autoDepositOnBankMatch &&
+          amount > 0 &&
+          !isCashoutInPlatformTreasury(cid) &&
+          !autoDepositedIdsRef.current.has(cid)
+        ) {
+          autoDepositedIdsRef.current.add(cid);
+          const res = depositIntoPlatformTreasury({
+            cashoutId: cid,
+            amount,
+            preferredAccountId: targetTreasuryId,
+            description: `إيداع دفعة تحصيل ${cid} (اعتماد جماعي ذكي)`,
+            reference: ca?.bankMatchedRef || cid,
+            bankName: ca?.bankCreditorBank,
+            beneficiaryName: ca?.bankCreditorName,
+            creditorIban: ca?.bankCreditorIban
+          });
+          if (res?.treasuryTxId) {
+            treasuryTxId = res.treasuryTxId;
+            treasuryAccountId = res.treasuryAccountId;
+            depositedCount += 1;
+          }
+        }
+
+        if (!base) linkedCashoutCount += 1;
+        confirmAdditions[cid] = {
+          cashoutId: cid,
+          confirmedAt: base?.confirmedAt || new Date().toISOString(),
+          confirmedBy: base?.confirmedBy || currentUserName || 'المحاسب',
+          amount,
+          sourceType: base?.sourceType || ca?.bankSourceType || 'csv_xlsx',
+          autoConfirmed: false,
+          note: treasuryTxId
+            ? 'اعتماد ذكي جماعي + ترحيل للخزينة'
+            : unlockedIds.length > 1
+            ? 'اعتماد ذكي جماعي (دفعة مجمّعة)'
+            : 'اعتماد ذكي جماعي بكشف البنك',
+          treasuryAccountId,
+          treasuryTxId
+        };
+      }
+    }
+
+    if (Object.keys(bankRowUpdates).length === 0) {
+      notify('لا توجد اقتراحات قابلة للاعتماد (قد تكون مقفلة محاسبياً).', 'error');
+      return;
+    }
+
+    setManualBankMatches(prev => ({ ...prev, ...bankRowUpdates }));
+    setBankConfirmedCashouts(prev => ({ ...prev, ...confirmAdditions }));
+    appendAuditLog(
+      'اعتماد جماعي لمقترحات البنك',
+      `تم ربط ${Object.keys(bankRowUpdates).length} حركة بنكية وتأكيد ${
+        Object.keys(confirmAdditions).length
+      } دفعة${depositedCount > 0 ? ` وترحيل ${depositedCount} للخزينة` : ''}`
+    );
+    notify(
+      `تم اعتماد ${Object.keys(bankRowUpdates).length} مطابقة ذكية (${linkedCashoutCount} دفعة جديدة${
+        depositedCount > 0 ? ` + ترحيل ${depositedCount} للخزينة` : ''
+      }).`
+    );
+  };
+
+  const handleConfirmAndDepositCashout = (
+    entry: CashoutForensicAuditEntry,
+    treasuryAccountId?: string
+  ) => {
+    const key = entry.cashoutId;
+    if (!key) return;
+    const locked = isDateLockedByPeriods(entry.date, lockedPeriods);
+    if (locked) {
+      notify(`الدفعة ${key} تقع ضمن الفترة المقفلة (${locked.label}).`, 'error');
+      return;
+    }
+    if (isCashoutInPlatformTreasury(key)) {
+      notify(`الدفعة ${key} مرحّلة بالفعل إلى خزينة التحصيلات.`, 'error');
+      return;
+    }
+    const depositAmount = entry.bankMatchedAmount ?? entry.cashoutAmount;
+    const effectiveTreasuryId = treasuryAccountId || resolveEffectiveAutoTreasuryId();
+    let treasuryTxId: string | undefined;
+    let resolvedTreasuryAccountId = effectiveTreasuryId || undefined;
+    let resolvedTreasuryAccountName: string | undefined;
+    if (depositAmount > 0) {
+      const res = depositIntoPlatformTreasury({
+        cashoutId: key,
+        amount: depositAmount,
+        preferredAccountId: effectiveTreasuryId,
+        description: `إيداع دفعة تحصيل ${key}${entry.bankMatchedRef ? ` (مرجع: ${entry.bankMatchedRef})` : ''}`,
+        reference: entry.bankMatchedRef || key,
+        bankName: entry.bankCreditorBank,
+        beneficiaryName: entry.bankCreditorName,
+        creditorIban: entry.bankCreditorIban
+      });
+      treasuryTxId = res?.treasuryTxId;
+      if (res?.treasuryAccountId) {
+        resolvedTreasuryAccountId = res.treasuryAccountId;
+      }
+      if (res?.treasuryAccountName) {
+        resolvedTreasuryAccountName = res.treasuryAccountName;
+      }
+    }
+    setBankConfirmedCashouts(prev => {
+      const existing = prev[key];
+      return {
+        ...prev,
+        [key]: {
+          ...(existing || {}),
+          cashoutId: key,
+          confirmedAt: existing?.confirmedAt || new Date().toISOString(),
+          confirmedBy: currentUserName || existing?.confirmedBy || 'المحاسب',
+          amount: depositAmount,
+          transactionId: existing?.transactionId || entry.bankMatchedRef,
+          creditorIban: existing?.creditorIban || entry.bankCreditorIban,
+          sourceType: existing?.sourceType || entry.bankSourceType,
+          note: treasuryTxId
+            ? resolvedTreasuryAccountName
+              ? `مرحّل لخزينة: ${resolvedTreasuryAccountName}`
+              : 'مؤكد ومرحّل للخزينة'
+            : 'تأكيد دخول البنك',
+          treasuryAccountId: resolvedTreasuryAccountId,
+          treasuryTxId
+        }
+      };
+    });
+    appendAuditLog(
+      treasuryTxId ? 'تأكيد وترحيل للخزينة' : 'تأكيد وصول البنك',
+      `الدفعة ${key} بمبلغ ${formatEgp(depositAmount)}${
+        resolvedTreasuryAccountName ? ` ← ${resolvedTreasuryAccountName}` : ''
+      }`,
+      key
+    );
+    notify(
+      treasuryTxId
+        ? `تم ترحيل الدفعة ${key} (${formatEgp(depositAmount)}) إلى خزينة «${
+            resolvedTreasuryAccountName || 'الحساب البنكي'
+          }» وتحديث سجل أوردراتها.`
+        : `تعذّر ترحيل الدفعة ${key} للخزينة — تأكد من وجود حساب خزينة فعّال.`,
+      treasuryTxId ? 'success' : 'error'
+    );
+  };
+
+  const handleAddClaimTicket = (
+    draft: Omit<CodClaimTicket, 'id' | 'ticketNumber' | 'openedAt' | 'updatedAt'>
+  ) => {
+    const nowIso = new Date().toISOString();
+    const datePart = nowIso.slice(0, 10).replace(/-/g, '');
+    const seq = String(claimTickets.length + 1).padStart(3, '0');
+    const ticket: CodClaimTicket = {
+      ...draft,
+      id: `clm_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      ticketNumber: `CLM-${datePart}-${seq}`,
+      openedAt: nowIso,
+      updatedAt: nowIso,
+      openedBy: draft.openedBy || currentUserName || 'المحاسب'
+    };
+    setClaimTickets(prev => [ticket, ...prev]);
+    appendAuditLog('فتح تذكرة مطالبة', `${ticket.ticketNumber}: ${ticket.title} (${formatEgp(ticket.amount)})`, ticket.ticketNumber);
+    notify(`تم فتح تذكرة مطالبة ${ticket.ticketNumber} بقيمة ${formatEgp(ticket.amount)}.`);
+  };
+
+  const handleUpdateClaimTicket = (id: string, patch: Partial<CodClaimTicket>) => {
+    setClaimTickets(prev =>
+      prev.map(t =>
+        t.id === id ? { ...t, ...patch, updatedAt: new Date().toISOString() } : t
+      )
+    );
+  };
+
+  const handleDeleteClaimTicket = (id: string) => {
+    setClaimTickets(prev => prev.filter(t => t.id !== id));
+    notify('تم حذف تذكرة المطالبة.');
+  };
+
+  const handleAutoCloseClaimTickets = (
+    matches: Array<{ ticketId: string; reason: string }>
+  ) => {
+    if (matches.length === 0) return;
+    const reasonById = new Map(matches.map(m => [m.ticketId, m.reason]));
+    const nowIso = new Date().toISOString();
+    setClaimTickets(prev =>
+      prev.map(t => {
+        const reason = reasonById.get(t.id);
+        if (!reason) return t;
+        return {
+          ...t,
+          status: 'compensated',
+          autoClosedAt: nowIso,
+          updatedAt: nowIso,
+          autoClosedReason: reason
+        };
+      })
+    );
+    appendAuditLog('إغلاق تلقائي لمطالبات', `إغلاق ${matches.length} تذكرة بعد ظهور تعويضها بالشيتات`);
+    notify(`تم إغلاق ${matches.length} مطالبة تلقائياً بعد ظهور تعويضها/تحصيلها في الشيتات.`);
+  };
+
+  const openClaimFromUnifiedError = (err: UnifiedErrorRecord) => {
+    const categoryMap: Record<UnifiedErrorRecord['category'], CodClaimCategory> = {
+      untransferred_cod: 'untransferred_cod',
+      amount_or_bank_variance: 'cashout_shortfall',
+      fee_anomaly: 'fee_overcharge',
+      missing_compensation: 'missing_compensation',
+      logistics_or_pickup: 'stuck_return',
+      fraud_or_price: 'other',
+      unlinked_order: 'other'
+    };
+    handleAddClaimTicket({
+      category: categoryMap[err.category] || 'other',
+      carrierName:
+        err.sheetRow?.carrierName ||
+        CARRIER_PRESETS[activeCarrierPreset]?.orderCarrierName ||
+        'بوسطة',
+      trackingKey: err.trackingKey,
+      cashoutId: err.cashoutId,
+      amount: Math.max(0, err.financialImpact),
+      title: err.title || err.categoryLabel,
+      status: 'new',
+      notes: `${err.customerName ? `العميل: ${err.customerName} — ` : ''}${err.description}`,
+      openedBy: currentUserName || 'المحاسب'
+    });
+    setWorkspaceView('audit');
+    setActiveTab('claims_tracker');
+  };
+
+  const openClaimFromForensicCashout = (entry: CashoutForensicAuditEntry) => {
+    const isBankIssue =
+      entry.bankMatchStatus === 'bank_missing_deposit' ||
+      entry.bankMatchStatus === 'bank_short_deposit' ||
+      entry.bankMatchStatus === 'bank_rejected_advice';
+    const claimedAmount = isBankIssue
+      ? entry.bankMatchStatus === 'bank_short_deposit'
+        ? Math.abs(entry.bankDepositDiff || 0)
+        : entry.cashoutAmount
+      : Math.abs(entry.unexplainedVariance || 0);
+    handleAddClaimTicket({
+      category: isBankIssue ? 'bank_missing_deposit' : 'cashout_shortfall',
+      carrierName: CARRIER_PRESETS[activeCarrierPreset]?.orderCarrierName || 'بوسطة',
+      cashoutId: entry.cashoutId,
+      amount: Math.max(0, claimedAmount),
+      title: isBankIssue
+        ? `مشكلة تحويل بنكي للدفعة ${entry.cashoutId}`
+        : `عجز في دفعة التحويل ${entry.cashoutId}`,
+      status: 'new',
+      notes: entry.reasonSummary,
+      openedBy: currentUserName || 'المحاسب'
+    });
+    setActiveTab('claims_tracker');
+  };
+
+  const openClaimFromPriority = (prio: DailyPriorityAction) => {
+    if (prio.claimCategory) {
+      handleAddClaimTicket({
+        category: prio.claimCategory,
+        carrierName: CARRIER_PRESETS[activeCarrierPreset]?.orderCarrierName || 'بوسطة',
+        amount: Math.max(0, prio.amount),
+        title: prio.title,
+        status: 'new',
+        notes: prio.subtitle,
+        openedBy: currentUserName || 'المحاسب'
+      });
+      setWorkspaceView('audit');
+      setActiveTab('claims_tracker');
+    } else {
+      jumpToAuditTab(prio.targetTab as AuditTabId);
+    }
+  };
+
+  const handleRunLiveTrackingCheck = async (
+    items: Array<{ trackingKey: string; carrierHint?: string }>
+  ) => {
+    if (isLiveChecking || items.length === 0) return;
+    setIsLiveChecking(true);
+    setLiveCheckProgress({ done: 0, total: Math.min(items.length, 20) });
+    try {
+      const results = await runLiveTrackingBatch({
+        items,
+        bostaConfig: settings?.bostaConfig,
+        turboConfig: settings?.turboConfig,
+        maxItems: 20,
+        onItemComplete: (res, done, total) => {
+          setLiveCheckProgress({ done, total });
+          setLiveTrackingMap(prev => ({
+            ...prev,
+            [res.trackingKey.toUpperCase()]: res
+          }));
+        }
+      });
+      const vals = Object.values(results);
+      const okCount = vals.filter(v => v.success).length;
+      const deliveredCount = vals.filter(v => v.bucket === 'delivered').length;
+      notify(
+        `تم فحص ${okCount}/${vals.length} شحنة حياً من API${
+          deliveredCount > 0 ? ` — اكتشفنا ${deliveredCount} شحنة تم تسليمها فعلياً!` : '.'
+        }`
+      );
+    } catch {
+      notify('تعذر إتمام الفحص الحي للشحنات.', 'error');
+    } finally {
+      setIsLiveChecking(false);
+      setLiveCheckProgress(null);
+    }
   };
 
   // Merge headers from primary shipment sheets (exclude ledger/pickup/credits sheets unless no primary sheet exists)
@@ -1297,8 +2681,8 @@ export default function CodHunterWorkspace({
     if (allHeaders.length === 0) return;
     const profileKey = carrierFilter === 'all' ? '__default__' : carrierFilter;
     const saved = savedProfiles[profileKey] || savedProfiles['__default__'];
-    setMapping(autoDetectSheetMapping(allHeaders, saved));
-  }, [allHeaders, carrierFilter]);
+    setMapping(autoDetectSheetMapping(allHeaders, saved, activeCarrierPreset));
+  }, [allHeaders, carrierFilter, activeCarrierPreset]);
 
   useEffect(() => {
     if (treasuryAccounts.length > 0 && !selectedTreasuryId) {
@@ -1327,7 +2711,10 @@ export default function CodHunterWorkspace({
       enableProductPriceAudit,
       productPriceAuditSource,
       manualMatches,
-      manualCreditTrackingMap
+      manualCreditTrackingMap,
+      manualBankMatches,
+      expectedCreditorIban,
+      carrierPreset: activeCarrierPreset
     });
   }, [
     orders,
@@ -1344,13 +2731,740 @@ export default function CodHunterWorkspace({
     enableProductPriceAudit,
     productPriceAuditSource,
     manualMatches,
-    manualCreditTrackingMap
+    manualCreditTrackingMap,
+    manualBankMatches,
+    expectedCreditorIban,
+    activeCarrierPreset
   ]);
 
   const unifiedErrorsCount = useMemo(
     () => collectUnifiedErrors(auditResult, storeName).length,
     [auditResult, storeName]
   );
+
+  const cashFlowForecast = useMemo(
+    () => buildCodCashFlowForecast({ auditResult, bankConfirmedCashouts, horizonDays: 14 }),
+    [auditResult, bankConfirmedCashouts]
+  );
+
+  const roiSummary = useMemo(
+    () =>
+      computeCodRoiRecovered({
+        auditResult,
+        claimTickets,
+        bankConfirmedCashouts,
+        scannedReturnAwbs
+      }),
+    [auditResult, claimTickets, bankConfirmedCashouts, scannedReturnAwbs]
+  );
+
+  const fraudBlacklistPhonesSet = useMemo(() => {
+    const norm10 = (p: string) => String(p || '').replace(/\D/g, '').slice(-10);
+    const set = new Set<string>();
+    for (const e of getStoredBlacklist(storeId)) {
+      const k = norm10(e.phone);
+      if (k) set.add(k);
+    }
+    for (const e of settings?.fraudBlacklist || []) {
+      const k = norm10(e.phone);
+      if (k) set.add(k);
+    }
+    return set;
+  }, [storeId, settings?.fraudBlacklist, fraudBlacklistVersion]);
+
+  useEffect(() => {
+    if (!hasHydratedStorageRef.current || uploadedFiles.length === 0) return;
+    for (const entry of auditResult.cashoutForensicSummary.cashoutAudits) {
+      if (
+        entry.bankMatchStatus === 'bank_rejected_advice' ||
+        entry.bankIbanMismatch
+      ) {
+        const alertKey = `${entry.cashoutId}_${entry.bankMatchStatus}_${entry.bankIbanMismatch ? 'iban' : 'rej'}`;
+        if (notifiedBankAlertsRef.current.has(alertKey)) continue;
+        notifiedBankAlertsRef.current.add(alertKey);
+        const title = entry.bankIbanMismatch
+          ? `تحذير IBAN غير مطابق للدفعة ${entry.cashoutId}`
+          : `رفض بنكي لإيصال تحويل ${entry.cashoutId}`;
+        notificationService.triggerNotification({
+          title,
+          body: `${entry.reasonSummary || 'راجع مطابقة البنك فوراً'} — المبلغ: ${formatEgp(entry.cashoutAmount)}`,
+          type: 'treasury',
+          amount: entry.cashoutAmount
+        });
+      }
+    }
+  }, [auditResult.cashoutForensicSummary.cashoutAudits, uploadedFiles.length]);
+
+  const handleToggleDailyAutoAudit = (enabled: boolean) => {
+    try {
+      window.localStorage.setItem(
+        `cod_daily_auto_audit_enabled_${storeId}`,
+        enabled ? 'on' : 'off'
+      );
+    } catch {
+      // Ignore storage errors
+    }
+    setDailyAutoAuditEnabled(enabled);
+    notify(
+      enabled
+        ? 'تم تفعيل نظام المقارنة الآلي اليومي لفواتير الشحن وتنبيه المسؤول تلقائياً.'
+        : 'تم إيقاف التنبيه اليومي التلقائي (يمكنك تشغيل الفحص يدوياً في أي وقت).'
+    );
+  };
+
+  const runDailyAutomatedAudit = async (opts?: {
+    manual?: boolean;
+    dispatchToAdmin?: boolean;
+  }) => {
+    const summary = computeDailyAutomatedAuditSummary(auditResult);
+    const nowIso = new Date().toISOString();
+    try {
+      window.localStorage.setItem(`cod_last_daily_audit_at_${storeId}`, nowIso);
+      window.localStorage.setItem(
+        `cod_daily_audit_sig_${storeId}`,
+        `${summary.dateKey}_${summary.totalActionableIssuesCount}_${summary.totalLeakageAmount}`
+      );
+    } catch {
+      // Ignore storage errors
+    }
+    setLastDailyAuditAt(nowIso);
+
+    if (summary.totalActionableIssuesCount > 0) {
+      const parts: string[] = [];
+      if (summary.priceDiscrepancyCount > 0) {
+        parts.push(
+          `${summary.priceDiscrepancyCount} فرق سعر/تحصيل (${formatEgp(
+            summary.priceDiscrepancyAmount
+          )})`
+        );
+      }
+      if (summary.commissionOverchargeCount > 0) {
+        parts.push(
+          `${summary.commissionOverchargeCount} عمولة/شحن زائد (${formatEgp(
+            summary.commissionOverchargeAmount
+          )})`
+        );
+      }
+      if (summary.formulaMismatchCount > 0) {
+        parts.push(
+          `${summary.formulaMismatchCount} فرق معادلة فاتورة (${formatEgp(
+            summary.formulaMismatchAmount
+          )})`
+        );
+      }
+      const bodyText = `فحص ${summary.scannedWaybillsCount} بوليصة اكتشف: ${parts.join(
+        ' · '
+      )} — إجمالي الفروقات: ${formatEgp(summary.totalLeakageAmount)}`;
+
+      notificationService.triggerNotification({
+        title: `تنبيه كاشف التحصيلات اليومي: ${summary.totalActionableIssuesCount} فرق أسعار وعمولات شحن`,
+        body: bodyText,
+        type: 'treasury',
+        amount: summary.totalLeakageAmount
+      });
+      appendAuditLog('فحص آلي يومي لفواتير الشحن', bodyText);
+      if (opts?.manual && !opts?.dispatchToAdmin) {
+        notify(`تم فحص الفواتير وتنبيه المسؤول: ${bodyText}`);
+      }
+    } else if (opts?.manual && !opts?.dispatchToAdmin) {
+      notify(
+        `تم فحص ${summary.scannedWaybillsCount} بوليصة — لا توجد فروق أسعار أو عمولات شحن محتسبة بالخطأ.`
+      );
+    }
+
+    if (opts?.dispatchToAdmin) {
+      await handleSendExecutiveDigest();
+    }
+  };
+
+  // Automated Daily Comparison of Carrier Invoices vs Store Records (runs automatically once per day or when new discrepancies appear)
+  useEffect(() => {
+    if (!isStorageHydrated || !hasHydratedStorageRef.current || uploadedFiles.length === 0) return;
+    if (!dailyAutoAuditEnabled) return;
+
+    const summary = computeDailyAutomatedAuditSummary(auditResult);
+    if (summary.scannedWaybillsCount === 0 || summary.totalActionableIssuesCount === 0) return;
+
+    const currentSig = `${summary.dateKey}_${summary.totalActionableIssuesCount}_${summary.totalLeakageAmount}`;
+    let prevSig = '';
+    try {
+      prevSig = window.localStorage.getItem(`cod_daily_audit_sig_${storeId}`) || '';
+    } catch {
+      prevSig = '';
+    }
+    if (prevSig === currentSig) return;
+
+    void runDailyAutomatedAudit({ manual: false, dispatchToAdmin: false });
+  }, [
+    isStorageHydrated,
+    uploadedFiles.length,
+    dailyAutoAuditEnabled,
+    auditResult,
+    storeId
+  ]);
+
+  // Auto-link high-confidence smart bank matches & auto-verify exact matches + auto-deposit to Platform Collections Treasury on invoice arrival
+  useEffect(() => {
+    if (
+      !isStorageHydrated ||
+      !hasHydratedStorageRef.current ||
+      !auditResult.cashoutForensicSummary.hasBankStatementSheet
+    ) {
+      return;
+    }
+
+    // Step 1: Automatically link high-confidence bank fee / ±day smart suggestions
+    const autoSugLinks: Record<string, string> = {};
+    for (const sug of auditResult.cashoutForensicSummary.bankSuggestedMatches || []) {
+      if (sug.confidence !== 'high') continue;
+      if (!sug.bankRowId || !sug.cashoutIds?.length) continue;
+      if (manualBankMatches[sug.bankRowId] || autoLinkedSuggestionRowIdsRef.current.has(sug.bankRowId)) {
+        continue;
+      }
+      const primaryId = sug.cashoutIds[0];
+      const ca = auditResult.cashoutForensicSummary.cashoutAudits.find(
+        a => a.cashoutId === primaryId
+      );
+      if (ca && (ca.bankIbanMismatch || isDateLockedByPeriods(ca.date, lockedPeriods))) continue;
+      autoLinkedSuggestionRowIdsRef.current.add(sug.bankRowId);
+      autoSugLinks[sug.bankRowId] = primaryId;
+    }
+    if (Object.keys(autoSugLinks).length > 0) {
+      setManualBankMatches(prev => ({ ...prev, ...autoSugLinks }));
+    }
+
+    const existingMap = bankConfirmedCashoutsRef.current;
+    const targetTreasuryId = autoDepositOnBankMatch ? resolveEffectiveAutoTreasuryId() : '';
+    const additions: Record<string, BankConfirmationRecord> = {};
+    let autoConfirmedCount = 0;
+    let autoConfirmedTotal = 0;
+    let autoDepositedCount = 0;
+    let autoDepositedTotal = 0;
+
+    for (const entry of auditResult.cashoutForensicSummary.cashoutAudits) {
+      if (entry.bankMatchStatus !== 'bank_matched_exact') continue;
+      if (entry.bankIbanMismatch) continue;
+      if (isDateLockedByPeriods(entry.date, lockedPeriods)) continue;
+
+      const existing = existingMap[entry.cashoutId];
+      const needsConfirm = !existing;
+      const isCombined = (entry.bankCombinedCashoutIds?.length || 0) > 1;
+      const confirmedAmount = isCombined
+        ? entry.cashoutAmount
+        : entry.bankMatchedAmount ?? entry.cashoutAmount;
+
+      const alreadyInPlatformTreasury = isCashoutInPlatformTreasury(entry.cashoutId);
+      const needsDeposit =
+        Boolean(autoDepositOnBankMatch) &&
+        confirmedAmount > 0 &&
+        !alreadyInPlatformTreasury &&
+        !autoDepositedIdsRef.current.has(entry.cashoutId);
+
+      if (!needsConfirm && !needsDeposit) continue;
+
+      let treasuryTxId = existing?.treasuryTxId;
+      let treasuryAccountId = existing?.treasuryAccountId;
+      let depositedAccountName: string | undefined;
+
+      if (needsDeposit) {
+        autoDepositedIdsRef.current.add(entry.cashoutId);
+        const res = depositIntoPlatformTreasury({
+          cashoutId: entry.cashoutId,
+          amount: confirmedAmount,
+          preferredAccountId: targetTreasuryId,
+          description: `إيداع تلقائي لدفعة ${entry.cashoutId}${
+            entry.bankMatchedRef ? ` (مرجع: ${entry.bankMatchedRef})` : ''
+          }`,
+          reference: entry.bankMatchedRef || entry.cashoutId,
+          bankName: entry.bankCreditorBank,
+          beneficiaryName: entry.bankCreditorName,
+          creditorIban: entry.bankCreditorIban
+        });
+        if (res?.treasuryTxId) {
+          treasuryTxId = res.treasuryTxId;
+          treasuryAccountId = res.treasuryAccountId;
+          depositedAccountName = res.treasuryAccountName;
+          autoDepositedCount += 1;
+          autoDepositedTotal += confirmedAmount;
+        }
+      }
+
+      if (needsConfirm) {
+        autoConfirmedCount += 1;
+        autoConfirmedTotal += confirmedAmount;
+      }
+
+      const sourceType = existing?.sourceType || entry.bankSourceType || 'csv_xlsx';
+      const autoLabel =
+        sourceType === 'pdf_ach'
+          ? 'تأكيد آلي (EG-ACH PDF)'
+          : sourceType === 'receipt_ocr'
+          ? 'تأكيد آلي (إيصال OCR)'
+          : sourceType === 'bank_sms'
+          ? 'تأكيد آلي (رسالة بنك)'
+          : 'تأكيد آلي (كشف البنك)';
+
+      additions[entry.cashoutId] = {
+        cashoutId: entry.cashoutId,
+        confirmedAt: existing?.confirmedAt || new Date().toISOString(),
+        confirmedBy: existing?.confirmedBy || autoLabel,
+        amount: existing?.amount || confirmedAmount,
+        transactionId: existing?.transactionId || entry.bankMatchedRef,
+        creditorIban: existing?.creditorIban || entry.bankCreditorIban,
+        sourceType,
+        autoConfirmed: existing ? existing.autoConfirmed : true,
+        treasuryAccountId,
+        treasuryTxId,
+        note: depositedAccountName
+          ? `مرحّل لخزينة: ${depositedAccountName}`
+          : treasuryTxId
+          ? 'تم التحقق تلقائياً من البنك + الترحيل لخزينة التحصيلات'
+          : existing?.note || 'تم التحقق تلقائياً من مستند البنك'
+      };
+    }
+
+    if (Object.keys(additions).length === 0) return;
+
+    setBankConfirmedCashouts(prev => ({ ...prev, ...additions }));
+    if (autoConfirmedCount > 0 || autoDepositedCount > 0) {
+      const parts: string[] = [];
+      if (autoConfirmedCount > 0) {
+        parts.push(
+          `تأكيد وصول ${autoConfirmedCount} دفعة تلقائياً (${formatEgp(
+            Math.round(autoConfirmedTotal * 100) / 100
+          )})`
+        );
+      }
+      if (autoDepositedCount > 0) {
+        parts.push(
+          `ترحيل ${autoDepositedCount} دفعة (${formatEgp(
+            Math.round(autoDepositedTotal * 100) / 100
+          )}) تلقائياً إلى خزينة التحصيلات`
+        );
+      }
+      const msg = `تم ${parts.join(' و ')}.`;
+      appendAuditLog('تأكيد وترحيل بنكي تلقائي', msg);
+      notify(msg);
+    }
+  }, [
+    isStorageHydrated,
+    auditResult.cashoutForensicSummary.hasBankStatementSheet,
+    auditResult.cashoutForensicSummary.cashoutAudits,
+    auditResult.cashoutForensicSummary.bankSuggestedMatches,
+    manualBankMatches,
+    autoDepositOnBankMatch,
+    autoDepositTreasuryId,
+    lockedPeriods
+  ]);
+
+  // Automatically consolidate duplicate platform bank accounts where one has full IBAN (EG...) and another has the embedded raw account number
+  useEffect(() => {
+    if (!isStorageHydrated || !hasHydratedStorageRef.current) return;
+    if (platformTreasuryAccounts.length < 2) return;
+
+    const normStr = (v?: string) => (v || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const richnessScore = (acc: CodPlatformTreasuryAccount) => {
+      let score = 0;
+      if (acc.bankName) score += 4;
+      if (acc.beneficiaryName) score += 4;
+      if ((acc.iban || '').toUpperCase().startsWith('EG')) score += 3;
+      if (acc.iban) score += 1;
+      if (acc.name.startsWith('حساب بنكي (')) score -= 3;
+      if (acc.name.startsWith('خزينة التحصيلات البنكية')) score -= 4;
+      return score;
+    };
+
+    const sorted = [...platformTreasuryAccounts].sort(
+      (a, b) => richnessScore(b) - richnessScore(a)
+    );
+    const mergedAccounts: CodPlatformTreasuryAccount[] = [];
+    const redirectMap = new Map<string, { targetId: string; targetName: string }>();
+
+    for (const acc of sorted) {
+      const match = mergedAccounts.find(canonical => {
+        if (areSameBankAccountIdentifiers(canonical.iban, acc.iban)) return true;
+        if (
+          canonical.bankName &&
+          acc.bankName &&
+          canonical.beneficiaryName &&
+          acc.beneficiaryName &&
+          normStr(canonical.bankName) === normStr(acc.bankName) &&
+          normStr(canonical.beneficiaryName) === normStr(acc.beneficiaryName)
+        ) {
+          return true;
+        }
+        return false;
+      });
+
+      if (match) {
+        match.balance = Math.round(((match.balance || 0) + (acc.balance || 0)) * 100) / 100;
+        match.totalDeposited =
+          Math.round(((match.totalDeposited || 0) + (acc.totalDeposited || 0)) * 100) / 100;
+        match.totalPaidOutToMerchants =
+          Math.round(
+            ((match.totalPaidOutToMerchants || 0) + (acc.totalPaidOutToMerchants || 0)) * 100
+          ) / 100;
+        if (acc.bankName && !match.bankName) match.bankName = acc.bankName;
+        if (acc.beneficiaryName && !match.beneficiaryName) match.beneficiaryName = acc.beneficiaryName;
+        if (
+          acc.iban &&
+          (!match.iban ||
+            (acc.iban.toUpperCase().startsWith('EG') && !match.iban.toUpperCase().startsWith('EG')) ||
+            acc.iban.length > match.iban.length)
+        ) {
+          match.iban = acc.iban;
+        }
+        match.updatedAt = new Date().toISOString();
+        redirectMap.set(acc.id, { targetId: match.id, targetName: match.name });
+      } else {
+        mergedAccounts.push({ ...acc });
+      }
+    }
+
+    if (redirectMap.size === 0) return;
+
+    const nextTxs = platformTreasuryTransactionsRef.current.map(tx => {
+      const redir = redirectMap.get(tx.accountId);
+      if (!redir) return tx;
+      return {
+        ...tx,
+        accountId: redir.targetId,
+        accountName: redir.targetName
+      };
+    });
+
+    platformTreasuryAccountsRef.current = mergedAccounts;
+    platformTreasuryTransactionsRef.current = nextTxs;
+    setPlatformTreasuryAccounts(mergedAccounts);
+    setPlatformTreasuryTransactions(nextTxs);
+
+    setBankConfirmedCashouts(prev => {
+      let changed = false;
+      const next = { ...prev };
+      Object.keys(next).forEach(cid => {
+        const rec = next[cid];
+        if (!rec?.treasuryAccountId) return;
+        const redir = redirectMap.get(rec.treasuryAccountId);
+        if (redir) {
+          changed = true;
+          next[cid] = {
+            ...rec,
+            treasuryAccountId: redir.targetId,
+            note: `مرحّل لخزينة: ${redir.targetName}`
+          };
+        }
+      });
+      return changed ? next : prev;
+    });
+
+    appendAuditLog(
+      'دمج تلقائي لحسابات بنكية متطابقة',
+      `تم توحيد ${redirectMap.size} حساب برقم حساب محلي داخل نفس الـ IBAN في خزينة التحصيلات`
+    );
+  }, [isStorageHydrated, platformTreasuryAccounts]);
+
+  // --- Feature 2: Smart Suggested Order Links (Phone+Date / Amount+Name) ---
+  const suggestedOrderMatchRows = useMemo(() => {
+    return auditResult.sheetRows.filter(
+      r => !r.matchedOrder && r.suggestedOrderMatch && r.category !== 'duplicate'
+    );
+  }, [auditResult.sheetRows]);
+
+  const handleBatchLinkSuggestedOrders = (rowsToLink: SheetAuditRow[]) => {
+    if (!rowsToLink.length) return;
+    const additions: Record<string, string> = {};
+    let count = 0;
+    for (const r of rowsToLink) {
+      if (!r.suggestedOrderMatch) continue;
+      const rowKey = r.trackingKey || r.id;
+      if (rowKey) {
+        additions[rowKey] = r.suggestedOrderMatch.orderId;
+        count += 1;
+      }
+    }
+    if (count === 0) return;
+    setManualMatches(prev => ({ ...prev, ...additions }));
+    appendAuditLog(
+      'ربط ذكي للأوردرات المقترحة',
+      `تم ربط ${count} بوليصة بأوردرات المتجر المقترحة تلقائياً`
+    );
+    notify(`تم ربط ${count} بوليصة بأوردرات المتجر بنجاح، وتحديث سجل عملياتها تلقائياً.`);
+  };
+
+  const settingsWithLivePlatformTreasury = useMemo<Settings>(() => {
+    return {
+      ...settings,
+      codCloudState: {
+        ...(settings?.codCloudState || {
+          bankConfirmedCashouts: {},
+          manualMatches: {},
+          manualCreditTrackingMap: {},
+          walletLedgerEntries: [],
+          claimTickets: [],
+          updatedAt: ''
+        }),
+        platformTreasuryAccounts,
+        platformTreasuryTransactions
+      }
+    };
+  }, [settings, platformTreasuryAccounts, platformTreasuryTransactions]);
+
+  // --- Feature 3: Auto-Sync COD Operations Snapshot onto Store Orders ---
+  useEffect(() => {
+    if (!onSyncOrdersCodOperations || !matchWithStoreOrders) return;
+    const matchedRows = auditResult.sheetRows.filter(
+      r => r.matchedOrder && r.category !== 'duplicate'
+    );
+    if (matchedRows.length === 0) return;
+
+    const updates: Array<{
+      orderId: string;
+      waybillNumber?: string;
+      codOperations: OrderCodOperationsSnapshot;
+    }> = [];
+    const seenOrderIds = new Set<string>();
+    const sigParts: string[] = [];
+
+    for (const row of matchedRows) {
+      const ord = row.matchedOrder;
+      if (!ord || seenOrderIds.has(ord.id)) continue;
+      seenOrderIds.add(ord.id);
+      const dossier = buildOrder360Dossier({
+        order: ord,
+        sheetRow: row,
+        auditResult,
+        bankConfirmedCashouts,
+        claims: claimTickets,
+        treasury: { accounts: treasuryAccounts, transactions: treasuryTransactions },
+        treasuryAccounts,
+        wallet: storeWallet,
+        settings: settingsWithLivePlatformTreasury
+      });
+      const snapshot = buildOrderCodOperationsSnapshot(dossier);
+      updates.push({
+        orderId: ord.id,
+        waybillNumber: row.trackingKey || undefined,
+        codOperations: snapshot
+      });
+      sigParts.push(
+        `${ord.id}:${snapshot.lifecycleStage}:${snapshot.cashoutId || ''}:${snapshot.bankVerified ? 1 : 0}:${snapshot.treasuryDeposited ? 1 : 0}:${snapshot.treasuryAccountName || ''}:${snapshot.sheetNetPayout}:${snapshot.adjustmentsTotal || 0}:${snapshot.activeClaimId || ''}`
+      );
+    }
+
+    const nextSig = sigParts.join('|');
+    if (nextSig === lastCodOrdersSyncSigRef.current) return;
+    lastCodOrdersSyncSigRef.current = nextSig;
+    onSyncOrdersCodOperations(updates);
+  }, [
+    auditResult,
+    bankConfirmedCashouts,
+    claimTickets,
+    treasuryAccounts,
+    treasuryTransactions,
+    storeWallet,
+    settingsWithLivePlatformTreasury,
+    matchWithStoreOrders
+  ]);
+
+  // --- Feature 6: Unified 360° Omnibox Search ---
+  const omniboxSearchHits = useMemo(() => {
+    if (searchQuery.trim().length < 2) return [];
+    return searchOrder360Entities({
+      query: searchQuery,
+      orders,
+      auditResult,
+      bankConfirmedCashouts,
+      claims: claimTickets,
+      limit: 10
+    });
+  }, [searchQuery, orders, auditResult, bankConfirmedCashouts, claimTickets]);
+
+  const handleFetchCarrierApi = async () => {
+    if (isFetchingCarrierApi) return;
+    setIsFetchingCarrierApi(true);
+    setParseProgress({ percent: 20, label: 'جاري سحب الشحنات والتسويات الحية من Bosta API...' });
+    try {
+      const res = await fetchBostaDeliveriesAsUploadedFile({
+        bostaConfig: settings?.bostaConfig,
+        maxPages: 5,
+        perPage: 100,
+        onProgress: (page, count) => {
+          setParseProgress({
+            percent: Math.min(92, 20 + page * 14),
+            label: `جاري سحب صفحة ${page} (${count} شحنة) من Bosta API...`
+          });
+        }
+      });
+      if (!res.file) {
+        notify(res.error || 'تعذر جلب شحنات من Bosta API.', 'error');
+        return;
+      }
+      setUploadedFiles(prev => [
+        ...prev.filter(f => !f.id.startsWith('api_bosta_')),
+        res.file!
+      ]);
+      setActiveCarrierPreset('bosta');
+      setWorkspaceView('audit');
+      appendAuditLog(
+        'جلب مباشر من Bosta API',
+        `تم استيراد ${res.totalFetched} شحنة حية من بوسطة للمطابقة الفورية`
+      );
+      notify(`تم جلب ${res.totalFetched.toLocaleString('en-US')} شحنة حية من Bosta API ودمجها في الكاشف.`);
+    } catch {
+      notify('حدث خطأ غير متوقع أثناء سحب الشحنات من Bosta API.', 'error');
+    } finally {
+      setIsFetchingCarrierApi(false);
+      setParseProgress(null);
+    }
+  };
+
+  const handleSaveSnapshot = (label?: string) => {
+    const snap = createCodPeriodSnapshot({
+      auditResult,
+      bankConfirmedCashouts,
+      actor: currentUserName || 'المحاسب',
+      label
+    });
+    setPeriodSnapshots(prev => [snap, ...prev].slice(0, 6));
+    appendAuditLog(
+      'حفظ لقطة فترة للمقارنة',
+      `${snap.label} (${Object.keys(snap.rowMap).length} بوليصة)`,
+      snap.id
+    );
+    notify(`تم حفظ لقطة "${snap.label}" للمقارنة مع الرفعات القادمة.`);
+  };
+
+  const handleLockPeriod = (params: {
+    label: string;
+    fromDate: string;
+    toDate: string;
+    notes?: string;
+  }) => {
+    const totalConfirmedEgp = Object.values(bankConfirmedCashouts).reduce((sum, rec) => {
+      const day = (rec.confirmedAt || '').slice(0, 10);
+      if (day && day >= params.fromDate && day <= params.toDate) {
+        return sum + (Number(rec.amount) || 0);
+      }
+      return sum;
+    }, 0);
+    const lock: CodLockedPeriod = {
+      id: `lock_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      label: params.label.trim() || `فترة ${params.fromDate} → ${params.toDate}`,
+      fromDate: params.fromDate,
+      toDate: params.toDate,
+      lockedAt: new Date().toISOString(),
+      lockedBy: currentUserName || 'المحاسب',
+      totalConfirmedEgp: Math.round(totalConfirmedEgp * 100) / 100,
+      notes: params.notes?.trim() || undefined
+    };
+    setLockedPeriods(prev => [lock, ...prev]);
+    appendAuditLog(
+      'إقفال فترة محاسبية',
+      `${lock.label} (${lock.fromDate} إلى ${lock.toDate})`,
+      lock.id
+    );
+    notify(`تم إقفال الفترة المحاسبية "${lock.label}" ومنع تعديل أو عكس دفعاتها.`);
+  };
+
+  const handleUnlockPeriod = (periodId: string) => {
+    const target = lockedPeriods.find(p => p.id === periodId);
+    setLockedPeriods(prev => prev.filter(p => p.id !== periodId));
+    if (target) {
+      appendAuditLog('فك قفل فترة محاسبية', `${target.label}`, target.id);
+      notify(`تم فك قفل الفترة "${target.label}".`);
+    }
+  };
+
+  const handleSendExecutiveDigest = async () => {
+    if (isSendingDigest) return;
+    setIsSendingDigest(true);
+    try {
+      const msg = buildExecutiveDigestMessage({
+        storeName,
+        auditResult,
+        claimTickets,
+        forecast: cashFlowForecast,
+        roi: roiSummary
+      });
+      const res = await sendExecutiveCodDigest({
+        storeName,
+        settings,
+        message: msg
+      });
+      if (res.sentTelegram || res.sentWhatsappCount > 0) {
+        const channels: string[] = [];
+        if (res.sentTelegram) channels.push('تليجرام');
+        if (res.sentWhatsappCount > 0) channels.push(`واتساب (${res.sentWhatsappCount})`);
+        appendAuditLog('إرسال ملخص للإدارة', `تم إرسال التقرير التنفيذي عبر ${channels.join(' و ')}`);
+        notify(`تم إرسال ملخص الكاشف للإدارة عبر ${channels.join(' و ')}.`);
+      } else if (res.copiedFallback) {
+        notify('تم نسخ ملخص الكاشف للحافظة (فعّل تليجرام أو واتساب الإدارة للإرسال التلقائي).');
+      } else {
+        notify(res.errors[0] || 'تعذر إرسال ملخص الإدارة.', 'error');
+      }
+    } finally {
+      setIsSendingDigest(false);
+    }
+  };
+
+  const handleBlockSingleFraudCustomer = (
+    item: (typeof auditResult.customerRiskAlerts)[number]
+  ) => {
+    const entry: BlacklistEntry = {
+      phone: item.phone,
+      customerName: item.customerNames[0] || undefined,
+      reason: `كاشف التحصيلات: ${item.returnedCount} مرتجع من ${item.totalOrders} (${item.returnRatePercent}%) — شحن محروق ${formatEgp(item.totalReturnedFees)}`,
+      severity: item.riskLevel === 'critical' ? 'high' : 'medium',
+      addedAt: new Date().toISOString(),
+      addedBy: currentUserName || 'المحاسب',
+      orderNumber: item.sampleTrackingKeys[0],
+      tags: ['cod_hunter', 'serial_returner']
+    };
+    saveBlacklistEntry(entry, storeId);
+    onBlockFraudCustomers?.([entry]);
+    setFraudBlacklistVersion(v => v + 1);
+    appendAuditLog(
+      'حظر عميل في Fraud Shield',
+      `${item.phone} (${item.customerNames[0] || 'عميل'}) — ${item.returnedCount} مرتجع`,
+      item.phone
+    );
+    notify(`تم حظر رقم ${item.phone} في درع الاحتيال (Fraud Shield).`);
+  };
+
+  const handleBulkBlockCriticalFraudCustomers = () => {
+    const candidates = filteredCustomerRisk.filter(item => {
+      const norm10 = String(item.phone || '').replace(/\D/g, '').slice(-10);
+      return (
+        norm10 &&
+        !fraudBlacklistPhonesSet.has(norm10) &&
+        (item.riskLevel === 'critical' || item.returnRatePercent >= 75)
+      );
+    });
+    if (candidates.length === 0) {
+      notify('جميع العملاء ذوي الخطورة العالية محظورون بالفعل في Fraud Shield.');
+      return;
+    }
+    const entries: BlacklistEntry[] = candidates.map(item => ({
+      phone: item.phone,
+      customerName: item.customerNames[0] || undefined,
+      reason: `حظر تلقائي من كاشف التحصيلات: ${item.returnedCount} مرتجع من ${item.totalOrders} (${item.returnRatePercent}%)`,
+      severity: item.riskLevel === 'critical' ? 'high' : 'medium',
+      addedAt: new Date().toISOString(),
+      addedBy: currentUserName || 'المحاسب',
+      orderNumber: item.sampleTrackingKeys[0],
+      tags: ['cod_hunter', 'serial_returner']
+    }));
+    for (const e of entries) {
+      saveBlacklistEntry(e, storeId);
+    }
+    onBlockFraudCustomers?.(entries);
+    setFraudBlacklistVersion(v => v + 1);
+    appendAuditLog(
+      'حظر جماعي في Fraud Shield',
+      `تم حظر ${entries.length} عميل عالي المخاطر من سجل المرتجعات المتكررة`
+    );
+    notify(`تم حظر ${entries.length} رقم عالي الخطورة في درع الاحتيال (Fraud Shield).`);
+  };
 
   useEffect(() => {
     if (uploadedFiles.length === 0) {
@@ -1391,13 +3505,82 @@ export default function CodHunterWorkspace({
     return list.slice(0, 30);
   }, [manualLinkRow, manualOrderSearch, orders]);
 
+  const parseSheetsWithWorkerFallback = async (
+    sheetFiles: File[],
+    forcedRole?: UploadedSheetRole
+  ): Promise<UploadedSheetFile[]> => {
+    if (sheetFiles.length === 0) return [];
+    try {
+      const buffers = await Promise.all(
+        sheetFiles.map(async f => ({
+          fileName: f.name,
+          buffer: await f.arrayBuffer(),
+          forcedRole,
+          preferredPreset: activeCarrierPreset
+        }))
+      );
+      const worker = new Worker(new URL('../workers/codAuditWorker.ts', import.meta.url), {
+        type: 'module'
+      });
+      const requestId = `req_${Date.now()}`;
+      return await new Promise<UploadedSheetFile[]>((resolve, reject) => {
+        worker.onmessage = ev => {
+          const data = ev.data;
+          if (!data || data.requestId !== requestId) return;
+          if (data.type === 'progress') {
+            setParseProgress({ percent: data.percent, label: data.label });
+          } else if (data.type === 'parsed_files') {
+            worker.terminate();
+            resolve(data.files);
+          } else if (data.type === 'error') {
+            worker.terminate();
+            reject(new Error(data.error));
+          }
+        };
+        worker.onerror = err => {
+          worker.terminate();
+          reject(err);
+        };
+        worker.postMessage(
+          { type: 'parse_files', requestId, files: buffers },
+          buffers.map(b => b.buffer)
+        );
+      });
+    } catch {
+      return parseExcelOrCsvFiles(sheetFiles, forcedRole, activeCarrierPreset);
+    }
+  };
+
   const handleFilesProcess = async (fileList: FileList | File[], forcedRole?: UploadedSheetRole) => {
     if (!fileList || fileList.length === 0) return;
     setIsParsing(true);
+    setParseProgress({ percent: 5, label: 'جاري قراءة الملفات المحددة...' });
     try {
-      const parsed = await parseExcelOrCsvFiles(fileList, forcedRole);
+      const allFiles = Array.from(fileList);
+      const pdfFiles = allFiles.filter(isPdfFile);
+      const imageFiles = allFiles.filter(f => !isPdfFile(f) && isReceiptImageFile(f));
+      const sheetFiles = allFiles.filter(f => !isPdfFile(f) && !isReceiptImageFile(f));
+
+      const parsedPdf: UploadedSheetFile[] =
+        pdfFiles.length > 0
+          ? await parsePdfBankAdviceFiles(pdfFiles, (pct, label) =>
+              setParseProgress({ percent: pct, label })
+            )
+          : [];
+
+      const parsedImages: UploadedSheetFile[] =
+        imageFiles.length > 0
+          ? await parseReceiptImagesToBankSheets(imageFiles, (pct, label) =>
+              setParseProgress({ percent: pct, label })
+            )
+          : [];
+
+      const parsedSheets: UploadedSheetFile[] =
+        sheetFiles.length > 0 ? await parseSheetsWithWorkerFallback(sheetFiles, forcedRole) : [];
+
+      const parsed = [...parsedSheets, ...parsedPdf, ...parsedImages];
       if (parsed.length === 0) {
-        notify('الملفات المحددة فارغة أو لا تحتوي على صفوف بيانات صالحة.', 'error');
+        notify('الملفات المحددة فارغة أو لم يتم استخراج أي بيانات تحويل صالحة منها.', 'error');
         return;
       }
       const incomingNames = new Set(parsed.map(f => f.fileName.trim().toLowerCase()));
@@ -1409,7 +3592,10 @@ export default function CodHunterWorkspace({
       const totalRows = parsed.reduce((s, f) => s + f.rows.length, 0);
       const roleSummary = parsed.map(f => ROLE_LABELS[f.role]).join('، ');
       notify(`تم تحميل ${parsed.length} ملف (${totalRows.toLocaleString('en-US')} صف) — ${roleSummary}`, 'success');
-      if (nextFiles.every(f => f.role === 'compensations') || parsed.every(f => f.role === 'compensations')) {
+      if ((parsedPdf.length > 0 || parsedImages.length > 0) && parsedSheets.length === 0) {
+        setWorkspaceView('audit');
+        setActiveTab('cashout_audit');
+      } else if (nextFiles.every(f => f.role === 'compensations') || parsed.every(f => f.role === 'compensations')) {
         setActiveTab('compensations');
       } else if (
         nextFiles.every(f => f.role === 'pickup_requests') ||
@@ -1435,9 +3621,93 @@ export default function CodHunterWorkspace({
       }
     } catch (err) {
       console.error(err);
-      notify('تعذر قراءة أحد ملفات الإكسيل. تأكد من صيغة (.xlsx, .xls, .csv).', 'error');
+      notify(
+        err instanceof Error && err.message
+          ? err.message
+          : 'تعذر قراءة أحد الملفات. تأكد من صيغة (.xlsx, .xls, .csv, .pdf, PNG/JPG).',
+        'error'
+      );
     } finally {
       setIsParsing(false);
+      setParseProgress(null);
+    }
+  };
+
+  const handleParseBankSmsSubmit = async () => {
+    const clean = bankSmsInput.trim();
+    if (!clean || isParsingBankSms) return;
+    setIsParsingBankSms(true);
+    try {
+      const bostaPdfUrls = extractBostaProofPdfUrls(clean);
+      const newSheets: UploadedSheetFile[] = [];
+      let failedUrlCount = 0;
+      let lastUrlError = '';
+
+      if (bostaPdfUrls.length > 0) {
+        const fetchedFiles: File[] = [];
+        for (const pdfUrl of bostaPdfUrls) {
+          try {
+            const pdfFile = await fetchBostaProofPdfFromUrl(pdfUrl);
+            fetchedFiles.push(pdfFile);
+          } catch (uErr) {
+            failedUrlCount += 1;
+            lastUrlError = uErr instanceof Error ? uErr.message : 'تعذر تحميل رابط إثبات بوسطة.';
+          }
+        }
+        if (fetchedFiles.length > 0) {
+          const parsedPdfs = await parsePdfBankAdviceFiles(fetchedFiles);
+          newSheets.push(...parsedPdfs);
+        }
+      }
+
+      // Check if there is remaining non-URL SMS/email text
+      let remainingText = clean;
+      for (const pdfUrl of bostaPdfUrls) {
+        remainingText = remainingText.replace(pdfUrl, ' ');
+      }
+      remainingText = remainingText.trim();
+
+      if (remainingText.length >= 6 && !/^https?:\/\//i.test(remainingText)) {
+        const smsSheet = await parseBankSmsOrEmailText(remainingText);
+        if (smsSheet) {
+          newSheets.push(smsSheet);
+        }
+      }
+
+      if (newSheets.length === 0) {
+        notify(
+          lastUrlError ||
+            'لم يتم العثور على مبلغ أو رابط إثبات بوسطة صالح داخل النص (تأكد أن الرابط غير منتهي الصلاحية).',
+          'error'
+        );
+        return;
+      }
+
+      const totalRows = newSheets.reduce((s, sh) => s + sh.rows.length, 0);
+      setUploadedFiles(prev => [...prev, ...newSheets]);
+      setShowBankSmsModal(false);
+      setBankSmsInput('');
+      setWorkspaceView('audit');
+      setActiveTab('cashout_audit');
+      appendAuditLog(
+        bostaPdfUrls.length > 0 ? 'استيراد إثبات تحويل بوسطة (PDF)' : 'استيراد رسالة/إيميل بنكي',
+        `تم استيراد ${newSheets.length} ملف/إشعار (${totalRows} حركة إيداع) وحفظ نسخة المرفق للمعاينة`
+      );
+      if (failedUrlCount > 0) {
+        notify(
+          `تم استيراد ${totalRows} حركة بنكية وحفظ ملفات الـ PDF بنجاح (تعذر جلب ${failedUrlCount} رابط ربما انتهت صلاحيته).`
+        );
+      } else if (bostaPdfUrls.length > 0) {
+        notify(
+          `تم سحب إثبات بوسطة PDF وحفظه للمعاينة واستخراج ${totalRows} حركة إيداع للمطابقة التلقائية.`
+        );
+      } else {
+        notify(`تم تحليل الرسالة واستخراج ${totalRows} حركة إيداع للمطابقة التلقائية.`);
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : 'تعذر تحليل إثبات البنك.', 'error');
+    } finally {
+      setIsParsingBankSms(false);
     }
   };
 
@@ -1510,7 +3780,14 @@ export default function CodHunterWorkspace({
       Math.round(
         selectedRowsList.reduce((s, r) => s + (r.expectation?.expectedNetPayout || 0), 0) * 100
       ) / 100;
-    const totalDiscrepancy = Math.round((totalSheetNet - totalExpectedNet) * 100) / 100;
+    const totalExpectedBankNet =
+      Math.round(
+        selectedRowsList.reduce(
+          (s, r) => s + (r.expectation?.expectedCarrierBankNet ?? r.expectation?.expectedNetPayout ?? 0),
+          0
+        ) * 100
+      ) / 100;
+    const totalDiscrepancy = Math.round((totalSheetNet - totalExpectedBankNet) * 100) / 100;
     return {
       count: selectedRowsList.length,
       totalSheetNet,
@@ -2300,6 +4577,17 @@ export default function CodHunterWorkspace({
       hidden: uploadedFiles.length === 0
     },
     {
+      id: 'claims_tracker',
+      group: 'claims',
+      label: 'سجل المطالبات المفتوحة',
+      count: claimTickets.filter(t => t.status !== 'compensated' && t.status !== 'rejected').length,
+      accent: 'text-rose-600 dark:text-rose-400',
+      isAlert: claimTickets.some(
+        t => t.status === 'new' || t.status === 'sent' || t.status === 'under_review'
+      ),
+      hidden: false
+    },
+    {
       id: 'uncollected',
       group: 'claims',
       label: 'مسلّمة لم تظهر بالشيت',
@@ -2489,6 +4777,15 @@ export default function CodHunterWorkspace({
       isAlert: auditResult.onlineAndFlexAlerts.length > 0,
       hidden: uploadedFiles.length === 0
     },
+    {
+      id: 'executive_insights',
+      group: 'finance',
+      label: 'التوقعات والـ VAT والأداء',
+      count: lockedPeriods.length + periodSnapshots.length,
+      accent: 'text-emerald-600 dark:text-emerald-400',
+      isAlert: false,
+      hidden: false
+    },
 
     // 5. Records & Archive
     {
@@ -2568,7 +4865,6 @@ export default function CodHunterWorkspace({
     auditResult.totals.exchangeIssueCount +
     auditResult.pickupRequestsSummary.crossBrandSwapCount +
     forensicAlertsCount;
-  const isUploadExpanded = uploadedFiles.length === 0 || showUploadConfigPanel;
 
   return (
     <div
@@ -2581,7 +4877,7 @@ export default function CodHunterWorkspace({
         ref={fileInputRef}
         type="file"
         multiple
-        accept=".xlsx,.xls,.csv,.tsv,.txt"
+        accept=".xlsx,.xls,.csv,.tsv,.txt,.pdf,.png,.jpg,.jpeg,.webp"
         className="hidden"
         onChange={e => {
           if (e.target.files?.length) {
@@ -2609,118 +4905,98 @@ export default function CodHunterWorkspace({
         </div>
       )}
 
-      {/* Executive Header — Calm Enterprise Hierarchy & Streamlined Action Strip */}
-      <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 px-4 sm:px-5 py-4 shadow-[0_1px_2px_rgba(15,23,42,0.03)]">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3.5">
-          <div className="flex items-start sm:items-center gap-3 min-w-0">
+      {/* Executive Header — Calm, Scannable Workspace Shell */}
+      <header className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 overflow-hidden shadow-xs">
+        {/* Top Row: Identity & Primary Actions */}
+        <div className="px-4 sm:px-6 pt-4 pb-3.5 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+          <div className="flex items-center gap-3 min-w-0">
             {showBackToDashboard && (
               <Link
                 to={`/store/${storeId}/dashboard`}
-                className="p-2 bg-slate-50 dark:bg-slate-800/70 rounded-xl border border-slate-200/80 dark:border-slate-700/70 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors shrink-0"
+                className="p-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 transition-colors shrink-0"
                 title="العودة للوحة التحكم"
               >
-                <ArrowLeft className="w-4 h-4 text-slate-600 dark:text-slate-300" />
+                <ArrowLeft className="w-4 h-4" />
               </Link>
             )}
-            <div className="w-10 h-10 rounded-xl bg-slate-900 dark:bg-emerald-600 flex items-center justify-center shrink-0 shadow-xs">
-              <FileSpreadsheet className="w-5 h-5 text-white" />
+            <div className="w-10 h-10 rounded-xl bg-emerald-600/10 dark:bg-emerald-500/15 border border-emerald-600/15 dark:border-emerald-500/20 flex items-center justify-center shrink-0">
+              <FileSpreadsheet className="w-5 h-5 text-emerald-700 dark:text-emerald-400" />
             </div>
             <div className="min-w-0">
-              <h1 className="text-base sm:text-lg font-black tracking-tight text-slate-900 dark:text-white truncate">
-                مركز مطابقة وتدقيق التحصيلات (COD)
+              <h1 className="text-base sm:text-lg font-extrabold tracking-tight text-slate-900 dark:text-white truncate">
+                كاشف التحصيلات ومطابقة الإكسيل
               </h1>
               <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                <span className="font-bold text-slate-700 dark:text-slate-200">{storeName}</span>
-                <span className="text-slate-300 dark:text-slate-700">·</span>
+                <span className="font-semibold text-slate-700 dark:text-slate-200">{storeName}</span>
+                <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
                 <span className="font-mono tabular-nums">
-                  {orders.length.toLocaleString('en-US')} طلب
+                  {orders.length.toLocaleString('en-US')} طلب بالمتجر
                 </span>
-                {matchWithStoreOrders && (
+                {matchWithStoreOrders && auditResult.alreadySettledCount > 0 && (
                   <>
-                    <span className="text-slate-300 dark:text-slate-700">·</span>
+                    <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
                     <span className="font-mono tabular-nums text-emerald-600 dark:text-emerald-400 font-semibold">
-                      {auditResult.alreadySettledCount.toLocaleString('en-US')} محصّل ومصفّى
+                      {auditResult.alreadySettledCount.toLocaleString('en-US')} محصّل
                     </span>
                   </>
                 )}
-                {allowBatchSettlement && (
+                {uploadedFiles.length > 0 && (
                   <>
-                    <span className="text-slate-300 dark:text-slate-700">·</span>
-                    <span className="font-mono tabular-nums">{savedBatches.length} دفعة</span>
+                    <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                    <span className="font-mono tabular-nums text-slate-700 dark:text-slate-300 font-semibold">
+                      {uploadedFiles.length} ملف مرفوع
+                    </span>
+                  </>
+                )}
+                {onUpdateCodCloudState && (
+                  <>
+                    <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+                    <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-semibold">
+                      <Cloud className="w-3 h-3" />
+                      <span>مزامنة سحابية نشطة</span>
+                    </span>
                   </>
                 )}
               </p>
             </div>
           </div>
 
-          {/* Primary View Switcher & Actions */}
+          {/* Primary Actions — Clean Hierarchy (1 Primary CTA + Calm Secondary Actions) */}
           <div className="flex flex-wrap items-center gap-2">
-            {/* 4-Mode Workspace Segmented Switcher */}
-            <div className="inline-flex flex-wrap items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/80 border border-slate-200/70 dark:border-slate-700/60">
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              {isParsing ? (
+                <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+              ) : uploadedFiles.length > 0 ? (
+                <Plus className="w-3.5 h-3.5" />
+              ) : (
+                <Upload className="w-3.5 h-3.5" />
+              )}
+              <span>{uploadedFiles.length > 0 ? 'إضافة شيت / PDF / إيصال' : 'رفع شيت / كشف PDF / إيصال'}</span>
+            </button>
+
+            {allowBatchSettlement && onSettleBatch && uploadedFiles.length > 0 && matchWithStoreOrders && selectedRowsList.length > 0 && (
               <button
                 type="button"
-                onClick={() => setWorkspaceView('orders_hub')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                  workspaceView === 'orders_hub'
-                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
+                onClick={() => openSettleModal()}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90 text-xs font-bold shadow-xs transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
               >
-                <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
-                <span>الشاشة الرئيسية</span>
+                <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400 dark:text-emerald-600" />
+                <span>اعتماد وتحصيل ({selectedRowsList.length.toLocaleString('en-US')})</span>
               </button>
-              <button
-                type="button"
-                onClick={() => setWorkspaceView('errors_center')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                  workspaceView === 'errors_center'
-                    ? 'bg-rose-600 text-white shadow-xs'
-                    : unifiedErrorsCount > 0
-                    ? 'text-rose-600 dark:text-rose-400 hover:bg-rose-50/70 dark:hover:bg-rose-950/40'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
-                <span>مركز الأخطاء</span>
-                {unifiedErrorsCount > 0 && (
-                  <span className="font-mono tabular-nums text-[11px] opacity-90">
-                    ({unifiedErrorsCount.toLocaleString('en-US')})
-                  </span>
-                )}
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setWorkspaceView('audit');
-                  setActiveTab('net_wallet');
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                  workspaceView === 'audit' && activeTab === 'net_wallet'
-                    ? 'bg-[#008060] dark:bg-[#00ab84] text-white shadow-xs'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Wallet className="w-3.5 h-3.5 shrink-0" />
-                <span>محفظة الصافي</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => {
-                  setWorkspaceView('audit');
-                  if (activeTab === 'net_wallet') {
-                    setActiveTab('untransferred');
-                  }
-                }}
-                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                  workspaceView === 'audit' && activeTab !== 'net_wallet'
-                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-xs'
-                    : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                }`}
-              >
-                <Scale className="w-3.5 h-3.5 shrink-0" />
-                <span>التدقيق والشيتات</span>
-              </button>
-            </div>
+            )}
+
+            <button
+              type="button"
+              onClick={handleExportClaimWorkbook}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+              <span>تصدير Excel</span>
+            </button>
 
             <button
               type="button"
@@ -2734,7 +5010,7 @@ export default function CodHunterWorkspace({
                 auditResult.totals.wrongfulPickupFeeCount === 0 &&
                 auditResult.totals.crossBrandSwapCount === 0
               }
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 disabled:opacity-40 transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             >
               {copiedWhatsapp ? (
                 <Check className="w-3.5 h-3.5 text-emerald-600" />
@@ -2746,167 +5022,1057 @@ export default function CodHunterWorkspace({
 
             <button
               type="button"
-              onClick={handleExportClaimWorkbook}
-              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+              onClick={handleFetchCarrierApi}
+              disabled={isFetchingCarrierApi}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-indigo-200 dark:border-indigo-800/80 bg-indigo-50/70 dark:bg-indigo-950/30 hover:bg-indigo-100/80 dark:hover:bg-indigo-900/40 text-xs font-bold text-indigo-700 dark:text-indigo-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="سحب الشحنات والتسويات مباشرة من بوسطة API دون تنزيل شيت"
             >
-              <Download className="w-3.5 h-3.5 text-indigo-600 dark:text-indigo-400" />
-              <span>تصدير XLSX</span>
+              <RefreshCw className={`w-3.5 h-3.5 ${isFetchingCarrierApi ? 'animate-spin' : ''}`} />
+              <span>{isFetchingCarrierApi ? 'جاري السحب...' : 'جلب من Bosta API'}</span>
             </button>
 
-            {allowBatchSettlement && onSettleBatch && uploadedFiles.length > 0 && matchWithStoreOrders && (
+            <button
+              type="button"
+              onClick={handleSendExecutiveDigest}
+              disabled={isSendingDigest}
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-emerald-200 dark:border-emerald-800/80 bg-emerald-50/70 dark:bg-emerald-950/30 hover:bg-emerald-100/80 dark:hover:bg-emerald-900/40 text-xs font-bold text-emerald-700 dark:text-emerald-300 disabled:opacity-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="إرسال ملخص الكاشف اليومي للإدارة عبر تليجرام أو واتساب"
+            >
+              <Send className="w-3.5 h-3.5" />
+              <span>{isSendingDigest ? 'جاري الإرسال...' : 'ملخص للإدارة'}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowAdvancedControls(v => !v)}
+              className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                showAdvancedControls
+                  ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 border-slate-900 dark:border-white'
+                  : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700/80 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+              }`}
+              title="خيارات المطابقة والربط المتقدمة"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5" />
+              <span>الإعدادات</span>
+            </button>
+          </div>
+        </div>
+
+        {/* Row 2: Clean Primary View Navigation Tabs */}
+        <div className="px-4 sm:px-6 border-t border-slate-100 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-900/40 flex flex-wrap items-center justify-between gap-2">
+          <nav className="flex items-center gap-1 overflow-x-auto -mb-px" aria-label="أقسام كاشف التحصيلات">
+            <button
+              type="button"
+              onClick={() => setWorkspaceView('orders_hub')}
+              className={`inline-flex items-center gap-2 px-3.5 py-3 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                workspaceView === 'orders_hub'
+                  ? 'border-emerald-600 dark:border-emerald-400 text-slate-900 dark:text-white'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <LayoutGrid className="w-3.5 h-3.5 shrink-0" />
+              <span>نظرة عامة والأوردرات</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setWorkspaceView('errors_center')}
+              className={`inline-flex items-center gap-2 px-3.5 py-3 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                workspaceView === 'errors_center'
+                  ? 'border-rose-600 dark:border-rose-400 text-rose-700 dark:text-rose-400'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <ShieldAlert className={`w-3.5 h-3.5 shrink-0 ${unifiedErrorsCount > 0 ? 'text-rose-500' : ''}`} />
+              <span>الأخطاء والمطالبات</span>
+              {unifiedErrorsCount > 0 && (
+                <span className="font-mono tabular-nums text-[11px] font-extrabold text-rose-600 dark:text-rose-400">
+                  ({unifiedErrorsCount.toLocaleString('en-US')})
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setWorkspaceView('collections_treasury')}
+              className={`inline-flex items-center gap-2 px-3.5 py-3 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                workspaceView === 'collections_treasury'
+                  ? 'border-emerald-600 dark:border-emerald-400 text-emerald-700 dark:text-emerald-400'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Landmark className="w-3.5 h-3.5 shrink-0" />
+              <span>خزينة التحصيلات</span>
+              {platformTreasuryAccounts.length > 0 && (
+                <span className="font-mono tabular-nums text-[10.5px] font-extrabold text-emerald-700 dark:text-emerald-400">
+                  (
+                  {Math.round(
+                    platformTreasuryAccounts.reduce((s, a) => s + (Number(a.balance) || 0), 0)
+                  ).toLocaleString('en-US')}{' '}
+                  ج.م)
+                </span>
+              )}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWorkspaceView('audit');
+                setActiveTab('net_wallet');
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-3 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                workspaceView === 'audit' && activeTab === 'net_wallet'
+                  ? 'border-emerald-600 dark:border-emerald-400 text-emerald-700 dark:text-emerald-400'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Wallet className="w-3.5 h-3.5 shrink-0" />
+              <span>محفظة الصافي</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setWorkspaceView('audit');
+                if (activeTab === 'net_wallet') {
+                  setActiveTab('untransferred');
+                }
+              }}
+              className={`inline-flex items-center gap-2 px-3.5 py-3 text-xs font-bold border-b-2 transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                workspaceView === 'audit' && activeTab !== 'net_wallet'
+                  ? 'border-slate-900 dark:border-white text-slate-900 dark:text-white'
+                  : 'border-transparent text-slate-500 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+              }`}
+            >
+              <Scale className="w-3.5 h-3.5 shrink-0" />
+              <span>التدقيق المتقدم</span>
+            </button>
+          </nav>
+
+          {/* Compact Status + Sheet Config Trigger */}
+          <div className="flex items-center gap-3 py-2 text-[11px]">
+            <span className="hidden md:inline-flex items-center gap-1.5 text-slate-500 dark:text-slate-400 font-medium">
+              <span>الربط بالمتجر:</span>
+              <strong className={matchWithStoreOrders ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-600 dark:text-slate-300'}>
+                {matchWithStoreOrders ? 'مفعّل' : 'شيتات فقط'}
+              </strong>
+            </span>
+            {uploadedFiles.length > 0 && (
               <button
                 type="button"
-                onClick={() => openSettleModal()}
-                disabled={selectedRowsList.length === 0}
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs disabled:opacity-40 transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
+                onClick={() => setShowUploadConfigPanel(v => !v)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  showUploadConfigPanel
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                }`}
               >
-                <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>اعتماد وتحصيل ({selectedRowsList.length.toLocaleString('en-US')})</span>
+                <Settings2 className="w-3.5 h-3.5" />
+                <span>إدارة الشيتات والأعمدة ({uploadedFiles.length})</span>
+                {showUploadConfigPanel ? (
+                  <ChevronUp className="w-3.5 h-3.5" />
+                ) : (
+                  <ChevronDown className="w-3.5 h-3.5" />
+                )}
               </button>
             )}
           </div>
         </div>
 
-        {/* Sub-Toolbar: Mode Switches + Quick Sheet Controls */}
-        <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-2">
-            {/* ON / OFF Switch: Match with Live Store Orders */}
-            <button
-              type="button"
-              role="switch"
-              aria-checked={matchWithStoreOrders}
-              onClick={() => {
-                const next = !matchWithStoreOrders;
-                setMatchWithStoreOrders(next);
-                notify(
-                  next
-                    ? 'وضع ON مفعّل: سيتم مطابقة الشيتات مع أوردرات قسم الطلبات بالنظام.'
-                    : 'وضع OFF مفعّل: سيتم مطابقة الشيتات المرفوعة ببعضها فقط بدون أوردرات الطلبات.'
-                );
-                if (!next && activeTab === 'uncollected') {
-                  setActiveTab('untransferred');
-                }
-              }}
-              className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                matchWithStoreOrders
-                  ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-200/90 dark:border-emerald-800/70 text-emerald-800 dark:text-emerald-200'
-                  : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-              }`}
-            >
-              <Power
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  matchWithStoreOrders ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
-                }`}
-              />
-              <span>
-                {matchWithStoreOrders ? 'ربط أوردرات النظام' : 'شيتات مرفوعة فقط'}
-              </span>
-              <span
-                className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
+        {/* Progressive Disclosure Drawer: Advanced Sync Toggles & Global Filters */}
+        {showAdvancedControls && (
+          <div className="px-4 sm:px-6 py-3.5 border-t border-slate-200/80 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              {/* Toggle 1: Match with Store Orders */}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={matchWithStoreOrders}
+                onClick={() => {
+                  const next = !matchWithStoreOrders;
+                  setMatchWithStoreOrders(next);
+                  notify(
+                    next
+                      ? 'تم تفعيل المطابقة مع أوردرات قسم الطلبات بالمتجر.'
+                      : 'تم التحويل لوضع الشيتات فقط بدون مطابقة أوردرات المتجر.'
+                  );
+                  if (!next && activeTab === 'uncollected') {
+                    setActiveTab('untransferred');
+                  }
+                }}
+                className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
                   matchWithStoreOrders
-                    ? 'bg-emerald-600 justify-start'
-                    : 'bg-slate-300 dark:bg-slate-600 justify-end'
+                    ? 'bg-white dark:bg-slate-900 border-emerald-300 dark:border-emerald-700 text-slate-900 dark:text-white'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                 }`}
               >
-                <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
-              </span>
-            </button>
+                <Power
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    matchWithStoreOrders ? 'text-emerald-600 dark:text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                <span>{matchWithStoreOrders ? 'ربط أوردرات المتجر: مفعّل' : 'ربط أوردرات المتجر: متوقف'}</span>
+                <span
+                  className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
+                    matchWithStoreOrders
+                      ? 'bg-emerald-600 justify-start'
+                      : 'bg-slate-300 dark:bg-slate-600 justify-end'
+                  }`}
+                >
+                  <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
+                </span>
+              </button>
 
-            {/* ON / OFF Switch: Radar #5 Product Price vs Unified Inventory */}
-            <button
-              type="button"
-              role="switch"
-              aria-checked={enableProductPriceAudit}
-              onClick={() => {
-                const next = !enableProductPriceAudit;
-                setEnableProductPriceAudit(next);
-                notify(
-                  next
-                    ? 'تم تفعيل رادار أسعار المنتجات (#5): يقارن السعر في بوسطة مع المخزون الموحد ومتوسط الشيتات.'
-                    : 'تم إيقاف رادار أسعار المنتجات (#5).'
-                );
-              }}
-              className={`inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                enableProductPriceAudit
-                  ? 'bg-indigo-50/70 dark:bg-indigo-950/30 border-indigo-200/90 dark:border-indigo-800/70 text-indigo-800 dark:text-indigo-200'
-                  : 'bg-slate-50 dark:bg-slate-800/70 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
-              }`}
-              title="مقارنة سعر COD الفعلي للمنتج مع المخزون الموحد"
-            >
-              <Power
-                className={`w-3.5 h-3.5 shrink-0 ${
-                  enableProductPriceAudit ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400'
-                }`}
-              />
-              <span>رادار أسعار المخزون</span>
-              <span
-                className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
+              {/* Toggle 2: Product Price Radar */}
+              <button
+                type="button"
+                role="switch"
+                aria-checked={enableProductPriceAudit}
+                onClick={() => {
+                  const next = !enableProductPriceAudit;
+                  setEnableProductPriceAudit(next);
+                  notify(
+                    next
+                      ? 'تم تفعيل رادار أسعار المنتجات لمقارنة السعر مع المخزون الموحد.'
+                      : 'تم إيقاف رادار أسعار المنتجات.'
+                  );
+                }}
+                className={`inline-flex items-center gap-2.5 px-3 py-2 rounded-xl border text-xs font-bold transition-all cursor-pointer ${
                   enableProductPriceAudit
-                    ? 'bg-indigo-600 justify-start'
-                    : 'bg-slate-300 dark:bg-slate-600 justify-end'
+                    ? 'bg-white dark:bg-slate-900 border-indigo-300 dark:border-indigo-700 text-slate-900 dark:text-white'
+                    : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
                 }`}
+                title="مقارنة سعر COD الفعلي للمنتج مع المخزون الموحد"
               >
-                <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
-              </span>
-            </button>
+                <Power
+                  className={`w-3.5 h-3.5 shrink-0 ${
+                    enableProductPriceAudit ? 'text-indigo-600 dark:text-indigo-400' : 'text-slate-400'
+                  }`}
+                />
+                <span>رادار أسعار المخزون</span>
+                <span
+                  className={`w-7 h-4 rounded-full p-0.5 transition-colors flex items-center ${
+                    enableProductPriceAudit
+                      ? 'bg-indigo-600 justify-start'
+                      : 'bg-slate-300 dark:bg-slate-600 justify-end'
+                  }`}
+                >
+                  <span className="w-3 h-3 rounded-full bg-white shadow-xs" />
+                </span>
+              </button>
 
-            {/* Quick Inline Filters (when files exist) */}
-            {uploadedFiles.length > 0 && auditResult.availableSheetBrands.length > 0 && (
+              {uploadedFiles.length > 0 && auditResult.availableSheetBrands.length > 0 && (
+                <select
+                  value={sheetBrandFilter}
+                  onChange={e => setSheetBrandFilter(e.target.value)}
+                  className="px-3 py-2 text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-700 dark:text-slate-200 cursor-pointer"
+                  title="تصفية البراند / الحساب بالشيت"
+                >
+                  <option value="all">كل البراندات ({auditResult.availableSheetBrands.length})</option>
+                  {auditResult.availableSheetBrands.map(b => (
+                    <option key={b} value={b}>
+                      {b}
+                    </option>
+                  ))}
+                </select>
+              )}
+
               <select
-                value={sheetBrandFilter}
-                onChange={e => setSheetBrandFilter(e.target.value)}
-                className="px-2.5 py-1.5 text-[11px] font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-slate-700 dark:text-slate-200 cursor-pointer"
-                title="تصفية البراند / الحساب بالشيت"
+                value={activeCarrierPreset}
+                onChange={e => {
+                  const nextPreset = e.target.value as CodCarrierPresetId;
+                  setActiveCarrierPreset(nextPreset);
+                  const def = CARRIER_PRESETS[nextPreset];
+                  if (def && nextPreset !== 'auto') {
+                    setMaxExpectedShippingFee(def.defaultMaxExpectedShippingFee);
+                  }
+                }}
+                className="px-3 py-2 text-xs font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-700 dark:text-slate-200 cursor-pointer"
+                title="قالب شركة الشحن (بوسطة، تيربو، أرامكس، مايلرز، J&T، R2S)"
               >
-                <option value="all">كل البراندات ({auditResult.availableSheetBrands.length})</option>
-                {auditResult.availableSheetBrands.map(b => (
-                  <option key={b} value={b}>
-                    {b}
+                {Object.values(CARRIER_PRESETS).map(preset => (
+                  <option key={preset.id} value={preset.id}>
+                    شركة الشحن: {preset.shortLabel}
                   </option>
                 ))}
               </select>
+
+              <input
+                type="text"
+                value={expectedCreditorIban}
+                onChange={e => setExpectedCreditorIban(e.target.value)}
+                placeholder="IBAN حساب المتجر (اختياري للتحقق من إشعار PDF)"
+                className="w-60 px-3 py-2 text-xs font-mono tabular-nums bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-slate-700 dark:text-slate-200 placeholder:text-slate-400"
+                title="لمطابقة Creditor IBAN داخل إشعارات EG-ACH PDF"
+              />
+            </div>
+
+            {uploadedFiles.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setShowUploadConfigPanel(true);
+                  setShowAdvancedControls(false);
+                }}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline cursor-pointer"
+              >
+                <Settings2 className="w-3.5 h-3.5" />
+                <span>فتح إعدادات الأعمدة والملفات</span>
+              </button>
             )}
           </div>
+        )}
+      </header>
 
-          {/* Left Quick Actions for Sheets & Drawers */}
-          <div className="flex flex-wrap items-center gap-2">
-            {uploadedFiles.length > 0 && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90 text-[11px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  {isParsing ? (
-                    <span className="w-3 h-3 border-2 border-current border-t-transparent rounded-full animate-spin" />
-                  ) : (
-                    <Plus className="w-3.5 h-3.5" />
-                  )}
-                  <span>إضافة شيتات</span>
-                </button>
-
-                <button
-                  type="button"
-                  onClick={() => setShowUploadConfigPanel(v => !v)}
-                  className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                    showUploadConfigPanel
-                      ? 'bg-indigo-50 dark:bg-indigo-950/40 border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-300'
-                      : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  <SlidersHorizontal className="w-3.5 h-3.5" />
-                  <span>إعدادات الشيتات ({uploadedFiles.length})</span>
-                  {showUploadConfigPanel ? (
-                    <ChevronUp className="w-3.5 h-3.5" />
-                  ) : (
-                    <ChevronDown className="w-3.5 h-3.5" />
-                  )}
-                </button>
-              </>
-            )}
+      {parseProgress && (
+        <div className="bg-white dark:bg-[#0b1120] rounded-xl border border-emerald-200 dark:border-emerald-800/70 px-4 py-2.5 flex items-center justify-between gap-4">
+          <div className="flex items-center gap-2.5 text-xs font-bold text-slate-800 dark:text-slate-100">
+            <span className="w-4 h-4 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin shrink-0" />
+            <span>{parseProgress.label}</span>
+          </div>
+          <div className="flex items-center gap-2 shrink-0 w-44">
+            <div className="flex-1 h-2 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+              <div
+                className="h-full bg-emerald-600 transition-all duration-200"
+                style={{ width: `${Math.min(100, Math.max(5, parseProgress.percent))}%` }}
+              />
+            </div>
+            <span className="text-[11px] font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-400">
+              {parseProgress.percent}%
+            </span>
           </div>
         </div>
-      </div>
+      )}
+
+      {/* UNIVERSAL GUIDED UPLOAD HERO (Shown when no sheets uploaded yet — guides user clearly in 3 steps) */}
+      {uploadedFiles.length === 0 ? (
+        <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-5 sm:p-6 shadow-xs">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-center">
+            {/* Drag & Drop Target */}
+            <div
+              onDragOver={e => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              className={`lg:col-span-7 cursor-pointer rounded-2xl border-2 border-dashed p-6 sm:p-8 flex flex-col items-center justify-center text-center transition-all duration-150 ${
+                isDragging
+                  ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
+                  : 'border-slate-300/90 dark:border-slate-700 hover:border-emerald-500 hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+              }`}
+            >
+              <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-3">
+                {isParsing ? (
+                  <div className="w-5 h-5 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <Upload className="w-5 h-5" />
+                )}
+              </div>
+              <h2 className="text-sm sm:text-base font-extrabold text-slate-900 dark:text-white">
+                اسحب شيتات شركة الشحن وأفلتها هنا، أو اضغط للاختيار
+              </h2>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1.5 max-w-md leading-relaxed">
+                يمكنك رفع ملفات Excel / CSV أو إشعارات البنك EG-ACH PDF معاً — يدعم بوسطة وتيربو وأرامكس ومايلرز وJ&T وR2S وكشوف الحساب البنكية.
+              </p>
+              <span className="mt-4 inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 text-white text-xs font-bold shadow-xs">
+                <Upload className="w-3.5 h-3.5" />
+                <span>اختيار ملفات Excel / PDF</span>
+              </span>
+            </div>
+
+            {/* Simple 3-Step Guide */}
+            <div className="lg:col-span-5 space-y-3.5 lg:pr-2">
+              <div className="text-xs font-extrabold text-slate-400 dark:text-slate-500 uppercase tracking-wide">
+                كيف يعمل الكاشف في 3 خطوات؟
+              </div>
+              <div className="space-y-3">
+                <div className="flex items-start gap-3">
+                  <span className="w-6 h-6 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-mono tabular-nums text-xs font-extrabold flex items-center justify-center shrink-0 mt-0.5">
+                    1
+                  </span>
+                  <div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      ارفع شيتات بوسطة أو شركة الشحن
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                      يتم قراءة الأعمدة وتصنيف كل شيت تلقائياً بدون إعداد يدوي.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-3">
+                  <span className="w-6 h-6 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-mono tabular-nums text-xs font-extrabold flex items-center justify-center shrink-0 mt-0.5">
+                    2
+                  </span>
+                  <div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      راجع الأوردرات والأخطاء في مكان واحد
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                      شاهد فوراً ما وصل للبنك، ما لم يُسحب بعد، وأي فروقات شحن أو تحصيل.
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex items-start gap-3">
+                  <span className="w-6 h-6 rounded-lg bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-200 font-mono tabular-nums text-xs font-extrabold flex items-center justify-center shrink-0 mt-0.5">
+                    3
+                  </span>
+                  <div>
+                    <div className="text-xs font-bold text-slate-900 dark:text-white">
+                      اعتمد التحصيل أو انسخ مطالبة واتساب
+                    </div>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                      حدّث حالات المتجر والدفعات أو صدّر ملف Excel جاهز للمراجعة.
+                    </p>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+      ) : !showUploadConfigPanel ? (
+        /* COMPACT LOADED FILES BAR (Always visible across all views when sheets are loaded) */
+        <div
+          onDragOver={e => {
+            e.preventDefault();
+            setIsDragging(true);
+          }}
+          onDragLeave={() => setIsDragging(false)}
+          onDrop={handleDrop}
+          className={`rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2.5 transition-colors ${
+            isDragging
+              ? 'bg-emerald-50/70 dark:bg-emerald-950/30 border-emerald-400'
+              : 'bg-white dark:bg-[#0b1120] border-slate-200/80 dark:border-slate-800/90'
+          }`}
+        >
+          <div className="flex flex-wrap items-center gap-2 min-w-0">
+            <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 dark:text-slate-400 shrink-0">
+              <Layers className="w-3.5 h-3.5 text-emerald-600" />
+              <span>الشيتات النشطة:</span>
+            </span>
+            {uploadedFiles.map(f => (
+              <span
+                key={f.id}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-slate-100/90 dark:bg-slate-800/80 text-xs font-semibold text-slate-700 dark:text-slate-200"
+              >
+                <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                <span className="max-w-[140px] truncate">{f.fileName}</span>
+                <span className="font-mono tabular-nums text-[11px] text-slate-400">
+                  ({f.rows.length.toLocaleString('en-US')})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleRemoveFile(f.id)}
+                  className="text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
+                  title="إزالة الملف"
+                >
+                  <X className="w-3 h-3" />
+                </button>
+              </span>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => setShowUploadConfigPanel(true)}
+              className="text-xs font-bold text-slate-600 dark:text-slate-300 hover:text-emerald-600 dark:hover:text-emerald-400 transition-colors cursor-pointer"
+            >
+              تخصيص الأعمدة والأنواع
+            </button>
+            <span className="text-slate-300 dark:text-slate-700" aria-hidden="true">·</span>
+            <button
+              type="button"
+              onClick={() => {
+                setUploadedFiles([]);
+                clearCodHunterFiles(storeId);
+                notify('تم مسح الشيتات المرفوعة مع الاحتفاظ بتأكيدات البنك المحفوظة.');
+              }}
+              className="text-xs font-bold text-rose-600 dark:text-rose-400 hover:underline cursor-pointer"
+            >
+              مسح الكل
+            </button>
+          </div>
+        </div>
+      ) : (
+        /* EXPANDED MULTI-SHEET UPLOAD + SETTINGS & COLUMN MAPPING PANEL (Accessible from ANY view) */
+        <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs p-4 sm:p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 dark:border-slate-800">
+            <div>
+              <h2 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                إدارة الشيتات المرفوعة وقواعد الحساب
+              </h2>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                أضف ملفات إضافية، عدّل تصنيف أي شيت، أو اضبط حدود الشحن والأعمدة يدوياً
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => setShowUploadConfigPanel(false)}
+              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+              <span>إغلاق</span>
+            </button>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+            {/* Drag & Drop Upload Box */}
+            <div
+              onDragOver={e => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={handleDrop}
+              onClick={() => fileInputRef.current?.click()}
+              className={`lg:col-span-4 cursor-pointer rounded-xl border-2 border-dashed p-5 flex flex-col justify-center items-center text-center transition-all duration-150 ${
+                isDragging
+                  ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
+                  : 'border-slate-200 dark:border-slate-700/80 hover:border-emerald-400 hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
+              }`}
+            >
+              <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-2">
+                {isParsing ? (
+                  <div className="w-5 h-5 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <Upload className="w-5 h-5" />
+                )}
+              </div>
+              <p className="text-xs font-bold text-slate-800 dark:text-slate-100">
+                اسحب وأفلت شيتات إضافية هنا
+              </p>
+              <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-1 leading-relaxed">
+                Orders · Cash Cycles · Transactions · Compensations · Pickup · كشف البنك
+              </p>
+            </div>
+
+            {/* Right Side: Calculation Mode & Thresholds */}
+            <div className="lg:col-span-8 flex flex-col justify-between gap-3.5">
+              <div>
+                <div className="flex items-center justify-between mb-1.5">
+                  <label className="text-xs font-bold text-slate-600 dark:text-slate-300">
+                    نظام احتساب المبالغ
+                  </label>
+                  {allHeaders.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setShowMappingDrawer(v => !v)}
+                      className="inline-flex items-center gap-1.5 text-xs font-bold text-emerald-700 dark:text-emerald-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <Settings2 className="w-3.5 h-3.5" />
+                      <span>تخصيص ربط الأعمدة</span>
+                      {showMappingDrawer ? (
+                        <ChevronUp className="w-3.5 h-3.5" />
+                      ) : (
+                        <ChevronDown className="w-3.5 h-3.5" />
+                      )}
+                    </button>
+                  )}
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-1 bg-slate-100/90 dark:bg-slate-800/70 rounded-xl border border-slate-200/60 dark:border-slate-700/50">
+                  {(
+                    [
+                      {
+                        id: 'net_payout' as CodSheetAmountMode,
+                        title: 'صافي التحويل مباشرة',
+                        desc: 'الشحن مخصوم مسبقاً بالشيت'
+                      },
+                      {
+                        id: 'gross_and_fees' as CodSheetAmountMode,
+                        title: 'إجمالي التحصيل + الشحن',
+                        desc: 'يدقق COD و Total Fees و Net'
+                      },
+                      {
+                        id: 'gross_only' as CodSheetAmountMode,
+                        title: 'إجمالي التحصيل فقط',
+                        desc: 'مقارنة قيمة الكاش المحصّل فقط'
+                      }
+                    ] as const
+                  ).map(modeOpt => {
+                    const active = mapping.amountMode === modeOpt.id;
+                    return (
+                      <button
+                        key={modeOpt.id}
+                        type="button"
+                        onClick={() => setMapping(prev => ({ ...prev, amountMode: modeOpt.id }))}
+                        className={`text-right px-3 py-2 rounded-lg transition-all duration-150 cursor-pointer ${
+                          active
+                            ? 'bg-white dark:bg-slate-900 shadow-xs text-slate-900 dark:text-white border border-slate-200/80 dark:border-slate-700'
+                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                        }`}
+                      >
+                        <div className="text-xs font-bold flex items-center justify-between gap-1">
+                          <span>{modeOpt.title}</span>
+                          {active && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
+                        </div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
+                          {modeOpt.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <div className={`grid grid-cols-1 gap-3 ${auditResult.availableSheetBrands.length > 0 ? 'sm:grid-cols-2 lg:grid-cols-5' : 'sm:grid-cols-2 lg:grid-cols-4'}`}>
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    تصفية شركة الشحن
+                  </label>
+                  <div className="relative">
+                    <Truck className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                    <select
+                      value={carrierFilter}
+                      onChange={e => setCarrierFilter(e.target.value)}
+                      className="w-full pr-8 pl-3 py-2 text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
+                    >
+                      <option value="all">جميع شركات الشحن</option>
+                      {availableCarriers.map(c => (
+                        <option key={c} value={c}>
+                          {c}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                </div>
+
+                {auditResult.availableSheetBrands.length > 0 && (
+                  <div>
+                    <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                      تصفية البراند / الحساب
+                    </label>
+                    <select
+                      value={sheetBrandFilter}
+                      onChange={e => setSheetBrandFilter(e.target.value)}
+                      className="w-full px-3 py-2 text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
+                    >
+                      <option value="all">كل البراندات ({auditResult.availableSheetBrands.length})</option>
+                      {auditResult.availableSheetBrands.map(b => (
+                        <option key={b} value={b}>
+                          {b}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    مهلة الشحنات (أيام)
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={60}
+                    value={graceDays}
+                    onChange={e => handleSaveGraceDays(Number(e.target.value))}
+                    className="w-full px-3 py-2 text-xs font-mono tabular-nums font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    سماحية الكسور (ج.م)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    step={0.5}
+                    value={toleranceEgp}
+                    onChange={e => setToleranceEgp(Math.max(0, Number(e.target.value) || 0))}
+                    className="w-full px-3 py-2 text-xs font-mono tabular-nums font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
+                    حد الشحن المتوقع (ج.م)
+                  </label>
+                  <input
+                    type="number"
+                    min={20}
+                    step={5}
+                    value={maxExpectedShippingFee}
+                    onChange={e =>
+                      setMaxExpectedShippingFee(Math.max(0, Number(e.target.value) || 0))
+                    }
+                    className="w-full px-3 py-2 text-xs font-mono tabular-nums font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
+                    title="أي شحنة تتجاوز مصاريفها هذا الحد تظهر تلقائياً في تبويب مصاريف ووزن زائد"
+                  />
+                </div>
+              </div>
+            </div>
+          </div>
+
+          {/* Uploaded Files List with Role Selector */}
+          <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1">
+                <Layers className="w-3.5 h-3.5" />
+                <span>الشيتات المرفوعة ({uploadedFiles.length}):</span>
+              </span>
+              {uploadedFiles.map(f => (
+                <div
+                  key={f.id}
+                  className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-800/70 text-xs font-semibold text-slate-700 dark:text-slate-200"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                  <span className="max-w-[150px] truncate font-bold">{f.fileName}</span>
+                  <span className="text-[11px] font-mono tabular-nums text-slate-500">
+                    ({f.rows.length})
+                  </span>
+                  <select
+                    value={f.role}
+                    onChange={e => handleRoleChange(f.id, e.target.value as UploadedSheetRole)}
+                    className="text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 py-0.5 text-indigo-600 dark:text-indigo-400"
+                    title="تصنيف نوع الشيت"
+                  >
+                    <option value="cash_cycles">Cash Cycles (دورات)</option>
+                    <option value="bosta_orders">أوردرات بوسطة/الشحن</option>
+                    <option value="transactions">Transactions (تحويلات)</option>
+                    <option value="compensations">تعويضات (Compensations)</option>
+                    <option value="pickup_requests">طلبات البيك أب (Pickup)</option>
+                    <option value="bosta_credits">رصيد بوسطة (Bosta Credits)</option>
+                    <option value="warehouse_orders">أوردرات المستودع</option>
+                    <option value="bank_statement">كشف حساب البنك / إنستاباي</option>
+                  </select>
+                  <button
+                    type="button"
+                    onClick={() => handleRemoveFile(f.id)}
+                    className="p-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
+                    title="إزالة الملف"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-3">
+              {Object.keys(manualMatches).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualMatches({});
+                    notify('تم مسح جميع المطابقات اليدوية.');
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-600 hover:text-amber-700 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Unlink className="w-3.5 h-3.5" />
+                  <span>مسح الربط اليدوي ({Object.keys(manualMatches).length})</span>
+                </button>
+              )}
+              {Object.keys(manualCreditTrackingMap).length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setManualCreditTrackingMap({});
+                    notify('تم مسح ربط قسائم النقاط اليدوي.');
+                  }}
+                  className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:text-indigo-700 whitespace-nowrap shrink-0 cursor-pointer"
+                >
+                  <Unlink className="w-3.5 h-3.5" />
+                  <span>مسح ربط النقاط ({Object.keys(manualCreditTrackingMap).length})</span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  setUploadedFiles([]);
+                  clearCodHunterFiles(storeId);
+                  notify('تم مسح الشيتات المرفوعة مع الاحتفاظ بتأكيدات البنك المحفوظة.');
+                }}
+                className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-600 hover:text-rose-700 whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                <span>مسح جميع الشيتات</span>
+              </button>
+            </div>
+          </div>
+
+          {/* Collapsible Column Mapping Panel */}
+          {showMappingDrawer && allHeaders.length > 0 && (
+            <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-2">
+                  <SlidersHorizontal className="w-4 h-4 text-emerald-600" />
+                  <span>ضبط أعمدة الشيتات يدوياً</span>
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setMapping(autoDetectSheetMapping(allHeaders))}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    <span>كشف تلقائي</span>
+                  </button>
+                  {onSaveCarrierProfile && (
+                    <button
+                      type="button"
+                      onClick={handleSaveCarrierProfile}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
+                    >
+                      <BookmarkCheck className="w-3.5 h-3.5" />
+                      <span>حفظ قالب {carrierFilter === 'all' ? 'عام' : carrierFilter}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود البوليصة / Order Id *
+                  </label>
+                  <select
+                    value={mapping.trackingCol}
+                    onChange={e => setMapping(p => ({ ...p, trackingCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- غير محدد --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود صافي التحويل (Net Value)
+                  </label>
+                  <select
+                    value={mapping.netAmountCol}
+                    onChange={e => setMapping(p => ({ ...p, netAmountCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- غير محدد --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود إجمالي التحصيل (COD)
+                  </label>
+                  <select
+                    value={mapping.grossAmountCol}
+                    onChange={e => setMapping(p => ({ ...p, grossAmountCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- غير محدد --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود مصاريف الشحن (Total Fees)
+                  </label>
+                  <select
+                    value={mapping.feesAmountCol}
+                    onChange={e => setMapping(p => ({ ...p, feesAmountCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- غير محدد --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود حالة الدفع (Payment Status)
+                  </label>
+                  <select
+                    value={mapping.paymentStatusCol || ''}
+                    onChange={e => setMapping(p => ({ ...p, paymentStatusCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- لا يوجد بالشيت --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود كود التحويل (Cash-out ID)
+                  </label>
+                  <select
+                    value={mapping.cashoutIdCol || ''}
+                    onChange={e => setMapping(p => ({ ...p, cashoutIdCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- لا يوجد بالشيت --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود الحالة (Delivery State)
+                  </label>
+                  <select
+                    value={mapping.statusCol}
+                    onChange={e => setMapping(p => ({ ...p, statusCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- غير محدد --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود المرجع الداخلي (Business Reference)
+                  </label>
+                  <select
+                    value={mapping.businessRefCol || ''}
+                    onChange={e => setMapping(p => ({ ...p, businessRefCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- غير محدد --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
+                    عمود الهاتف للمطابقة الاحتياطية (Phone)
+                  </label>
+                  <select
+                    value={mapping.phoneCol || ''}
+                    onChange={e => setMapping(p => ({ ...p, phoneCol: e.target.value }))}
+                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
+                  >
+                    <option value="">-- غير محدد --</option>
+                    {allHeaders.map(h => (
+                      <option key={h} value={h}>
+                        {h}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              </div>
+            </div>
+          )}
+        </section>
+      )}
+
+      {workspaceView !== 'orders_hub' && workspaceView !== 'collections_treasury' && (
+        <div className="space-y-3">
+          {/* ROI Counter + 7-Day Cash Flow + Executive Quick Jumps Strip */}
+          <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 px-4 py-3 shadow-xs flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-4 sm:gap-6">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-emerald-600/10 dark:bg-emerald-500/15 border border-emerald-600/15 flex items-center justify-center shrink-0">
+                  <TrendingUp className="w-4 h-4 text-emerald-700 dark:text-emerald-400" />
+                </div>
+                <div>
+                  <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                    عدّاد المسترد والفاقد المكتشف (ROI)
+                  </div>
+                  <div className="text-sm sm:text-base font-black font-mono tabular-nums text-emerald-700 dark:text-emerald-400">
+                    {formatEgp(roiSummary.totalProtectedAndRecovered)}
+                  </div>
+                </div>
+              </div>
+
+              <div className="h-7 w-px bg-slate-200 dark:bg-slate-800 hidden sm:block" />
+
+              <div>
+                <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                  السيولة البنكية المتوقعة (7 أيام)
+                </div>
+                <div className="text-sm sm:text-base font-black font-mono tabular-nums text-indigo-700 dark:text-indigo-400">
+                  {formatEgp(cashFlowForecast.total7Days)}
+                </div>
+              </div>
+
+              {roiSummary.bankVerifiedAmount > 0 && (
+                <>
+                  <div className="h-7 w-px bg-slate-200 dark:bg-slate-800 hidden sm:block" />
+                  <div>
+                    <div className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                      مؤكد وصوله للبنك
+                    </div>
+                    <div className="text-sm font-black font-mono tabular-nums text-slate-900 dark:text-white">
+                      {formatEgp(roiSummary.bankVerifiedAmount)}
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {(
+                [
+                  { id: 'forecast', label: 'توقّع السيولة', Icon: TrendingUp },
+                  { id: 'vat_closing', label: 'تقرير 14% VAT', Icon: Receipt },
+                  { id: 'period_delta', label: 'مقارنة الرفعة', Icon: Camera },
+                  { id: 'scorecards', label: 'الفروع والموظفين', Icon: ShieldCheck },
+                  { id: 'locks_log', label: `قفل الفترة (${lockedPeriods.length})`, Icon: Lock }
+                ] as const
+              ).map(btn => (
+                <button
+                  key={btn.id}
+                  type="button"
+                  onClick={() => {
+                    setExecutiveSubTab(btn.id);
+                    jumpToAuditTab('executive_insights');
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-[11px] font-bold text-slate-700 dark:text-slate-200 transition-colors cursor-pointer whitespace-nowrap"
+                >
+                  <btn.Icon className="w-3.5 h-3.5 shrink-0 opacity-75" />
+                  <span>{btn.label}</span>
+                </button>
+              ))}
+            </div>
+          </section>
+
+          <DailyPrioritiesStrip
+            auditResult={auditResult}
+            claimTickets={claimTickets}
+            hasUploadedFiles={uploadedFiles.length > 0}
+            onJumpToTab={tab => jumpToAuditTab(tab as AuditTabId)}
+            onQuickCreateClaim={openClaimFromPriority}
+          />
+        </div>
+      )}
 
       {/* MAIN MODERN ORDERS LIFECYCLE SCREEN vs UNIFIED ERRORS CENTER vs FULL AUDIT WORKSPACE */}
       {workspaceView === 'orders_hub' ? (
@@ -2977,6 +6143,13 @@ export default function CodHunterWorkspace({
           storeName={storeName}
           auditResult={auditResult}
           orderBasePath={orderBasePath}
+          dailyAutoAuditEnabled={dailyAutoAuditEnabled}
+          lastDailyAuditAt={lastDailyAuditAt}
+          isSendingDailyAlert={isSendingDigest}
+          onToggleDailyAutoAudit={handleToggleDailyAutoAudit}
+          onRunDailyAutomatedAuditNow={dispatchToAdmin =>
+            void runDailyAutomatedAudit({ manual: true, dispatchToAdmin })
+          }
           onInspectWaybill={(trackingCode, cashoutId) =>
             setInspectedQuickRef({ mode: 'waybill', trackingCode, cashoutId })
           }
@@ -2985,6 +6158,34 @@ export default function CodHunterWorkspace({
           onJumpToAuditTab={(tab, search) =>
             jumpToAuditTab(tab as AuditTabId, search ? { search } : undefined)
           }
+          onOpenClaimTicket={openClaimFromUnifiedError}
+          onNotify={notify}
+        />
+      ) : workspaceView === 'collections_treasury' ? (
+        <CollectionsTreasuryPanel
+          storeName={storeName}
+          storeWalletBalance={storeWallet?.balance}
+          accounts={platformTreasuryAccounts}
+          transactions={platformTreasuryTransactions}
+          bankConfirmedCashouts={bankConfirmedCashouts}
+          auditResult={auditResult}
+          lockedPeriods={lockedPeriods}
+          autoDepositOnBankMatch={autoDepositOnBankMatch}
+          onToggleAutoDepositOnBankMatch={enabled => handleToggleAutoDepositOnBankMatch(enabled)}
+          onCreateAccount={handleCreatePlatformTreasuryAccount}
+          onDepositCashout={handleConfirmAndDepositCashout}
+          onDepositAllReadyCashouts={handleDepositAllReadyCashouts}
+          onPayoutMerchant={handlePayoutMerchantFromPlatformTreasury}
+          onInspectCashoutId={cashoutId => {
+            const found = auditResult.transactionsSummary.entries.find(
+              e => e.cashoutId.trim().toUpperCase() === cashoutId.trim().toUpperCase()
+            );
+            if (found) {
+              openCashoutOrdersModal(found);
+            } else {
+              jumpToAuditTab('cashout_audit', { search: cashoutId });
+            }
+          }}
           onNotify={notify}
         />
       ) : (
@@ -2995,28 +6196,23 @@ export default function CodHunterWorkspace({
         <button
           type="button"
           onClick={() => setActiveTab('untransferred')}
-          className={`group relative overflow-hidden text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 transition-all duration-150 cursor-pointer hover:shadow-[0_4px_16px_-6px_rgba(15,23,42,0.08)] ${
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
             activeTab === 'untransferred'
-              ? 'border-rose-400 dark:border-rose-500/80 ring-1 ring-rose-500/15'
+              ? 'border-rose-400 dark:border-rose-500/80 ring-2 ring-rose-500/10'
               : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
           }`}
         >
-          {activeTab === 'untransferred' && (
-            <span className="absolute inset-x-0 top-0 h-0.5 bg-rose-500" />
-          )}
-          <div className="flex items-center justify-between gap-2 mb-2.5">
+          <div className="flex items-center justify-between gap-2 mb-3">
             <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-              متحصل ولم يُحوّل (Not Paid)
+              متحصل ولم يُحوّل بعد
             </span>
-            <span className="w-7 h-7 rounded-lg bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
-              <ShieldAlert className="w-3.5 h-3.5" />
-            </span>
+            <ShieldAlert className="w-4 h-4 text-rose-500 shrink-0" />
           </div>
-          <div className="text-2xl sm:text-[26px] font-black font-mono tabular-nums tracking-tight text-rose-600 dark:text-rose-400 leading-none">
+          <div className="text-2xl font-extrabold font-mono tabular-nums tracking-tight text-rose-600 dark:text-rose-400 leading-none">
             {formatEgp(auditResult.totals.collectedUntransferredAmount)}
           </div>
-          <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {auditResult.collectedUntransferred.length.toLocaleString('en-US')} شحنة · COD{' '}
+          <div className="mt-2.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {auditResult.collectedUntransferred.length.toLocaleString('en-US')} شحنة · تحصيل{' '}
             {formatEgp(auditResult.totals.collectedUntransferredGross)}
           </div>
         </button>
@@ -3025,32 +6221,27 @@ export default function CodHunterWorkspace({
         <button
           type="button"
           onClick={() => matchWithStoreOrders && setActiveTab('uncollected')}
-          className={`group relative overflow-hidden text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 transition-all duration-150 cursor-pointer hover:shadow-[0_4px_16px_-6px_rgba(15,23,42,0.08)] ${
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
             activeTab === 'uncollected'
-              ? 'border-rose-400 dark:border-rose-500/80 ring-1 ring-rose-500/15'
+              ? 'border-rose-400 dark:border-rose-500/80 ring-2 ring-rose-500/10'
               : 'border-slate-200/90 dark:border-slate-800/90'
-          } ${!matchWithStoreOrders ? 'opacity-65' : 'hover:border-slate-300 dark:hover:border-slate-700'}`}
+          } ${!matchWithStoreOrders ? 'opacity-60' : 'hover:border-slate-300 dark:hover:border-slate-700'}`}
         >
-          {activeTab === 'uncollected' && (
-            <span className="absolute inset-x-0 top-0 h-0.5 bg-rose-500" />
-          )}
-          <div className="flex items-center justify-between gap-2 mb-2.5">
+          <div className="flex items-center justify-between gap-2 mb-3">
             <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-              مسلّمة بالنظام بدون شيت
+              مسلّمة بالمتجر بدون شيت
             </span>
-            <span className="w-7 h-7 rounded-lg bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
-              <Clock className="w-3.5 h-3.5" />
-            </span>
+            <Clock className="w-4 h-4 text-rose-500 shrink-0" />
           </div>
-          <div className="text-2xl sm:text-[26px] font-black font-mono tabular-nums tracking-tight text-rose-600 dark:text-rose-400 leading-none">
+          <div className="text-2xl font-extrabold font-mono tabular-nums tracking-tight text-rose-600 dark:text-rose-400 leading-none">
             {matchWithStoreOrders
               ? formatEgp(auditResult.totals.uncollectedDeliveredAmount)
-              : 'OFF (شيتات فقط)'}
+              : 'متوقف'}
           </div>
-          <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+          <div className="mt-2.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
             {matchWithStoreOrders
               ? `${auditResult.uncollectedDelivered.length.toLocaleString('en-US')} أوردر مسلّم لم يظهر بالشيت`
-              : 'فعّل ربط أوردرات النظام للمطابقة'}
+              : 'فعّل ربط أوردرات المتجر من الإعدادات'}
           </div>
         </button>
 
@@ -3058,28 +6249,23 @@ export default function CodHunterWorkspace({
         <button
           type="button"
           onClick={() => setActiveTab('discrepancy')}
-          className={`group relative overflow-hidden text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 transition-all duration-150 cursor-pointer hover:shadow-[0_4px_16px_-6px_rgba(15,23,42,0.08)] ${
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
             activeTab === 'discrepancy'
-              ? 'border-amber-400 dark:border-amber-500/80 ring-1 ring-amber-500/15'
+              ? 'border-amber-400 dark:border-amber-500/80 ring-2 ring-amber-500/10'
               : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
           }`}
         >
-          {activeTab === 'discrepancy' && (
-            <span className="absolute inset-x-0 top-0 h-0.5 bg-amber-500" />
-          )}
-          <div className="flex items-center justify-between gap-2 mb-2.5">
+          <div className="flex items-center justify-between gap-2 mb-3">
             <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-              عجز وخصومات زائدة بالشيت
+              فروقات وخصومات زائدة
             </span>
-            <span className="w-7 h-7 rounded-lg bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center shrink-0">
-              <AlertTriangle className="w-3.5 h-3.5" />
-            </span>
+            <AlertTriangle className="w-4 h-4 text-amber-500 shrink-0" />
           </div>
-          <div className="text-2xl sm:text-[26px] font-black font-mono tabular-nums tracking-tight text-amber-600 dark:text-amber-400 leading-none">
+          <div className="text-2xl font-extrabold font-mono tabular-nums tracking-tight text-amber-600 dark:text-amber-400 leading-none">
             {formatEgp(auditResult.totals.shortPaidDeficitAmount)}
           </div>
-          <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {auditResult.shortPaid.length} عجز · {auditResult.notCollectedCustomer.length} مرتجع (خصم{' '}
+          <div className="mt-2.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {auditResult.shortPaid.length} عجز · {auditResult.notCollectedCustomer.length} مرتجع (شحن{' '}
             {formatEgp(auditResult.totals.returnedFeesDeducted)})
           </div>
         </button>
@@ -3088,28 +6274,23 @@ export default function CodHunterWorkspace({
         <button
           type="button"
           onClick={() => setActiveTab('matched')}
-          className={`group relative overflow-hidden text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 transition-all duration-150 cursor-pointer hover:shadow-[0_4px_16px_-6px_rgba(15,23,42,0.08)] ${
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
             activeTab === 'matched'
-              ? 'border-emerald-400 dark:border-emerald-500/80 ring-1 ring-emerald-500/15'
+              ? 'border-emerald-400 dark:border-emerald-500/80 ring-2 ring-emerald-500/10'
               : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
           }`}
         >
-          {activeTab === 'matched' && (
-            <span className="absolute inset-x-0 top-0 h-0.5 bg-emerald-500" />
-          )}
-          <div className="flex items-center justify-between gap-2 mb-2.5">
+          <div className="flex items-center justify-between gap-2 mb-3">
             <span className="text-xs font-bold text-slate-500 dark:text-slate-400">
-              مثبت تحويله ومطابق (جاهز)
+              مطابق وجاهز للتحصيل
             </span>
-            <span className="w-7 h-7 rounded-lg bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center shrink-0">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-            </span>
+            <CheckCircle2 className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
           </div>
-          <div className="text-2xl sm:text-[26px] font-black font-mono tabular-nums tracking-tight text-emerald-600 dark:text-emerald-400 leading-none">
+          <div className="text-2xl font-extrabold font-mono tabular-nums tracking-tight text-emerald-600 dark:text-emerald-400 leading-none">
             {formatEgp(auditResult.totals.matchedReadyNetAmount)}
           </div>
-          <div className="mt-2 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-            {auditResult.matchedReady.length.toLocaleString('en-US')} بوليصة مطابقة للتحصيل
+          <div className="mt-2.5 text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+            {auditResult.matchedReady.length.toLocaleString('en-US')} بوليصة مطابقة وجاهزة للاعتماد
           </div>
         </button>
       </div>
@@ -4048,32 +7229,127 @@ export default function CodHunterWorkspace({
                                   const confirmKey =
                                     tx.cashoutId && tx.cashoutId !== '-' ? tx.cashoutId : tx.id;
                                   const confirmed = bankConfirmedCashouts[confirmKey];
+                                  const forensic = auditResult.cashoutForensicSummary.cashoutAudits.find(
+                                    a => a.cashoutId === confirmKey
+                                  );
+                                  const isAutoMatched =
+                                    forensic?.bankMatchStatus === 'bank_matched_exact' &&
+                                    !forensic?.bankIbanMismatch;
+                                  const resolvedSource =
+                                    confirmed?.sourceType && confirmed.sourceType !== 'manual'
+                                      ? confirmed.sourceType
+                                      : forensic?.bankSourceType;
+                                  const sourceTag =
+                                    resolvedSource === 'pdf_ach'
+                                      ? 'EG-ACH PDF'
+                                      : resolvedSource === 'receipt_ocr'
+                                      ? 'إيصال OCR'
+                                      : resolvedSource === 'bank_sms'
+                                      ? 'رسالة بنك'
+                                      : resolvedSource === 'csv_xlsx' ||
+                                        resolvedSource === 'bank_csv'
+                                      ? 'كشف البنك'
+                                      : null;
+
+                                  if (confirmed || isAutoMatched) {
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          openBankAttachmentPreview({
+                                            cashoutId: confirmKey,
+                                            forensic
+                                          })
+                                        }
+                                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50"
+                                        title={`تم التحقق تلقائياً من وصول المبلغ للبنك${
+                                          confirmed?.confirmedAt
+                                            ? ` (${formatDateShort(confirmed.confirmedAt)})`
+                                            : ''
+                                        }${confirmed?.treasuryTxId ? ' · مرحّل للخزينة' : ''} — اضغط لعرض الفاتورة / الإيصال المرفق`}
+                                      >
+                                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
+                                        <span>وصل البنك</span>
+                                        {sourceTag && (
+                                          <span className="px-1.5 py-0.5 rounded bg-emerald-600/15 dark:bg-emerald-400/15 text-[9px] font-black">
+                                            {sourceTag}
+                                          </span>
+                                        )}
+                                        <Eye className="w-3 h-3 text-emerald-600/80 shrink-0" />
+                                        {confirmed?.treasuryTxId && (
+                                          <span className="text-[9px] font-black text-emerald-800 dark:text-emerald-200">
+                                            · خزينة ✓
+                                          </span>
+                                        )}
+                                      </button>
+                                    );
+                                  }
+
+                                  if (forensic?.bankMatchStatus === 'bank_rejected_advice') {
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => jumpToAuditTab('cashout_audit', { search: confirmKey })}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-300 dark:border-rose-800"
+                                        title="إشعار البنك لهذه الدفعة مرفوض — راجع التبويب المالي فوراً"
+                                      >
+                                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                        <span>إشعار بنكي مرفوض!</span>
+                                      </button>
+                                    );
+                                  }
+
+                                  if (forensic?.bankMatchStatus === 'bank_short_deposit') {
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => jumpToAuditTab('cashout_audit', { search: confirmKey })}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold font-mono tabular-nums whitespace-nowrap shrink-0 cursor-pointer bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800"
+                                        title="المبلغ الواصل بالبنك أقل من دفعة شركة الشحن"
+                                      >
+                                        <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                                        <span>إيداع ناقص ({formatEgp(forensic.bankDepositDiff || 0)})</span>
+                                      </button>
+                                    );
+                                  }
+
+                                  if (forensic?.bankIbanMismatch) {
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => jumpToAuditTab('cashout_audit', { search: confirmKey })}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800"
+                                        title="حساب الآيبان المستفيد في الإشعار لا يطابق حساب المتجر"
+                                      >
+                                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                                        <span>IBAN غير مطابق</span>
+                                      </button>
+                                    );
+                                  }
+
+                                  if (forensic?.bankMatchStatus === 'bank_missing_deposit') {
+                                    return (
+                                      <button
+                                        type="button"
+                                        onClick={() => jumpToAuditTab('cashout_audit', { search: confirmKey })}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer bg-rose-600 text-white hover:bg-rose-700"
+                                        title="تم فحص كشف البنك المرفوع ولم يظهر هذا الإيداع داخله"
+                                      >
+                                        <ShieldAlert className="w-3.5 h-3.5 shrink-0" />
+                                        <span>لم يظهر بكشف البنك!</span>
+                                      </button>
+                                    );
+                                  }
+
                                   return (
                                     <button
                                       type="button"
-                                      onClick={() => toggleBankConfirm(tx)}
-                                      className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer ${
-                                        confirmed
-                                          ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100 dark:hover:bg-emerald-900/50'
-                                          : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-slate-700 hover:bg-slate-200 dark:hover:bg-slate-700'
-                                      }`}
-                                      title={
-                                        confirmed
-                                          ? `تأكيد بتاريخ ${formatDateShort(confirmed.confirmedAt)} — اضغط للإلغاء`
-                                          : 'اضغط بعد مراجعة كشف حساب البنك وتأكيد دخول المبلغ'
-                                      }
+                                      onClick={() => fileInputRef.current?.click()}
+                                      className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold transition-all duration-150 whitespace-nowrap shrink-0 cursor-pointer bg-amber-50 dark:bg-amber-950/35 text-amber-800 dark:text-amber-300 border border-amber-200/80 dark:border-amber-800/70 hover:bg-amber-100 dark:hover:bg-amber-900/40"
+                                      title="ارفع إشعار البنك PDF أو كشف الحساب أو صورة الإيصال ليتم التحقق تلقائياً"
                                     >
-                                      {confirmed ? (
-                                        <>
-                                          <CheckCircle2 className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                                          <span>وصل البنك</span>
-                                        </>
-                                      ) : (
-                                        <>
-                                          <Landmark className="w-3.5 h-3.5 text-slate-500 shrink-0" />
-                                          <span>تأكيد دخول البنك</span>
-                                        </>
-                                      )}
+                                      <Upload className="w-3.5 h-3.5 text-amber-600 dark:text-amber-400 shrink-0" />
+                                      <span>ارفع إثبات البنك للفحص الآلي</span>
                                     </button>
                                   );
                                 })()}
@@ -4090,484 +7366,7 @@ export default function CodHunterWorkspace({
         </div>
       )}
 
-      {/* Multi-Sheet Upload + Settings & Column Mapping Panel (Auto-shown when empty, toggleable when loaded) */}
-      {isUploadExpanded && (
-        <div className="bg-white dark:bg-slate-900/95 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-[0_1px_2px_rgba(15,23,42,0.03)] p-4 sm:p-5 space-y-4">
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-            {/* Drag & Drop Upload Box */}
-            <div
-              onDragOver={e => {
-                e.preventDefault();
-                setIsDragging(true);
-              }}
-              onDragLeave={() => setIsDragging(false)}
-              onDrop={handleDrop}
-              onClick={() => fileInputRef.current?.click()}
-              className={`lg:col-span-5 cursor-pointer rounded-xl border-2 border-dashed p-5 flex flex-col justify-center items-center text-center transition-all duration-150 ${
-                isDragging
-                  ? 'border-emerald-500 bg-emerald-50/70 dark:bg-emerald-950/30'
-                  : 'border-slate-200 dark:border-slate-700/80 hover:border-emerald-400 hover:bg-slate-50/70 dark:hover:bg-slate-800/30'
-              }`}
-            >
-              <div className="w-10 h-10 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-2.5">
-                {isParsing ? (
-                  <div className="w-5 h-5 border-2 border-emerald-600 border-t-transparent rounded-full animate-spin" />
-                ) : (
-                  <Upload className="w-5 h-5" />
-                )}
-              </div>
-              <p className="text-sm font-bold text-slate-800 dark:text-slate-100">
-                اسحب وارفع شيتات بوسطة / الشحن معاً
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400 mt-1 max-w-sm leading-relaxed">
-                يتعرف تلقائياً على <strong>Orders</strong> و<strong>Cash Cycles</strong> و<strong>Transactions</strong> و<strong>Compensations</strong> و<strong>Pickup Requests</strong> و<strong>Bosta Credits</strong>
-              </p>
-            </div>
-
-            {/* Right Side: Calculation Mode Switch & Filters */}
-            <div className="lg:col-span-7 flex flex-col justify-between gap-3.5">
-              <div>
-                <div className="flex items-center justify-between mb-1.5">
-                  <label className="text-xs font-bold text-slate-600 dark:text-slate-300">
-                    نظام احتساب المبالغ
-                  </label>
-                  {allHeaders.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={() => setShowMappingDrawer(v => !v)}
-                      className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 dark:text-indigo-400 hover:underline whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <Settings2 className="w-3.5 h-3.5" />
-                      <span>تخصيص ربط الأعمدة</span>
-                      {showMappingDrawer ? (
-                        <ChevronUp className="w-3.5 h-3.5" />
-                      ) : (
-                        <ChevronDown className="w-3.5 h-3.5" />
-                      )}
-                    </button>
-                  )}
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-1.5 p-1 bg-slate-100/90 dark:bg-slate-800/70 rounded-xl border border-slate-200/60 dark:border-slate-700/50">
-                  {(
-                    [
-                      {
-                        id: 'net_payout' as CodSheetAmountMode,
-                        title: 'صافي التحويل مباشرة',
-                        desc: 'الشحن مخصوم مسبقاً بالشيت'
-                      },
-                      {
-                        id: 'gross_and_fees' as CodSheetAmountMode,
-                        title: 'إجمالي التحصيل + الشحن',
-                        desc: 'يدقق COD و Total Fees و Net Value'
-                      },
-                      {
-                        id: 'gross_only' as CodSheetAmountMode,
-                        title: 'إجمالي التحصيل فقط',
-                        desc: 'مقارنة قيمة الكاش المحصّل فقط'
-                      }
-                    ] as const
-                  ).map(modeOpt => {
-                    const active = mapping.amountMode === modeOpt.id;
-                    return (
-                      <button
-                        key={modeOpt.id}
-                        type="button"
-                        onClick={() => setMapping(prev => ({ ...prev, amountMode: modeOpt.id }))}
-                        className={`text-right px-3 py-2 rounded-lg transition-all duration-150 cursor-pointer ${
-                          active
-                            ? 'bg-white dark:bg-slate-900 shadow-xs text-slate-900 dark:text-white border border-slate-200/80 dark:border-slate-700'
-                            : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
-                        }`}
-                      >
-                        <div className="text-xs font-bold flex items-center justify-between gap-1">
-                          <span>{modeOpt.title}</span>
-                          {active && <Check className="w-3.5 h-3.5 text-emerald-600 shrink-0" />}
-                        </div>
-                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 truncate">
-                          {modeOpt.desc}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              </div>
-
-              <div className={`grid grid-cols-1 gap-3 ${auditResult.availableSheetBrands.length > 0 ? 'sm:grid-cols-2 lg:grid-cols-5' : 'sm:grid-cols-2 lg:grid-cols-4'}`}>
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                    تصفية شركة الشحن
-                  </label>
-                  <div className="relative">
-                    <Truck className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                    <select
-                      value={carrierFilter}
-                      onChange={e => setCarrierFilter(e.target.value)}
-                      className="w-full pr-8 pl-3 py-2 text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
-                    >
-                      <option value="all">جميع شركات الشحن</option>
-                      {availableCarriers.map(c => (
-                        <option key={c} value={c}>
-                          {c}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {auditResult.availableSheetBrands.length > 0 && (
-                  <div>
-                    <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                      تصفية البراند / الحساب
-                    </label>
-                    <select
-                      value={sheetBrandFilter}
-                      onChange={e => setSheetBrandFilter(e.target.value)}
-                      className="w-full px-3 py-2 text-xs font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
-                    >
-                      <option value="all">كل البراندات ({auditResult.availableSheetBrands.length})</option>
-                      {auditResult.availableSheetBrands.map(b => (
-                        <option key={b} value={b}>
-                          {b}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                )}
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                    مهلة الشحنات (أيام)
-                  </label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={60}
-                    value={graceDays}
-                    onChange={e => handleSaveGraceDays(Number(e.target.value))}
-                    className="w-full px-3 py-2 text-xs font-mono tabular-nums font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                    سماحية الكسور (ج.م)
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    step={0.5}
-                    value={toleranceEgp}
-                    onChange={e => setToleranceEgp(Math.max(0, Number(e.target.value) || 0))}
-                    className="w-full px-3 py-2 text-xs font-mono tabular-nums font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
-                  />
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 dark:text-slate-400 mb-1">
-                    حد الشحن المتوقع (ج.م)
-                  </label>
-                  <input
-                    type="number"
-                    min={20}
-                    step={5}
-                    value={maxExpectedShippingFee}
-                    onChange={e =>
-                      setMaxExpectedShippingFee(Math.max(0, Number(e.target.value) || 0))
-                    }
-                    className="w-full px-3 py-2 text-xs font-mono tabular-nums font-bold bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
-                    title="أي شحنة تتجاوز مصاريفها هذا الحد تظهر تلقائياً في تبويب مصاريف ووزن زائد"
-                  />
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Uploaded Files List with Role Selector */}
-          {uploadedFiles.length > 0 && (
-            <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="text-xs font-bold text-slate-500 dark:text-slate-400 flex items-center gap-1">
-                  <Layers className="w-3.5 h-3.5" />
-                  <span>الشيتات المرفوعة ({uploadedFiles.length}):</span>
-                </span>
-                {uploadedFiles.map(f => (
-                  <div
-                    key={f.id}
-                    className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-xl border border-slate-200/80 dark:border-slate-700/80 bg-slate-50/80 dark:bg-slate-800/70 text-xs font-semibold text-slate-700 dark:text-slate-200"
-                  >
-                    <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-600 shrink-0" />
-                    <span className="max-w-[150px] truncate font-bold">{f.fileName}</span>
-                    <span className="text-[11px] font-mono tabular-nums text-slate-500">
-                      ({f.rows.length})
-                    </span>
-                    <select
-                      value={f.role}
-                      onChange={e => handleRoleChange(f.id, e.target.value as UploadedSheetRole)}
-                      className="text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-md px-1.5 py-0.5 text-indigo-600 dark:text-indigo-400"
-                      title="تصنيف نوع الشيت"
-                    >
-                      <option value="cash_cycles">Cash Cycles (دورات)</option>
-                      <option value="bosta_orders">أوردرات بوسطة/الشحن</option>
-                      <option value="transactions">Transactions (تحويلات)</option>
-                      <option value="compensations">تعويضات (Compensations)</option>
-                      <option value="pickup_requests">طلبات البيك أب (Pickup)</option>
-                      <option value="bosta_credits">رصيد بوسطة (Bosta Credits)</option>
-                      <option value="warehouse_orders">أوردرات المستودع</option>
-                      <option value="bank_statement">كشف حساب البنك / إنستاباي</option>
-                    </select>
-                    <button
-                      type="button"
-                      onClick={() => handleRemoveFile(f.id)}
-                      className="p-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-400 hover:text-rose-600 transition-colors cursor-pointer"
-                      title="إزالة الملف"
-                    >
-                      <X className="w-3.5 h-3.5" />
-                    </button>
-                  </div>
-                ))}
-              </div>
-
-              <div className="flex flex-wrap items-center gap-3">
-                {Object.keys(manualMatches).length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setManualMatches({});
-                      notify('تم مسح جميع المطابقات اليدوية.');
-                    }}
-                    className="inline-flex items-center gap-1.5 text-xs font-bold text-amber-600 hover:text-amber-700 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Unlink className="w-3.5 h-3.5" />
-                    <span>مسح الربط اليدوي ({Object.keys(manualMatches).length})</span>
-                  </button>
-                )}
-                {Object.keys(manualCreditTrackingMap).length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setManualCreditTrackingMap({});
-                      notify('تم مسح ربط قسائم النقاط اليدوي.');
-                    }}
-                    className="inline-flex items-center gap-1.5 text-xs font-bold text-indigo-600 hover:text-indigo-700 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <Unlink className="w-3.5 h-3.5" />
-                    <span>مسح ربط النقاط ({Object.keys(manualCreditTrackingMap).length})</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setUploadedFiles([]);
-                    clearCodHunterFiles(storeId);
-                    notify('تم مسح الشيتات المرفوعة مع الاحتفاظ بتأكيدات البنك المحفوظة.');
-                  }}
-                  className="inline-flex items-center gap-1.5 text-xs font-bold text-rose-600 hover:text-rose-700 whitespace-nowrap shrink-0 cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  <span>مسح جميع الشيتات</span>
-                </button>
-              </div>
-            </div>
-          )}
-
-          {/* Collapsible Column Mapping Panel */}
-          {showMappingDrawer && allHeaders.length > 0 && (
-            <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-3">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="text-xs font-bold text-slate-700 dark:text-slate-200 flex items-center gap-2">
-                  <SlidersHorizontal className="w-4 h-4 text-indigo-600" />
-                  <span>ضبط أعمدة الشيتات يدوياً (شامل أعمدة بوسطة Cash Cycles و Orders)</span>
-                </div>
-                <div className="flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() => setMapping(autoDetectSheetMapping(allHeaders))}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 cursor-pointer"
-                  >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    <span>كشف تلقائي</span>
-                  </button>
-                  {onSaveCarrierProfile && (
-                    <button
-                      type="button"
-                      onClick={handleSaveCarrierProfile}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold whitespace-nowrap shrink-0 cursor-pointer"
-                    >
-                      <BookmarkCheck className="w-3.5 h-3.5" />
-                      <span>حفظ قالب {carrierFilter === 'all' ? 'عام' : carrierFilter}</span>
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود البوليصة / Order Id *
-                  </label>
-                  <select
-                    value={mapping.trackingCol}
-                    onChange={e => setMapping(p => ({ ...p, trackingCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- غير محدد --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود صافي التحويل (Net Value)
-                  </label>
-                  <select
-                    value={mapping.netAmountCol}
-                    onChange={e => setMapping(p => ({ ...p, netAmountCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- غير محدد --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود إجمالي التحصيل (COD)
-                  </label>
-                  <select
-                    value={mapping.grossAmountCol}
-                    onChange={e => setMapping(p => ({ ...p, grossAmountCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- غير محدد --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود مصاريف الشحن (Total Fees)
-                  </label>
-                  <select
-                    value={mapping.feesAmountCol}
-                    onChange={e => setMapping(p => ({ ...p, feesAmountCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- غير محدد --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود حالة الدفع (Payment Status)
-                  </label>
-                  <select
-                    value={mapping.paymentStatusCol || ''}
-                    onChange={e => setMapping(p => ({ ...p, paymentStatusCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- لا يوجد بالشيت --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود كود التحويل (Cash-out ID)
-                  </label>
-                  <select
-                    value={mapping.cashoutIdCol || ''}
-                    onChange={e => setMapping(p => ({ ...p, cashoutIdCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- لا يوجد بالشيت --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود الحالة (Delivery State)
-                  </label>
-                  <select
-                    value={mapping.statusCol}
-                    onChange={e => setMapping(p => ({ ...p, statusCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- غير محدد --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود المرجع الداخلي (Business Reference)
-                  </label>
-                  <select
-                    value={mapping.businessRefCol || ''}
-                    onChange={e => setMapping(p => ({ ...p, businessRefCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- غير محدد --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                <div>
-                  <label className="block text-[11px] font-bold text-slate-500 mb-1">
-                    عمود الهاتف للمطابقة الاحتياطية (Phone)
-                  </label>
-                  <select
-                    value={mapping.phoneCol || ''}
-                    onChange={e => setMapping(p => ({ ...p, phoneCol: e.target.value }))}
-                    className="w-full px-2.5 py-1.5 text-xs bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg"
-                  >
-                    <option value="">-- غير محدد --</option>
-                    {allHeaders.map(h => (
-                      <option key={h} value={h}>
-                        {h}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
-            </div>
-          )}
-        </div>
-      )}
+      {/* Upload & mapping panel is now rendered universally above all views */}
 
       {/* Main Audit Workspace — Modern Master-Detail Financial Console (Desktop Collapsible Audit Rail + Responsive Mobile Tabs) */}
       <div
@@ -4576,38 +7375,61 @@ export default function CodHunterWorkspace({
       >
         {/* DESKTOP AUDIT NAVIGATION RAIL (RTL Right-Hand Split Pane) */}
         {isAuditRailOpen && (
-          <aside className="hidden lg:flex flex-col w-[264px] shrink-0 border-l border-slate-200/80 dark:border-slate-800/80 bg-slate-50/75 dark:bg-slate-950/45">
-            {/* Rail Header */}
-            <div className="px-3.5 py-3 border-b border-slate-200/80 dark:border-slate-800/80 flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="text-xs font-black text-slate-800 dark:text-slate-100 truncate">
-                  أقسام التدقيق
-                </span>
-                <span className="font-mono tabular-nums text-[10px] font-bold text-slate-400 dark:text-slate-500">
-                  {nonEmptyTabs.length}/{visibleAuditTabs.length}
-                </span>
+          <aside className="hidden lg:flex flex-col w-[268px] shrink-0 border-l border-slate-200/80 dark:border-slate-800/80 bg-slate-50/60 dark:bg-slate-950/45">
+            {/* Rail Header + Fast Search */}
+            <div className="p-3 border-b border-slate-200/80 dark:border-slate-800/80 space-y-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5 min-w-0">
+                  <span className="text-xs font-extrabold text-slate-800 dark:text-slate-100 truncate">
+                    أقسام التدقيق
+                  </span>
+                  <span className="font-mono tabular-nums text-[10px] font-bold text-slate-400 dark:text-slate-500">
+                    {nonEmptyTabs.length}/{visibleAuditTabs.length}
+                  </span>
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setRailOnlyActive(v => !v)}
+                    className={`px-2 py-1 rounded-lg text-[10px] font-bold transition-colors cursor-pointer ${
+                      railOnlyActive
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700/80 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                    title="إظهار الأقسام التي تحتوي على بيانات فقط"
+                  >
+                    النشط فقط
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setIsAuditRailOpen(false)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"
+                    title="طي قائمة التدقيق وتوسيع الجدول"
+                  >
+                    <PanelRightClose className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setRailOnlyActive(v => !v)}
-                  className={`px-2 py-1 rounded-md text-[10px] font-bold transition-colors cursor-pointer ${
-                    railOnlyActive
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-700/80 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
-                  }`}
-                  title="إظهار الأقسام التي تحتوي على بيانات فقط"
-                >
-                  النشط فقط
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setIsAuditRailOpen(false)}
-                  className="p-1.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-200/60 dark:hover:bg-slate-800 transition-colors cursor-pointer"
-                  title="طي قائمة التدقيق وتوسيع الجدول"
-                >
-                  <PanelRightClose className="w-3.5 h-3.5" />
-                </button>
+
+              {/* Fast Search Inside Audit Sections */}
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                <input
+                  type="text"
+                  value={railSearchQuery}
+                  onChange={e => setRailSearchQuery(e.target.value)}
+                  placeholder="ابحث عن قسم أو رادار..."
+                  className="w-full pr-8 pl-6 py-1.5 rounded-lg border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 text-[11px] text-slate-800 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-emerald-500/20"
+                />
+                {railSearchQuery && (
+                  <button
+                    type="button"
+                    onClick={() => setRailSearchQuery('')}
+                    className="absolute left-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
+                  >
+                    <X className="w-3 h-3" />
+                  </button>
+                )}
               </div>
             </div>
 
@@ -4615,9 +7437,15 @@ export default function CodHunterWorkspace({
             <nav className="flex-1 overflow-y-auto cod-rail-scroll p-2.5 space-y-4 max-h-[calc(100vh-11rem)]">
               {auditGroupDefs.map((group, idx) => {
                 const GroupIcon = group.Icon;
-                const railTabs = railOnlyActive
-                  ? group.tabs.filter(t => t.count > 0 || t.id === activeTab)
-                  : group.tabs;
+                const q = railSearchQuery.trim().toLowerCase();
+                const railTabs = group.tabs.filter(t => {
+                  const passesActive = !railOnlyActive || t.count > 0 || t.id === activeTab;
+                  const passesSearch =
+                    !q ||
+                    t.label.toLowerCase().includes(q) ||
+                    group.label.toLowerCase().includes(q);
+                  return passesActive && passesSearch;
+                });
                 if (railTabs.length === 0) return null;
 
                 return (
@@ -4663,21 +7491,20 @@ export default function CodHunterWorkspace({
                             key={tab.id}
                             type="button"
                             onClick={() => setActiveTab(tab.id)}
-                            className={`relative w-full flex items-center justify-between gap-2 px-2.5 py-2 rounded-xl text-right text-xs transition-all duration-150 cursor-pointer ${
+                            className={`w-full flex items-center justify-between gap-2 px-3 py-2 rounded-xl text-right text-xs transition-all duration-150 cursor-pointer ${
                               isActive
-                                ? 'bg-white dark:bg-slate-800/90 text-slate-900 dark:text-white font-black shadow-[0_1px_2px_rgba(15,23,42,0.06)] ring-1 ring-slate-200/90 dark:ring-slate-700/80'
-                                : 'text-slate-600 dark:text-slate-400 hover:bg-white/70 dark:hover:bg-slate-800/40 hover:text-slate-900 dark:hover:text-slate-100 font-semibold'
+                                ? 'bg-emerald-600 text-white font-bold shadow-xs'
+                                : 'text-slate-600 dark:text-slate-400 hover:bg-white dark:hover:bg-slate-800/50 hover:text-slate-900 dark:hover:text-slate-100 font-semibold'
                             }`}
                           >
-                            {isActive && (
-                              <span className="absolute right-0 top-1.5 bottom-1.5 w-0.5 rounded-full bg-emerald-600 dark:bg-emerald-400" />
-                            )}
-                            <span className="truncate pr-1">{tab.label}</span>
+                            <span className="truncate">{tab.label}</span>
                             <span
                               className={`font-mono tabular-nums text-[11px] shrink-0 ${
-                                tab.count === 0
+                                isActive
+                                  ? 'text-white/95 font-bold'
+                                  : tab.count === 0
                                   ? 'text-slate-400 dark:text-slate-600 font-medium'
-                                  : `font-black ${tab.accent}`
+                                  : `font-bold ${tab.accent}`
                               }`}
                             >
                               {tab.count.toLocaleString('en-US')}
@@ -4888,28 +7715,123 @@ export default function CodHunterWorkspace({
                 </div>
               )}
 
-              <div className="relative flex-1 sm:w-64 md:w-72">
+              <div className="relative flex-1 sm:w-72 md:w-80">
                 <Search className="w-3.5 h-3.5 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
                 <input
                   type="text"
                   value={searchQuery}
-                  onChange={e => setSearchQuery(e.target.value)}
-                  placeholder="بحث بالبوليصة، الأوردر، العميل، Cash-out..."
+                  onFocus={() => setShowOmniboxResults(true)}
+                  onBlur={() => setTimeout(() => setShowOmniboxResults(false), 180)}
+                  onChange={e => {
+                    setSearchQuery(e.target.value);
+                    setShowOmniboxResults(true);
+                  }}
+                  placeholder="بحث شامل 360°: أوردر، بوليصة، هاتف، عميل، Cash-out..."
                   className="w-full pr-8 pl-7 py-1.5 text-xs bg-slate-50/90 dark:bg-slate-900/90 border border-slate-200/90 dark:border-slate-700/80 rounded-xl transition-all placeholder:text-slate-400"
                 />
                 {searchQuery && (
                   <button
                     type="button"
-                    onClick={() => setSearchQuery('')}
+                    onClick={() => {
+                      setSearchQuery('');
+                      setShowOmniboxResults(false);
+                    }}
                     className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 cursor-pointer"
                     title="مسح البحث"
                   >
                     <X className="w-3.5 h-3.5" />
                   </button>
                 )}
+
+                {showOmniboxResults && omniboxSearchHits.length > 0 && (
+                  <div className="absolute right-0 left-0 top-full mt-1.5 z-40 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 shadow-xl overflow-hidden max-h-80 overflow-y-auto">
+                    <div className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800/70 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                      <span>نتائج البحث الموحّد 360° ({omniboxSearchHits.length})</span>
+                      <span>اضغط لفتح ملف العمليات</span>
+                    </div>
+                    <div className="divide-y divide-slate-100 dark:divide-slate-800">
+                      {omniboxSearchHits.map(hit => {
+                        const meta = getOrderLifecycleBadgeMeta(hit.lifecycleStage);
+                        return (
+                          <button
+                            key={hit.id}
+                            type="button"
+                            onMouseDown={e => {
+                              e.preventDefault();
+                              setShowOmniboxResults(false);
+                              setInspectedQuickRef({
+                                mode: 'waybill',
+                                trackingCode: hit.trackingKey || hit.orderNumber || '',
+                                cashoutId: hit.cashoutId
+                              });
+                            }}
+                            className="w-full text-right px-3 py-2 hover:bg-slate-50 dark:hover:bg-slate-800/60 flex items-center justify-between gap-2 transition-colors cursor-pointer"
+                          >
+                            <div className="min-w-0">
+                              <div className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5 truncate">
+                                <span className="font-mono tabular-nums">
+                                  {hit.orderNumber ? `#${hit.orderNumber}` : hit.trackingKey}
+                                </span>
+                                <span className="text-slate-300 dark:text-slate-600">·</span>
+                                <span className="truncate">{hit.customerName}</span>
+                              </div>
+                              <div className="text-[10px] font-mono tabular-nums text-slate-500 dark:text-slate-400 truncate">
+                                {hit.trackingKey}
+                                {hit.cashoutId ? ` · ${hit.cashoutId}` : ''}
+                                {hit.customerPhone ? ` · ${hit.customerPhone}` : ''}
+                              </div>
+                            </div>
+                            <div className="text-left shrink-0">
+                              <div className="text-[11px] font-mono tabular-nums font-black text-slate-800 dark:text-slate-100">
+                                {formatEgp(hit.amount)}
+                              </div>
+                              <div
+                                className={`text-[10px] font-bold ${
+                                  meta.tone === 'emerald'
+                                    ? 'text-emerald-600 dark:text-emerald-400'
+                                    : meta.tone === 'rose'
+                                    ? 'text-rose-600 dark:text-rose-400'
+                                    : meta.tone === 'indigo'
+                                    ? 'text-indigo-600 dark:text-indigo-400'
+                                    : 'text-amber-600 dark:text-amber-400'
+                                }`}
+                              >
+                                {meta.shortLabel}
+                              </div>
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             </div>
           </div>
+
+          {/* Smart Unlinked Store Order Suggestions Banner */}
+          {matchWithStoreOrders && suggestedOrderMatchRows.length > 0 && (
+            <div className="px-4 py-2.5 bg-indigo-50/75 dark:bg-indigo-950/30 border-b border-indigo-200/80 dark:border-indigo-900/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-indigo-900 dark:text-indigo-200 font-bold min-w-0">
+                <Sparkles className="w-4 h-4 text-indigo-600 dark:text-indigo-400 shrink-0" />
+                <span>
+                  اقتراح ربط ذكي: تم اكتشاف{' '}
+                  <span className="font-mono tabular-nums font-black">
+                    {suggestedOrderMatchRows.length}
+                  </span>{' '}
+                  بوليصة غير مربوطة تطابق أوردرات متجر (بالهاتف والتاريخ أو الاسم والمبلغ).
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => handleBatchLinkSuggestedOrders(suggestedOrderMatchRows)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer whitespace-nowrap shrink-0 transition-colors"
+              >
+                <Link2 className="w-3.5 h-3.5 shrink-0" />
+                <span>ربط الكل تلقائياً ({suggestedOrderMatchRows.length})</span>
+              </button>
+            </div>
+          )}
 
           {/* Active Linked General Cashout Guidance Banner */}
           {activeLinkedCashoutId && allowBatchSettlement && matchWithStoreOrders && activeTab !== 'batches' && (
@@ -4988,6 +7910,9 @@ export default function CodHunterWorkspace({
         {activeTab === 'cashout_audit' && (
           <CashoutForensicAuditPanel
             summary={auditResult.cashoutForensicSummary}
+            auditResult={auditResult}
+            settings={settings}
+            lockedPeriods={lockedPeriods}
             searchQuery={searchQuery}
             onInspectCashoutId={cashoutId => {
               const found = auditResult.transactionsSummary.entries.find(
@@ -5003,6 +7928,67 @@ export default function CodHunterWorkspace({
               setInspectedQuickRef({ mode: 'waybill', trackingCode: trackingKey });
             }}
             onUploadBankStatement={() => fileInputRef.current?.click()}
+            bankConfirmedCashouts={bankConfirmedCashouts}
+            treasuryAccounts={treasuryAccounts}
+            platformTreasuryAccounts={platformTreasuryAccounts}
+            platformTreasuryTransactions={platformTreasuryTransactions}
+            storeName={storeName}
+            storeWalletBalance={storeWallet?.balance}
+            onPayoutMerchantFromPlatformTreasury={handlePayoutMerchantFromPlatformTreasury}
+            autoDepositOnBankMatch={autoDepositOnBankMatch}
+            autoDepositTreasuryId={autoDepositTreasuryId || selectedTreasuryId}
+            onToggleAutoDepositOnBankMatch={(enabled, tid) =>
+              handleToggleAutoDepositOnBankMatch(enabled, tid)
+            }
+            onManualLinkBankRow={handleManualLinkBankRow}
+            onBatchLinkBankMatches={handleBatchLinkBankMatches}
+            onOpenPasteBankSms={() => setShowBankSmsModal(true)}
+            onPreviewBankAttachment={openBankAttachmentPreview}
+            onConfirmAndDepositCashout={handleConfirmAndDepositCashout}
+            onOpenClaimForCashout={openClaimFromForensicCashout}
+            onNotify={notify}
+          />
+        )}
+
+        {/* TAB: CARRIER CLAIMS TRACKER */}
+        {activeTab === 'claims_tracker' && (
+          <ClaimsTrackerPanel
+            storeName={storeName}
+            whatsappConfig={settings?.whatsappConfig}
+            tickets={claimTickets}
+            auditResult={auditResult}
+            searchQuery={searchQuery}
+            currentUserName={currentUserName}
+            onAddTicket={handleAddClaimTicket}
+            onUpdateTicket={handleUpdateClaimTicket}
+            onDeleteTicket={handleDeleteClaimTicket}
+            onAutoCloseTickets={handleAutoCloseClaimTickets}
+            onInspectWaybill={(trackingCode, cashoutId) =>
+              setInspectedQuickRef({ mode: 'waybill', trackingCode, cashoutId })
+            }
+            onNotify={notify}
+          />
+        )}
+
+        {/* TAB: EXECUTIVE FORECAST, VAT CLOSING, SNAPSHOT DELTA, SCORECARDS & PERIOD LOCKS */}
+        {activeTab === 'executive_insights' && (
+          <CodScorecardsAndForecastPanel
+            key={`exec_insights_${executiveSubTab}`}
+            storeName={storeName}
+            orders={orders}
+            auditResult={auditResult}
+            bankConfirmedCashouts={bankConfirmedCashouts}
+            periodSnapshots={periodSnapshots}
+            lockedPeriods={lockedPeriods}
+            auditLog={auditLog}
+            initialSubTab={executiveSubTab}
+            onSaveSnapshot={handleSaveSnapshot}
+            onLockPeriod={handleLockPeriod}
+            onUnlockPeriod={handleUnlockPeriod}
+            onJumpToWaybill={trackingKey =>
+              setInspectedQuickRef({ mode: 'waybill', trackingCode: trackingKey })
+            }
+            onNotify={notify}
           />
         )}
 
@@ -5341,7 +8327,14 @@ export default function CodHunterWorkspace({
                           {formatEgp(row.sheetFeesAmount)}
                         </td>
                         <td className="py-3 px-3 text-left font-mono tabular-nums font-bold whitespace-nowrap">
-                          {formatEgp(row.expectation?.expectedNetPayout ?? row.sheetGrossAmount - row.sheetFeesAmount)}
+                          <div>
+                            {formatEgp(row.expectation?.expectedNetPayout ?? row.sheetGrossAmount - row.sheetFeesAmount)}
+                          </div>
+                          {(row.expectation?.prepaidShippingPointsUsed || 0) > 0 && (
+                            <div className="text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                              بنك: {formatEgp(row.expectation!.expectedCarrierBankNet)} · مقدم: {formatEgp(row.expectation!.prepaidShippingPointsUsed)}
+                            </div>
+                          )}
                         </td>
                         <td
                           className={`py-3 px-3 text-left font-mono tabular-nums font-black whitespace-nowrap ${
@@ -6734,11 +9727,23 @@ export default function CodHunterWorkspace({
                   رادار أرقام الهواتف متكررة المرتجعات (مرتجعان فأكثر) لتأكيد الطلب قبل الشحن أو طلب عربون مقدم
                 </span>
               </div>
-              {auditResult.totals.customerRiskBurnedFees > 0 && (
-                <div className="font-mono tabular-nums font-black text-rose-600 dark:text-rose-400">
-                  شحن محروق بسببهم: {formatEgp(auditResult.totals.customerRiskBurnedFees)}
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {auditResult.totals.customerRiskBurnedFees > 0 && (
+                  <div className="font-mono tabular-nums font-black text-rose-600 dark:text-rose-400">
+                    شحن محروق بسببهم: {formatEgp(auditResult.totals.customerRiskBurnedFees)}
+                  </div>
+                )}
+                {filteredCustomerRisk.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleBulkBlockCriticalFraudCustomers}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold transition-colors cursor-pointer"
+                  >
+                    <ShieldAlert className="w-3.5 h-3.5" />
+                    <span>حظر العملاء الخطرين تلقائياً</span>
+                  </button>
+                )}
+              </div>
             </div>
 
             <div className="overflow-x-auto">
@@ -6758,70 +9763,92 @@ export default function CodHunterWorkspace({
                       <th className="py-3 px-3 font-bold text-center">مرتجع / إجمالي</th>
                       <th className="py-3 px-3 font-bold text-center">نسبة الرفض</th>
                       <th className="py-3 px-3 font-bold text-left">مصاريف شحن محروقة</th>
-                      <th className="py-3 px-4 font-bold">التقييم والتشخيص</th>
+                      <th className="py-3 px-3 font-bold">التقييم والتشخيص</th>
+                      <th className="py-3 px-4 font-bold text-center">درع Fraud Shield</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {filteredCustomerRisk.map(item => (
-                      <tr key={item.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                        <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="font-mono tabular-nums font-black text-slate-900 dark:text-white">
-                            {item.phone}
-                          </div>
-                          <div className="text-[11px] font-bold text-slate-700 dark:text-slate-200 mt-0.5">
-                            {item.customerNames.join(' / ') || '-'}
-                          </div>
-                        </td>
-                        <td className="py-3 px-3 max-w-[230px]">
-                          <div className="text-slate-700 dark:text-slate-200 font-semibold">
-                            {item.cities.join('، ') || '-'}
-                          </div>
-                          <div className="font-mono tabular-nums text-[10px] text-slate-500 mt-0.5 truncate">
-                            {item.sampleTrackingKeys.join(' · ')}
-                          </div>
-                        </td>
-                        <td className="py-3 px-3 text-center font-mono tabular-nums whitespace-nowrap">
-                          <span className="font-black text-rose-600 dark:text-rose-400">
-                            {item.returnedCount} مرتجع
-                          </span>
-                          <div className="text-[11px] text-slate-500">
-                            من {item.totalOrders} ({item.deliveredCount} مسلّم)
-                          </div>
-                        </td>
-                        <td className="py-3 px-3 text-center font-mono tabular-nums font-black whitespace-nowrap">
-                          <span
-                            className={
-                              item.returnRatePercent >= 75
-                                ? 'text-rose-600 dark:text-rose-400'
-                                : 'text-amber-600 dark:text-amber-400'
-                            }
-                          >
-                            {item.returnRatePercent}%
-                          </span>
-                        </td>
-                        <td className="py-3 px-3 text-left font-mono tabular-nums font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap">
-                          {formatEgp(item.totalReturnedFees)}
-                        </td>
-                        <td className="py-3 px-4 max-w-[260px] text-[11px] text-slate-600 dark:text-slate-300">
-                          <span
-                            className={`font-bold block mb-0.5 ${
-                              item.riskLevel === 'critical'
-                                ? 'text-rose-600 dark:text-rose-400'
+                    {filteredCustomerRisk.map(item => {
+                      const norm10 = String(item.phone || '').replace(/\D/g, '').slice(-10);
+                      const isBlocked = Boolean(norm10 && fraudBlacklistPhonesSet.has(norm10));
+                      return (
+                        <tr key={item.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            <div className="font-mono tabular-nums font-black text-slate-900 dark:text-white">
+                              {item.phone}
+                            </div>
+                            <div className="text-[11px] font-bold text-slate-700 dark:text-slate-200 mt-0.5">
+                              {item.customerNames.join(' / ') || '-'}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 max-w-[230px]">
+                            <div className="text-slate-700 dark:text-slate-200 font-semibold">
+                              {item.cities.join('، ') || '-'}
+                            </div>
+                            <div className="font-mono tabular-nums text-[10px] text-slate-500 mt-0.5 truncate">
+                              {item.sampleTrackingKeys.join(' · ')}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-center font-mono tabular-nums whitespace-nowrap">
+                            <span className="font-black text-rose-600 dark:text-rose-400">
+                              {item.returnedCount} مرتجع
+                            </span>
+                            <div className="text-[11px] text-slate-500">
+                              من {item.totalOrders} ({item.deliveredCount} مسلّم)
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 text-center font-mono tabular-nums font-black whitespace-nowrap">
+                            <span
+                              className={
+                                item.returnRatePercent >= 75
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : 'text-amber-600 dark:text-amber-400'
+                              }
+                            >
+                              {item.returnRatePercent}%
+                            </span>
+                          </td>
+                          <td className="py-3 px-3 text-left font-mono tabular-nums font-bold text-rose-600 dark:text-rose-400 whitespace-nowrap">
+                            {formatEgp(item.totalReturnedFees)}
+                          </td>
+                          <td className="py-3 px-3 max-w-[260px] text-[11px] text-slate-600 dark:text-slate-300">
+                            <span
+                              className={`font-bold block mb-0.5 ${
+                                item.riskLevel === 'critical'
+                                  ? 'text-rose-600 dark:text-rose-400'
+                                  : item.riskLevel === 'high'
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {item.riskLevel === 'critical'
+                                ? 'قائمة حظر / عربون إجباري'
                                 : item.riskLevel === 'high'
-                                ? 'text-amber-600 dark:text-amber-400'
-                                : 'text-slate-600 dark:text-slate-300'
-                            }`}
-                          >
-                            {item.riskLevel === 'critical'
-                              ? 'قائمة حظر / عربون إجباري'
-                              : item.riskLevel === 'high'
-                              ? 'مخاطرة عالية جداً'
-                              : 'يحتاج تأكيد هاتفي'}
-                          </span>
-                          <span>{item.reasonSummary}</span>
-                        </td>
-                      </tr>
-                    ))}
+                                ? 'مخاطرة عالية جداً'
+                                : 'يحتاج تأكيد هاتفي'}
+                            </span>
+                            <span>{item.reasonSummary}</span>
+                          </td>
+                          <td className="py-3 px-4 text-center whitespace-nowrap">
+                            {isBlocked ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 text-[11px] font-bold">
+                                <ShieldCheck className="w-3.5 h-3.5" />
+                                <span>محظور بـ Fraud Shield</span>
+                              </span>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => handleBlockSingleFraudCustomer(item)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/30 hover:bg-rose-600 hover:text-white text-rose-700 dark:text-rose-300 text-[11px] font-bold transition-colors cursor-pointer"
+                              >
+                                <ShieldAlert className="w-3.5 h-3.5" />
+                                <span>حظر بـ Fraud Shield</span>
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               )}
@@ -6953,11 +9980,51 @@ export default function CodHunterWorkspace({
                   بضاعة متوقفة أو مرتجعات متأخرة بفروع شركة الشحن وتحتاج متابعة للاستلام للمخزن
                 </span>
               </div>
-              {auditResult.totals.stuckReturnsValueAmount > 0 && (
-                <div className="font-mono tabular-nums font-black text-amber-600 dark:text-amber-400">
-                  قيمة البضاعة المحتجزة: {formatEgp(auditResult.totals.stuckReturnsValueAmount)}
-                </div>
-              )}
+              <div className="flex flex-wrap items-center gap-2">
+                {auditResult.totals.stuckReturnsValueAmount > 0 && (
+                  <div className="font-mono tabular-nums font-black text-amber-600 dark:text-amber-400">
+                    قيمة البضاعة المحتجزة: {formatEgp(auditResult.totals.stuckReturnsValueAmount)}
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setShowBarcodeReturnModal(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 hover:bg-indigo-100 dark:hover:bg-indigo-900/40 text-indigo-700 dark:text-indigo-300 text-[11px] font-bold transition-colors cursor-pointer"
+                >
+                  <Barcode className="w-3.5 h-3.5" />
+                  <span>
+                    جرد المرتجع بالباركود
+                    {Object.keys(scannedReturnAwbs).length > 0
+                      ? ` (${Object.keys(scannedReturnAwbs).length})`
+                      : ''}
+                  </span>
+                </button>
+                {filteredStuckReturns.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={isLiveChecking}
+                    onClick={() =>
+                      handleRunLiveTrackingCheck(
+                        filteredStuckReturns.map(s => ({
+                          trackingKey: s.trackingKey,
+                          carrierHint:
+                            s.matchedOrder?.shippingCompany ||
+                            CARRIER_PRESETS[activeCarrierPreset]?.orderCarrierName ||
+                            'بوسطة'
+                        }))
+                      )
+                    }
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-[11px] font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                  >
+                    <RefreshCw className={`w-3.5 h-3.5 ${isLiveChecking ? 'animate-spin' : ''}`} />
+                    <span>
+                      {isLiveChecking && liveCheckProgress
+                        ? `فحص حي (${liveCheckProgress.done}/${liveCheckProgress.total})...`
+                        : 'تحديث الحالة الحية من API'}
+                    </span>
+                  </button>
+                )}
+              </div>
             </div>
 
             {renderDeliverySlaPanel()}
@@ -7040,7 +10107,23 @@ export default function CodHunterWorkspace({
                           {formatEgp(item.codAmount)}
                         </td>
                         <td className="py-3 px-4 max-w-[260px] text-[11px] text-slate-600 dark:text-slate-300">
-                          {item.reasonSummary}
+                          <div>{item.reasonSummary}</div>
+                          {liveTrackingMap[item.trackingKey.toUpperCase()] && (
+                            <div
+                              className={`mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold text-[10px] ${
+                                liveTrackingMap[item.trackingKey.toUpperCase()].bucket === 'delivered'
+                                  ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                  : liveTrackingMap[item.trackingKey.toUpperCase()].success
+                                  ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                                  : 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                              }`}
+                            >
+                              <span>
+                                حي ({liveTrackingMap[item.trackingKey.toUpperCase()].carrier}):{' '}
+                                {liveTrackingMap[item.trackingKey.toUpperCase()].arabicLabel}
+                              </span>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -7197,6 +10280,33 @@ export default function CodHunterWorkspace({
         {/* TAB: IN TRANSIT IN UPLOADED BOSTA SHEET (Ready to Dispatch / Warehouse / Picked up) */}
         {activeTab === 'in_transit_sheet' && (
           <div className="space-y-3">
+            <div className="px-4 pt-3 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="font-semibold text-slate-600 dark:text-slate-300">
+                شحنات قيد التشغيل في الشيتات المرفوعة
+              </span>
+              {filteredInTransitSheet.length > 0 && (
+                <button
+                  type="button"
+                  disabled={isLiveChecking}
+                  onClick={() =>
+                    handleRunLiveTrackingCheck(
+                      filteredInTransitSheet.map(r => ({
+                        trackingKey: r.trackingKey,
+                        carrierHint: r.carrierName || r.matchedOrder?.shippingCompany || 'بوسطة'
+                      }))
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-[11px] font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLiveChecking ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isLiveChecking && liveCheckProgress
+                      ? `فحص حي (${liveCheckProgress.done}/${liveCheckProgress.total})...`
+                      : 'تحديث الحالة الحية من API'}
+                  </span>
+                </button>
+              )}
+            </div>
             {renderDeliverySlaPanel()}
             <div className="overflow-x-auto">
               {filteredInTransitSheet.length === 0 ? (
@@ -7264,6 +10374,22 @@ export default function CodHunterWorkspace({
                             </div>
                           )}
                           <div>{row.reasonSummary}</div>
+                          {liveTrackingMap[row.trackingKey.toUpperCase()] && (
+                            <div
+                              className={`mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold text-[10px] ${
+                                liveTrackingMap[row.trackingKey.toUpperCase()].bucket === 'delivered'
+                                  ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                  : liveTrackingMap[row.trackingKey.toUpperCase()].success
+                                  ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                                  : 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                              }`}
+                            >
+                              <span>
+                                حي ({liveTrackingMap[row.trackingKey.toUpperCase()].carrier}):{' '}
+                                {liveTrackingMap[row.trackingKey.toUpperCase()].arabicLabel}
+                              </span>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     ))}
@@ -9000,61 +12126,109 @@ export default function CodHunterWorkspace({
 
         {/* TAB: OVERDUE IN TRANSIT */}
         {activeTab === 'overdue' && matchWithStoreOrders && (
-          <div className="overflow-x-auto">
-            {filteredOverdue.length === 0 ? (
-              <div className="py-16 px-4 text-center">
-                <Truck className="w-10 h-10 text-emerald-500 mx-auto mb-3" />
-                <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
-                  لا توجد شحنات في الطريق متجاوزة لمهلة {graceDays} أيام.
-                </p>
+          <div className="space-y-3">
+            {filteredOverdue.length > 0 && (
+              <div className="px-4 pt-3 flex items-center justify-between gap-2 text-xs">
+                <span className="font-semibold text-slate-600 dark:text-slate-300">
+                  الشحنات المتأخرة عن مهلة {graceDays} أيام
+                </span>
+                <button
+                  type="button"
+                  disabled={isLiveChecking}
+                  onClick={() =>
+                    handleRunLiveTrackingCheck(
+                      filteredOverdue.map(item => ({
+                        trackingKey: item.trackingDisplay,
+                        carrierHint: item.order.shippingCompany || 'بوسطة'
+                      }))
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 dark:bg-emerald-600 text-white text-[11px] font-bold hover:opacity-90 disabled:opacity-50 cursor-pointer"
+                >
+                  <RefreshCw className={`w-3.5 h-3.5 ${isLiveChecking ? 'animate-spin' : ''}`} />
+                  <span>
+                    {isLiveChecking && liveCheckProgress
+                      ? `فحص حي (${liveCheckProgress.done}/${liveCheckProgress.total})...`
+                      : 'تحديث الحالة الحية من API'}
+                  </span>
+                </button>
               </div>
-            ) : (
-              <table className="w-full text-right text-xs">
-                <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
-                  <tr>
-                    <th className="py-3 px-4 font-bold">الأوردر والبوليصة</th>
-                    <th className="py-3 px-3 font-bold">العميل</th>
-                    <th className="py-3 px-3 font-bold">شركة الشحن والحالة</th>
-                    <th className="py-3 px-3 font-bold">مدة التوقف</th>
-                    <th className="py-3 px-3 font-bold text-left">صافي متوقع</th>
-                    <th className="py-3 px-4 font-bold">التنبيه</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {filteredOverdue.map(item => (
-                    <tr key={item.id} className="hover:bg-slate-50/90 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4 whitespace-nowrap">
-                        {renderOrderTrigger(item.order, `#${item.order.orderNumber}`)}
-                        <div className="font-mono tabular-nums text-[11px] text-slate-500 mt-0.5">
-                          {item.trackingDisplay}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        <div className="font-bold text-slate-800 dark:text-slate-100">
-                          {item.order.customerName}
-                        </div>
-                        <div className="font-mono tabular-nums text-[11px] text-slate-500">
-                          {item.order.customerPhone}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap">
-                        <div className="font-semibold">{item.order.shippingCompany || 'غير محدد'}</div>
-                        <div className="text-[11px] text-slate-500">{item.order.status}</div>
-                      </td>
-                      <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums font-bold text-amber-600 dark:text-amber-400">
-                        {item.daysElapsed} يوم
-                      </td>
-                      <td className="py-3 px-3 text-left font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap">
-                        {formatEgp(item.expectation.expectedNetPayout)}
-                      </td>
-                      <td className="py-3 px-4 text-[11px] text-slate-600 dark:text-slate-400">
-                        {item.reasonSummary}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
             )}
+            <div className="overflow-x-auto">
+              {filteredOverdue.length === 0 ? (
+                <div className="py-16 px-4 text-center">
+                  <Truck className="w-10 h-10 text-emerald-500 mx-auto mb-3" />
+                  <p className="text-sm font-bold text-slate-700 dark:text-slate-200">
+                    لا توجد شحنات في الطريق متجاوزة لمهلة {graceDays} أيام.
+                  </p>
+                </div>
+              ) : (
+                <table className="w-full text-right text-xs">
+                  <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                    <tr>
+                      <th className="py-3 px-4 font-bold">الأوردر والبوليصة</th>
+                      <th className="py-3 px-3 font-bold">العميل</th>
+                      <th className="py-3 px-3 font-bold">شركة الشحن والحالة</th>
+                      <th className="py-3 px-3 font-bold">مدة التوقف</th>
+                      <th className="py-3 px-3 font-bold text-left">صافي متوقع</th>
+                      <th className="py-3 px-4 font-bold">التنبيه</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredOverdue.map(item => {
+                      const liveRes =
+                        liveTrackingMap[(item.trackingDisplay || '').trim().toUpperCase()];
+                      return (
+                        <tr key={item.id} className="hover:bg-slate-50/90 dark:hover:bg-slate-800/40">
+                          <td className="py-3 px-4 whitespace-nowrap">
+                            {renderOrderTrigger(item.order, `#${item.order.orderNumber}`)}
+                            <div className="font-mono tabular-nums text-[11px] text-slate-500 mt-0.5">
+                              {item.trackingDisplay}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-bold text-slate-800 dark:text-slate-100">
+                              {item.order.customerName}
+                            </div>
+                            <div className="font-mono tabular-nums text-[11px] text-slate-500">
+                              {item.order.customerPhone}
+                            </div>
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap">
+                            <div className="font-semibold">{item.order.shippingCompany || 'غير محدد'}</div>
+                            <div className="text-[11px] text-slate-500">{item.order.status}</div>
+                          </td>
+                          <td className="py-3 px-3 whitespace-nowrap font-mono tabular-nums font-bold text-amber-600 dark:text-amber-400">
+                            {item.daysElapsed} يوم
+                          </td>
+                          <td className="py-3 px-3 text-left font-mono tabular-nums font-bold text-slate-800 dark:text-slate-100 whitespace-nowrap">
+                            {formatEgp(item.expectation.expectedNetPayout)}
+                          </td>
+                          <td className="py-3 px-4 text-[11px] text-slate-600 dark:text-slate-400">
+                            <div>{item.reasonSummary}</div>
+                            {liveRes && (
+                              <div
+                                className={`mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded font-bold text-[10px] ${
+                                  liveRes.bucket === 'delivered'
+                                    ? 'bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300'
+                                    : liveRes.success
+                                    ? 'bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300'
+                                    : 'bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300'
+                                }`}
+                              >
+                                <span>
+                                  حي ({liveRes.carrier}): {liveRes.arabicLabel}
+                                </span>
+                              </div>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              )}
+            </div>
           </div>
         )}
 
@@ -9144,9 +12318,16 @@ export default function CodHunterWorkspace({
                           {formatEgp(row.sheetNetPayout)}
                         </td>
                         <td className="py-3 px-3 text-left font-mono tabular-nums text-slate-700 dark:text-slate-200 whitespace-nowrap">
-                          {formatEgp(
-                            row.expectation?.expectedNetPayout ??
-                              row.sheetGrossAmount - row.sheetFeesAmount
+                          <div>
+                            {formatEgp(
+                              row.expectation?.expectedNetPayout ??
+                                row.sheetGrossAmount - row.sheetFeesAmount
+                            )}
+                          </div>
+                          {(row.expectation?.prepaidShippingPointsUsed || 0) > 0 && (
+                            <div className="text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
+                              بنك: {formatEgp(row.expectation!.expectedCarrierBankNet)} · مقدم: {formatEgp(row.expectation!.prepaidShippingPointsUsed)}
+                            </div>
                           )}
                         </td>
                         <td className="py-3 px-4 text-[11px] text-emerald-700 dark:text-emerald-300">
@@ -9846,57 +13027,141 @@ export default function CodHunterWorkspace({
                 );
               })()}
 
-              <div className="flex items-center justify-between p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/60">
-                <div>
-                  <div className="font-black text-slate-900 dark:text-white">إثبات التحويل البنكي</div>
-                  <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5 font-mono tabular-nums">
-                    {inspectedCashout.linkedOrderCount > 0
-                      ? Math.abs(inspectedCashout.bankVariance) <= 1
-                        ? `مطابق 100% للبنك (فرق ${formatEgp(inspectedCashout.bankVariance)})`
-                        : `فرق بنكي: ${formatEgp(inspectedCashout.bankVariance)}`
-                      : `التحويل من حساب بوسطة بتاريخ ${inspectedCashout.date || '-'}`}
-                  </div>
-                </div>
-                <div className="font-mono tabular-nums font-black text-base text-emerald-600 dark:text-emerald-400">
-                  {formatEgp(inspectedCashout.cashoutAmount)}
-                </div>
-              </div>
-
               {(() => {
                 const modalConfirmKey =
                   inspectedCashout.cashoutId && inspectedCashout.cashoutId !== '-'
                     ? inspectedCashout.cashoutId
                     : inspectedCashout.id;
                 const modalConfirmed = bankConfirmedCashouts[modalConfirmKey];
+                const modalForensic = auditResult.cashoutForensicSummary.cashoutAudits.find(
+                  a => a.cashoutId === modalConfirmKey
+                );
+                const hasBankProof = Boolean(
+                  modalConfirmed ||
+                    modalForensic?.bankMatchedFileName ||
+                    modalForensic?.bankMatchedRef ||
+                    modalForensic?.bankMatchStatus === 'bank_matched_exact' ||
+                    modalForensic?.bankMatchStatus === 'bank_short_deposit' ||
+                    modalForensic?.bankMatchStatus === 'bank_rejected_advice'
+                );
+                const isVerifiedBank = Boolean(
+                  modalConfirmed ||
+                    (modalForensic?.bankMatchStatus === 'bank_matched_exact' &&
+                      !modalForensic?.bankIbanMismatch)
+                );
+
                 return (
-                  <div className="pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between gap-3">
-                    <div className="text-[11px] text-slate-500">
-                      {modalConfirmed
-                        ? `تم تأكيد دخول المبلغ للبنك بتاريخ ${formatDateShort(modalConfirmed.confirmedAt)}`
-                        : 'هل راجعت كشف حسابك البنكي وظهر لك هذا الإيداع؟'}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => toggleBankConfirm(inspectedCashout)}
-                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl text-xs font-bold transition-all duration-200 whitespace-nowrap shrink-0 cursor-pointer ${
-                        modalConfirmed
-                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white'
-                          : 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 hover:opacity-90'
-                      }`}
-                    >
-                      {modalConfirmed ? (
-                        <>
-                          <CheckCircle2 className="w-4 h-4 shrink-0" />
-                          <span>وصل البنك (اضغط للإلغاء)</span>
-                        </>
-                      ) : (
-                        <>
-                          <Landmark className="w-4 h-4 shrink-0" />
-                          <span>تأكيد دخول البنك</span>
-                        </>
+                  <>
+                    <div className="p-4 rounded-xl bg-emerald-50 dark:bg-emerald-950/35 border border-emerald-200 dark:border-emerald-800/60 space-y-2.5">
+                      <div className="flex items-center justify-between gap-3">
+                        <div className="min-w-0">
+                          <div className="font-black text-slate-900 dark:text-white">إثبات التحويل البنكي</div>
+                          <div className="text-[11px] text-emerald-700 dark:text-emerald-300 mt-0.5 font-mono tabular-nums">
+                            {inspectedCashout.linkedOrderCount > 0
+                              ? Math.abs(inspectedCashout.bankVariance) <= 1
+                                ? `مطابق 100% للبنك (فرق ${formatEgp(inspectedCashout.bankVariance)})`
+                                : `فرق بنكي: ${formatEgp(inspectedCashout.bankVariance)}`
+                              : `التحويل من حساب بوسطة بتاريخ ${inspectedCashout.date || '-'}`}
+                          </div>
+                        </div>
+                        <div className="font-mono tabular-nums font-black text-base text-emerald-600 dark:text-emerald-400 shrink-0">
+                          {formatEgp(inspectedCashout.cashoutAmount)}
+                        </div>
+                      </div>
+
+                      {hasBankProof && (
+                        <div className="pt-2.5 border-t border-emerald-200/70 dark:border-emerald-800/50 flex flex-wrap items-center justify-between gap-2">
+                          <div className="text-[11px] text-emerald-800 dark:text-emerald-200 min-w-0 space-y-0.5">
+                            {modalForensic?.bankMatchedFileName && (
+                              <div className="font-bold truncate" title={modalForensic.bankMatchedFileName}>
+                                الملف: {modalForensic.bankMatchedFileName}
+                                {modalForensic.bankMatchedPageNumber
+                                  ? ` (ص ${modalForensic.bankMatchedPageNumber})`
+                                  : ''}
+                              </div>
+                            )}
+                            {(modalForensic?.bankMatchedRef || modalConfirmed?.transactionId || modalForensic?.bankCreditorBank) && (
+                              <div className="text-[10px] font-mono tabular-nums text-emerald-700/90 dark:text-emerald-300/80 truncate">
+                                {modalForensic?.bankMatchedRef || modalConfirmed?.transactionId
+                                  ? `مرجع: ${modalForensic?.bankMatchedRef || modalConfirmed?.transactionId}`
+                                  : ''}
+                                {modalForensic?.bankCreditorBank
+                                  ? ` · ${modalForensic.bankCreditorBank}`
+                                  : ''}
+                              </div>
+                            )}
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              openBankAttachmentPreview({
+                                cashoutId: modalConfirmKey,
+                                forensic: modalForensic
+                              })
+                            }
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs transition cursor-pointer shrink-0"
+                          >
+                            <FileText className="w-3.5 h-3.5 shrink-0" />
+                            <span>عرض الفاتورة المرفقة</span>
+                          </button>
+                        </div>
                       )}
-                    </button>
-                  </div>
+                    </div>
+
+                    <div className="pt-3 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+                      <div className="text-[11px] text-slate-600 dark:text-slate-300">
+                        {isVerifiedBank ? (
+                          <span className="inline-flex items-center gap-1.5 font-bold text-emerald-700 dark:text-emerald-300">
+                            <CheckCircle2 className="w-4 h-4 shrink-0" />
+                            <span>
+                              تم التحقق تلقائياً من وصول المبلغ للبنك
+                              {modalConfirmed?.confirmedAt
+                                ? ` (${formatDateShort(modalConfirmed.confirmedAt)})`
+                                : ''}
+                              {modalConfirmed?.treasuryTxId ? ' · مرحّل للخزينة ✓' : ''}
+                            </span>
+                          </span>
+                        ) : modalForensic?.bankMatchStatus === 'bank_rejected_advice' ? (
+                          <span className="text-rose-600 dark:text-rose-400 font-bold">
+                            تحذير: إشعار البنك مرفوض لهذه الدفعة!
+                          </span>
+                        ) : modalForensic?.bankIbanMismatch ? (
+                          <span className="text-amber-700 dark:text-amber-300 font-bold">
+                            تحذير: رقم IBAN المستفيد في الإشعار لا يطابق المتجر.
+                          </span>
+                        ) : modalForensic?.bankMatchStatus === 'bank_missing_deposit' ? (
+                          <span className="text-rose-600 dark:text-rose-400 font-bold">
+                            لم يظهر هذا الإيداع في كشف البنك المرفوع — راجع التدقيق البنكي.
+                          </span>
+                        ) : (
+                          'بانتظار رفع إثبات البنك (PDF / كشف / صورة إيصال) للتحقق تلقائياً'
+                        )}
+                      </div>
+                      {!isVerifiedBank && (
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setInspectedCashout(null);
+                              setShowBankSmsModal(true);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-200 dark:border-indigo-800 bg-indigo-50/70 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 text-xs font-bold hover:bg-indigo-100 transition cursor-pointer"
+                          >
+                            <MessageSquare className="w-3.5 h-3.5 shrink-0" />
+                            <span>لصق رابط بوسطة / رسالة بنك</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => fileInputRef.current?.click()}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition cursor-pointer"
+                          >
+                            <Upload className="w-3.5 h-3.5 shrink-0" />
+                            <span>رفع إثبات البنك للفحص الآلي</span>
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  </>
                 );
               })()}
             </div>
@@ -9924,10 +13189,16 @@ export default function CodHunterWorkspace({
             (r.sheetGrossAmount === 0 && r.sheetNetPayout <= 0)
           );
         };
+        const getRowFormulaDelta = (r: SheetAuditRow) =>
+          Math.round((r.sheetNetPayout - (r.sheetGrossAmount - r.sheetFeesAmount)) * 100) / 100;
         const deliveredCount = allLinkedRows.filter(r => !isRowReturned(r)).length;
         const returnedCount = allLinkedRows.filter(r => isRowReturned(r)).length;
         const linkedStoreCount = allLinkedRows.filter(r => Boolean(r.matchedOrder)).length;
         const unlinkedStoreCount = allLinkedRows.length - linkedStoreCount;
+        const formulaMismatchRows = allLinkedRows.filter(r => Math.abs(getRowFormulaDelta(r)) >= 0.05);
+        const formulaMismatchTotal =
+          Math.round(formulaMismatchRows.reduce((s, r) => s + getRowFormulaDelta(r), 0) * 100) /
+          100;
 
         const q = cashoutOrdersSearch.trim().toLowerCase();
         const filteredRows = allLinkedRows.filter(r => {
@@ -9935,6 +13206,9 @@ export default function CodHunterWorkspace({
           if (cashoutOrdersFilter === 'returned' && !isRowReturned(r)) return false;
           if (cashoutOrdersFilter === 'linked_store' && !r.matchedOrder) return false;
           if (cashoutOrdersFilter === 'unlinked_store' && r.matchedOrder) return false;
+          if (cashoutOrdersFilter === 'formula_mismatch' && Math.abs(getRowFormulaDelta(r)) < 0.05) {
+            return false;
+          }
           if (!q) return true;
           return (
             r.trackingKey.toLowerCase().includes(q) ||
@@ -9959,6 +13233,35 @@ export default function CodHunterWorkspace({
         const linkedComps = compensationsByCashoutId.get(inspectedCashoutOrders.cashoutId) || [];
         const linkedAdjItems = inspectedCashoutOrders.linkedAdjustmentItems || [];
         const bankMatched = Math.abs(inspectedCashoutOrders.bankVariance) < 0.05;
+
+        const compAdjItems = linkedAdjItems.filter(i => i.kind === 'compensation');
+        const packingAdjItems = linkedAdjItems.filter(i => i.kind === 'packing');
+        const pickupAdjItems = linkedAdjItems.filter(i => i.kind === 'pickup');
+        const compsSheetTotal =
+          Math.round(linkedComps.reduce((s, c) => s + (Number(c.compensationAmount) || 0), 0) * 100) /
+          100;
+        const compensationsDisplayTotal =
+          inspectedCashoutOrders.linkedCompensationsTotal !== 0
+            ? inspectedCashoutOrders.linkedCompensationsTotal
+            : linkedComps.length > 0
+            ? compsSheetTotal
+            : 0;
+        const compensationsCount =
+          compAdjItems.length > 0 ? compAdjItems.length : linkedComps.length;
+        const packingDisplayTotal = inspectedCashoutOrders.linkedPackingTotal;
+        const pickupDisplayTotal = inspectedCashoutOrders.linkedPickupTotal;
+        const otherAdjustmentsTotal =
+          Math.round(
+            (inspectedCashoutOrders.linkedAdjustmentsTotal -
+              inspectedCashoutOrders.linkedCompensationsTotal -
+              packingDisplayTotal -
+              pickupDisplayTotal) *
+              100
+          ) / 100;
+        const uncategorizedAdjRemainder =
+          inspectedCashoutOrders.linkedCompensationsTotal === 0 && linkedComps.length > 0
+            ? Math.round((otherAdjustmentsTotal - compsSheetTotal) * 100) / 100
+            : otherAdjustmentsTotal;
 
         return (
           <div
@@ -10000,10 +13303,47 @@ export default function CodHunterWorkspace({
                         · فرق بنكي {formatEgp(inspectedCashoutOrders.bankVariance)}
                       </span>
                     )}
+                    {(() => {
+                      const ordersModalConfirm = bankConfirmedCashouts[inspectedCashoutOrders.cashoutId];
+                      if (!ordersModalConfirm) return null;
+                      return (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                          <CheckCircle2 className="w-3 h-3" />
+                          <span>وصل البنك ✓</span>
+                          {ordersModalConfirm.treasuryTxId && <span>· خزينة ✓</span>}
+                        </span>
+                      );
+                    })()}
                   </div>
                 </div>
 
                 <div className="flex items-center gap-2">
+                  {(() => {
+                    const ordersForensic = auditResult.cashoutForensicSummary.cashoutAudits.find(
+                      a => a.cashoutId === inspectedCashoutOrders.cashoutId
+                    );
+                    const hasAttachedProof = Boolean(
+                      bankConfirmedCashouts[inspectedCashoutOrders.cashoutId] ||
+                        ordersForensic?.bankMatchedFileName ||
+                        ordersForensic?.bankMatchedRef
+                    );
+                    if (!hasAttachedProof) return null;
+                    return (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openBankAttachmentPreview({
+                            cashoutId: inspectedCashoutOrders.cashoutId,
+                            forensic: ordersForensic
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold transition-colors cursor-pointer"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        <span>الفاتورة المرفقة</span>
+                      </button>
+                    );
+                  })()}
                   <button
                     type="button"
                     onClick={() => {
@@ -10027,7 +13367,7 @@ export default function CodHunterWorkspace({
               </div>
 
               {/* Mini KPI Strip */}
-              <div className="px-5 py-3 bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800 grid grid-cols-2 lg:grid-cols-4 gap-2.5 text-xs shrink-0">
+              <div className="px-5 py-3 bg-slate-50/70 dark:bg-slate-800/40 border-b border-slate-100 dark:border-slate-800 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 text-xs shrink-0">
                 <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800">
                   <div className="text-[11px] text-slate-500">الأوردرات المرتبطة</div>
                   <div className="font-mono tabular-nums font-black text-slate-900 dark:text-white text-sm mt-0.5">
@@ -10056,23 +13396,69 @@ export default function CodHunterWorkspace({
                   </div>
                 </div>
                 <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800">
-                  <div className="text-[11px] text-slate-500">التعويضات / التغليف / البيك أب</div>
+                  <div className="text-[11px] text-slate-500">التعويضات</div>
                   <div
                     className={`font-mono tabular-nums font-black text-sm mt-0.5 ${
-                      inspectedCashoutOrders.linkedAdjustmentsTotal < 0
+                      compensationsDisplayTotal > 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : compensationsDisplayTotal < 0
                         ? 'text-rose-600 dark:text-rose-400'
-                        : inspectedCashoutOrders.linkedAdjustmentsTotal > 0
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {compensationsDisplayTotal > 0 ? '+' : ''}
+                    {formatEgp(compensationsDisplayTotal)}
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5 truncate font-mono tabular-nums">
+                    {compensationsCount > 0
+                      ? `${compensationsCount} تعويض مرتبط`
+                      : Math.abs(uncategorizedAdjRemainder) >= 0.05
+                      ? `تسويات أخرى: ${uncategorizedAdjRemainder > 0 ? '+' : ''}${formatEgp(uncategorizedAdjRemainder)}`
+                      : 'لا توجد تعويضات'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">التغليف</div>
+                  <div
+                    className={`font-mono tabular-nums font-black text-sm mt-0.5 ${
+                      packingDisplayTotal < 0
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : packingDisplayTotal > 0
                         ? 'text-emerald-600 dark:text-emerald-400'
                         : 'text-slate-400'
                     }`}
                   >
-                    {inspectedCashoutOrders.linkedAdjustmentsTotal > 0 ? '+' : ''}
-                    {formatEgp(inspectedCashoutOrders.linkedAdjustmentsTotal)}
+                    {packingDisplayTotal > 0 ? '+' : ''}
+                    {formatEgp(packingDisplayTotal)}
                   </div>
-                  <div className="text-[10px] text-slate-500 mt-0.5 truncate">
-                    {linkedComps.length + linkedAdjItems.length > 0
-                      ? `${linkedComps.length + linkedAdjItems.length} حركة تسوية مرتبطة`
-                      : 'لا توجد تسويات إضافية'}
+                  <div className="text-[10px] text-slate-500 mt-0.5 truncate font-mono tabular-nums">
+                    {packingAdjItems.length > 0
+                      ? `${packingAdjItems.length} حركة تغليف مرتبطة`
+                      : packingDisplayTotal !== 0
+                      ? 'مقابل خامات تغليف'
+                      : 'لا توجد رسوم تغليف'}
+                  </div>
+                </div>
+                <div className="p-2.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200/70 dark:border-slate-800">
+                  <div className="text-[11px] text-slate-500">البيك أب</div>
+                  <div
+                    className={`font-mono tabular-nums font-black text-sm mt-0.5 ${
+                      pickupDisplayTotal < 0
+                        ? 'text-rose-600 dark:text-rose-400'
+                        : pickupDisplayTotal > 0
+                        ? 'text-emerald-600 dark:text-emerald-400'
+                        : 'text-slate-400'
+                    }`}
+                  >
+                    {pickupDisplayTotal > 0 ? '+' : ''}
+                    {formatEgp(pickupDisplayTotal)}
+                  </div>
+                  <div className="text-[10px] text-slate-500 mt-0.5 truncate font-mono tabular-nums">
+                    {pickupAdjItems.length > 0
+                      ? `${pickupAdjItems.length} حركة بيك أب مرتبطة`
+                      : pickupDisplayTotal !== 0
+                      ? 'مقابل رسوم استلام'
+                      : 'لا توجد رسوم بيك أب'}
                   </div>
                 </div>
               </div>
@@ -10099,6 +13485,14 @@ export default function CodHunterWorkspace({
                         { id: 'linked_store', label: `بالمتجر (${linkedStoreCount})` },
                         ...(unlinkedStoreCount > 0
                           ? [{ id: 'unlinked_store' as const, label: `غير مربوط (${unlinkedStoreCount})` }]
+                          : []),
+                        ...(formulaMismatchRows.length > 0
+                          ? [
+                              {
+                                id: 'formula_mismatch' as const,
+                                label: `فروق معادلة (${formulaMismatchRows.length})`
+                              }
+                            ]
                           : [])
                       ] as const
                     ).map(tab => (
@@ -10108,7 +13502,15 @@ export default function CodHunterWorkspace({
                         onClick={() => setCashoutOrdersFilter(tab.id)}
                         className={`px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer ${
                           cashoutOrdersFilter === tab.id
-                            ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                            ? tab.id === 'formula_mismatch'
+                              ? formulaMismatchTotal < 0
+                                ? 'bg-rose-600 text-white'
+                                : 'bg-amber-600 text-white'
+                              : 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
+                            : tab.id === 'formula_mismatch'
+                            ? formulaMismatchTotal < 0
+                              ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 hover:bg-rose-100'
+                              : 'bg-amber-50 dark:bg-amber-950/50 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800 hover:bg-amber-100'
                             : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
                         }`}
                       >
@@ -10116,6 +13518,47 @@ export default function CodHunterWorkspace({
                       </button>
                     ))}
                   </div>
+                </div>
+              )}
+
+              {/* Row-Level Carrier Formula Discrepancy Alert */}
+              {formulaMismatchRows.length > 0 && (
+                <div
+                  className={`px-5 py-2 border-b text-[11px] flex flex-wrap items-center justify-between gap-2 shrink-0 ${
+                    formulaMismatchTotal < 0
+                      ? 'bg-rose-50/90 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900 text-rose-800 dark:text-rose-200'
+                      : 'bg-amber-50/90 dark:bg-amber-950/30 border-amber-200 dark:border-amber-900 text-amber-900 dark:text-amber-200'
+                  }`}
+                >
+                  <div className="flex items-center gap-2 font-bold">
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>
+                      {formulaMismatchTotal < 0
+                        ? `عجز حسابي في شيت شركة الشحن: ${formulaMismatchRows.length} بوليصة صافيها أقل من (COD − المصاريف) بـ ${formatEgp(
+                            formulaMismatchTotal
+                          )} — راجعها للمطالبة.`
+                        : `فرق معادلة في شيت شركة الشحن: ${formulaMismatchRows.length} بوليصة صافيها أعلى من (COD − المصاريف) بـ +${formatEgp(
+                            formulaMismatchTotal
+                          )} (راجع البوليصة للتأكد هل هو تحصيل فتح طرد/تسليم جزئي أم خطأ في عمود الـ COD).`}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setCashoutOrdersFilter(prev =>
+                        prev === 'formula_mismatch' ? 'all' : 'formula_mismatch'
+                      )
+                    }
+                    className={`px-2.5 py-1 rounded-lg font-bold text-[10.5px] cursor-pointer transition-colors ${
+                      formulaMismatchTotal < 0
+                        ? 'bg-rose-600 hover:bg-rose-700 text-white'
+                        : 'bg-amber-600 hover:bg-amber-700 text-white'
+                    }`}
+                  >
+                    {cashoutOrdersFilter === 'formula_mismatch'
+                      ? 'عرض كل البوالص'
+                      : `عرض ${formulaMismatchRows.length} بوليصة مسببة للفرق`}
+                  </button>
                 </div>
               )}
 
@@ -10184,10 +13627,18 @@ export default function CodHunterWorkspace({
                         const orderNum = row.matchedOrder?.orderNumber || row.businessRefKey;
                         const custName = row.matchedOrder?.customerName || row.customerName || '-';
                         const custPhone = row.matchedOrder?.customerPhone || row.phoneRaw || '';
+                        const rowFormulaDelta = getRowFormulaDelta(row);
+                        const hasFormulaMismatch = Math.abs(rowFormulaDelta) >= 0.05;
                         return (
                           <tr
                             key={row.id}
-                            className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                            className={`transition-colors ${
+                              hasFormulaMismatch
+                                ? rowFormulaDelta < 0
+                                  ? 'bg-rose-50/60 dark:bg-rose-950/25 hover:bg-rose-50 dark:hover:bg-rose-950/40'
+                                  : 'bg-amber-50/50 dark:bg-amber-950/20 hover:bg-amber-50 dark:hover:bg-amber-950/35'
+                                : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                            }`}
                           >
                             <td className="py-2.5 px-3 font-mono tabular-nums text-slate-400">
                               {idx + 1}
@@ -10268,7 +13719,23 @@ export default function CodHunterWorkspace({
                                   : 'text-emerald-600 dark:text-emerald-400'
                               }`}
                             >
-                              {formatEgp(row.sheetNetPayout)}
+                              <div>{formatEgp(row.sheetNetPayout)}</div>
+                              {hasFormulaMismatch && (
+                                <div
+                                  className={`text-[9.5px] font-bold mt-0.5 ${
+                                    rowFormulaDelta < 0
+                                      ? 'text-rose-600 dark:text-rose-400'
+                                      : 'text-amber-700 dark:text-amber-400'
+                                  }`}
+                                  title={`الحساب النظري (COD - المصاريف) = ${formatEgp(
+                                    Math.round((row.sheetGrossAmount - row.sheetFeesAmount) * 100) /
+                                      100
+                                  )} بينما الصافي المسجل بالشيت = ${formatEgp(row.sheetNetPayout)}`}
+                                >
+                                  {rowFormulaDelta < 0 ? 'عجز معادلة: ' : 'فرق معادلة: +'}
+                                  {formatEgp(rowFormulaDelta)}
+                                </div>
+                              )}
                             </td>
                             <td className="py-2.5 px-3 text-center whitespace-nowrap">
                               <div className="inline-flex items-center gap-1.5">
@@ -10589,136 +14056,110 @@ export default function CodHunterWorkspace({
           ? 'bosta_credits'
           : 'matched';
 
+        const dossier360 = buildOrder360Dossier({
+          order: matchedOrder,
+          sheetRow,
+          trackingKey: code,
+          auditResult,
+          bankConfirmedCashouts,
+          claims: claimTickets,
+          treasury: { accounts: treasuryAccounts, transactions: treasuryTransactions },
+          treasuryAccounts,
+          wallet: storeWallet,
+          settings: settingsWithLivePlatformTreasury
+        });
+
         return (
           <div
-            className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4"
+            className="fixed inset-0 z-[60] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
             onClick={() => setInspectedQuickRef(null)}
           >
             <div
-              className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-xl w-full p-5 space-y-4 shadow-xl"
+              className="bg-white dark:bg-slate-950 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-4xl w-full max-h-[90vh] flex flex-col shadow-2xl overflow-hidden"
+              dir="rtl"
               onClick={e => e.stopPropagation()}
             >
-              <div className="flex items-start justify-between gap-3 border-b border-slate-100 dark:border-slate-800 pb-3">
-                <div>
+              <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex items-start justify-between gap-3 shrink-0">
+                <div className="min-w-0">
                   <div className="text-[11px] font-bold text-emerald-600 dark:text-emerald-400">
-                    بطاقة فحص البوليصة السريعة
+                    ملف عمليات الأوردر والبوليصة الموحّد (360°)
                   </div>
-                  <h3 className="text-base font-black text-slate-900 dark:text-white font-mono tabular-nums mt-0.5">
-                    بوليصة {code}
+                  <h3 className="text-base font-black text-slate-900 dark:text-white font-mono tabular-nums mt-0.5 flex flex-wrap items-center gap-2">
+                    <span>بوليصة {dossier360.waybillNumber || code}</span>
+                    {(matchedOrder?.orderNumber || sheetRow?.businessRefKey) && (
+                      <>
+                        <span className="text-slate-300 dark:text-slate-700 font-sans">·</span>
+                        <span className="text-indigo-700 dark:text-indigo-300">
+                          أوردر #{matchedOrder?.orderNumber || sheetRow?.businessRefKey}
+                        </span>
+                      </>
+                    )}
                   </h3>
-                  {(matchedOrder?.orderNumber || sheetRow?.businessRefKey) && (
-                    <div className="text-xs text-slate-500 mt-0.5 font-mono tabular-nums">
-                      رقم الأوردر: {matchedOrder?.orderNumber || sheetRow?.businessRefKey}
-                      {sheetRow?.brandName ? ` · ${sheetRow.brandName}` : ''}
-                    </div>
-                  )}
+                  <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 flex flex-wrap items-center gap-x-2">
+                    <span className="font-semibold text-slate-700 dark:text-slate-200">
+                      {dossier360.customerName}
+                    </span>
+                    {dossier360.customerPhone && (
+                      <>
+                        <span>·</span>
+                        <span className="font-mono tabular-nums">{dossier360.customerPhone}</span>
+                      </>
+                    )}
+                    {sheetRow?.brandName && (
+                      <>
+                        <span>·</span>
+                        <span>{sheetRow.brandName}</span>
+                      </>
+                    )}
+                  </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setInspectedQuickRef(null)}
-                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer shrink-0"
                 >
                   <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <div className="grid grid-cols-2 sm:grid-cols-3 gap-2.5 text-xs">
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
-                  <div className="text-[11px] text-slate-500">العميل</div>
-                  <div className="font-bold text-slate-900 dark:text-white mt-0.5 truncate">
-                    {matchedOrder?.customerName ||
-                      compEntry?.customerName ||
-                      sheetRow?.customerName ||
-                      '-'}
-                  </div>
-                  {(matchedOrder?.customerPhone || sheetRow?.phoneRaw) && (
-                    <div className="text-[10px] font-mono text-slate-400 mt-0.5">
-                      {matchedOrder?.customerPhone || sheetRow?.phoneRaw}
-                    </div>
-                  )}
-                </div>
+              <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+                <OrderOperationsTimelineView
+                  dossier={dossier360}
+                  onPreviewBankProof={
+                    dossier360.cashoutId || dossier360.forensicCashout
+                      ? () =>
+                          openBankAttachmentPreview({
+                            cashoutId: dossier360.cashoutId || undefined,
+                            forensic: dossier360.forensicCashout || undefined
+                          })
+                      : undefined
+                  }
+                  onInspectCashout={cid => {
+                    setInspectedQuickRef(null);
+                    const foundCashout = (auditResult.transactionsSummary?.entries || []).find(
+                      e => e.cashoutId.trim().toUpperCase() === cid.trim().toUpperCase()
+                    );
+                    if (foundCashout) {
+                      openCashoutOrdersModal(foundCashout);
+                    } else {
+                      jumpToAuditTab('transactions_ledger', { search: cid });
+                    }
+                  }}
+                  onLinkToSuggestedOrder={
+                    sheetRow && !matchedOrder && sheetRow.suggestedOrderMatch
+                      ? () => handleBatchLinkSuggestedOrders([sheetRow])
+                      : undefined
+                  }
+                />
 
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
-                  <div className="text-[11px] text-slate-500">الحالة بالشيت</div>
-                  <div className="font-bold text-slate-900 dark:text-white mt-0.5">
-                    {sheetRow?.moneyStatusLabel ||
-                      compEntry?.orderStatusLabel ||
-                      sheetRow?.sheetStatus ||
-                      'مسجّلة بالشيت'}
+                {!sheetRow && !compEntry && !creditEntry && !matchedOrder && (
+                  <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/50 text-xs text-amber-800 dark:text-amber-200">
+                    هذه البوليصة غير موجودة في شيتات الدورات المرفوعة حالياً — يمكنك البحث عنها في الجدول أو رفع شيت Deliveries_Export / Cash Cycles الخاص بفترتها.
                   </div>
-                  <div className="text-[10px] font-mono text-indigo-600 dark:text-indigo-400 mt-0.5">
-                    {sheetRow?.sheetCashoutId ||
-                      compEntry?.cashoutId ||
-                      inspectedQuickRef.cashoutId ||
-                      'بلا كود دفعة'}
-                  </div>
-                </div>
-
-                <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-800/60">
-                  <div className="text-[11px] text-slate-500">
-                    {compEntry ? 'قيمة التعويض' : 'صافي البوليصة'}
-                  </div>
-                  <div className="font-mono tabular-nums font-black text-emerald-600 dark:text-emerald-400 text-sm mt-0.5">
-                    {compEntry
-                      ? `+${formatEgp(compEntry.compensationAmount)}`
-                      : sheetRow
-                      ? formatEgp(sheetRow.sheetNetPayout)
-                      : creditEntry
-                      ? formatEgp(creditEntry.amount)
-                      : '-'}
-                  </div>
-                </div>
+                )}
               </div>
 
-              {sheetRow && (
-                <div className="p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 text-xs space-y-1.5">
-                  <div className="grid grid-cols-3 gap-2 font-mono tabular-nums">
-                    <div>
-                      <span className="text-[10px] text-slate-400 block font-sans">تحصيل COD</span>
-                      <span className="font-bold text-slate-900 dark:text-white">
-                        {formatEgp(sheetRow.sheetGrossAmount)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] text-slate-400 block font-sans">مصاريف الشحن</span>
-                      <span className="font-bold text-rose-600 dark:text-rose-400">
-                        -{formatEgp(sheetRow.sheetFeesAmount)}
-                      </span>
-                    </div>
-                    <div>
-                      <span className="text-[10px] text-slate-400 block font-sans">الصافي (Net)</span>
-                      <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                        {formatEgp(sheetRow.sheetNetPayout)}
-                      </span>
-                    </div>
-                  </div>
-                  {sheetRow.reasonSummary && (
-                    <div className="pt-1.5 border-t border-slate-100 dark:border-slate-800 text-slate-600 dark:text-slate-300">
-                      {sheetRow.reasonSummary}
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {compEntry && (
-                <div className="p-3 rounded-xl bg-emerald-50/60 dark:bg-emerald-950/25 border border-emerald-200/80 dark:border-emerald-900/50 text-xs space-y-1">
-                  <div className="font-bold text-emerald-800 dark:text-emerald-200">
-                    تفاصيل التعويض ({compEntry.compensationDate || '-'})
-                  </div>
-                  <div className="text-slate-700 dark:text-slate-300">
-                    {compEntry.packageDescription || compEntry.orderStatusLabel || compEntry.orderType || 'تعويض معتمد من بوسطة'}
-                    {compEntry.compensationId ? ` · كود التعويض: ${compEntry.compensationId}` : ''}
-                  </div>
-                </div>
-              )}
-
-              {!sheetRow && !compEntry && !creditEntry && !matchedOrder && (
-                <div className="p-3 rounded-xl bg-amber-50/70 dark:bg-amber-950/25 border border-amber-200 dark:border-amber-900/50 text-xs text-amber-800 dark:text-amber-200">
-                  هذه البوليصة غير موجودة في شيتات الدورات المرفوعة حالياً — يمكنك البحث عنها في الجدول أو رفع شيت Deliveries_Export / Cash Cycles الخاص بفترتها.
-                </div>
-              )}
-
-              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <div className="px-5 py-3 border-t border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-900 flex flex-wrap items-center justify-end gap-2 shrink-0">
                 {sheetRow && matchedOrder && onUpdateOrderFromSheet && (
                   <button
                     type="button"
@@ -10927,6 +14368,111 @@ export default function CodHunterWorkspace({
           }
         />
       )}
+
+      {showBarcodeReturnModal && (
+        <CodBarcodeReturnModal
+          isOpen={showBarcodeReturnModal}
+          onClose={() => setShowBarcodeReturnModal(false)}
+          auditResult={auditResult}
+          scannedReturnAwbs={scannedReturnAwbs}
+          currentUserName={currentUserName}
+          onSaveScannedAwbs={next => setScannedReturnAwbs(next)}
+          onConfirmHealReturns={
+            onBulkSyncSheetStatuses
+              ? items => {
+                  onBulkSyncSheetStatuses(items);
+                  appendAuditLog(
+                    'استلام وجرد مرتجع بالباركود',
+                    `تم جرد ورد مخزون ${items.length} طرد مرتجع إلى المتجر`
+                  );
+                }
+              : undefined
+          }
+          onNotify={notify}
+        />
+      )}
+
+      {/* Paste Bank SMS / Email Alert Modal */}
+      {showBankSmsModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4"
+          onClick={() => !isParsingBankSms && setShowBankSmsModal(false)}
+        >
+          <div
+            className="bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 max-w-lg w-full p-5 shadow-xl space-y-4"
+            dir="rtl"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 border border-indigo-200 dark:border-indigo-800 flex items-center justify-center shrink-0">
+                  <MessageSquare className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-slate-900 dark:text-white">
+                    لصق رابط إثبات بوسطة (PDF) أو رسالة البنك / إنستاباي
+                  </h3>
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                    الصق رابط إثبات التحويل المباشر من بوسطة (أو أكثر من رابط) وسيسحب النظام ملف الـ PDF ويحفظه للمعاينة ويطابق الدفعة تلقائياً — أو الصق نص رسالة SMS/إيميل البنك.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isParsingBankSms}
+                onClick={() => setShowBankSmsModal(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div>
+              <label className="block text-[11px] font-bold text-slate-600 dark:text-slate-300 mb-1.5">
+                رابط إثبات بوسطة (PDF) أو نص رسالة البنك / الإيميل
+              </label>
+              <textarea
+                rows={5}
+                value={bankSmsInput}
+                onChange={e => setBankSmsInput(e.target.value)}
+                placeholder={`مثال رابط بوسطة:\nhttps://storage.googleapis.com/businesses_cashout_ach_production/...\n\nأو نص رسالة بنك:\nتم إضافة مبلغ 102,698.22 جم لحسابكم من BOSTA بتاريخ 23/11/2026`}
+                className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 p-3 text-xs text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/30 font-sans leading-relaxed"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={isParsingBankSms}
+                onClick={() => setShowBankSmsModal(false)}
+                className="px-3.5 py-2 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                disabled={isParsingBankSms || !bankSmsInput.trim()}
+                onClick={handleParseBankSmsSubmit}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold disabled:opacity-45 cursor-pointer"
+              >
+                {isParsingBankSms ? (
+                  <span className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                <span>{isParsingBankSms ? 'جاري التحليل...' : 'تحليل ومطابقة الإيداع تلقائياً'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Attached Bank Receipt / PDF Invoice Preview Modal */}
+      <BankReceiptPreviewModal
+        data={previewedBankProof}
+        onClose={() => setPreviewedBankProof(null)}
+        onReuploadAttachment={() => fileInputRef.current?.click()}
+      />
     </div>
   );
 }

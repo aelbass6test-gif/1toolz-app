@@ -8,12 +8,13 @@ import { createServer } from "http";
 import path from "path";
 import { createServer as createViteServer } from "vite";
 import fs from "fs";
-import { GoogleGenAI, ThinkingLevel } from "@google/genai";
+import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { getServerD1Database } from "./server/cfDatabaseAdapter";
 import type { D1LikeDatabase } from "./cloudflare-worker/src/d1Types";
 import { handleAuthRequest, hashPasswordPbkdf2 } from "./cloudflare-worker/src/auth";
 import { handleDbRequest, getStoreDataFromD1, saveStoreDataToD1 } from "./cloudflare-worker/src/dbApi";
 import { handleNativeWhatsAppWebhook } from "./cloudflare-worker/src/whatsappWebhook";
+import { handleOmnichannelAutoApi, handleOmnichannelMetaWebhook, processWhatsAppAutoReply } from "./cloudflare-worker/src/omnichannelAuto";
 import { registerServerStoreDataAdapter } from "./services/orderQuotaLedgerService";
 
 import { trimTrailingSlash } from "hono/trailing-slash";
@@ -766,6 +767,25 @@ async function startServer() {
       return proxied;
     }
     return handleDbRequest(c.req.raw, process.env as any, cfD1, cfJson);
+  });
+
+  // --- OMNICHANNEL AUTO-REPLY (IG · FB · WA) & META WEBHOOKS ---
+  app.all("/api/omnichannel-auto/*", async (c) => {
+    const proxied = await proxyRequestToCfWorker(c.req.raw);
+    if (proxied && proxied.status !== 404) {
+      return proxied;
+    }
+    return handleOmnichannelAutoApi(c.req.raw, process.env as any, cfD1, cfJson);
+  });
+
+  app.all("/api/webhook/instagram", async (c) => {
+    return handleOmnichannelMetaWebhook(c.req.raw, process.env as any, cfD1, cfJson);
+  });
+  app.all("/api/webhook/facebook", async (c) => {
+    return handleOmnichannelMetaWebhook(c.req.raw, process.env as any, cfD1, cfJson);
+  });
+  app.all("/api/webhook/meta", async (c) => {
+    return handleOmnichannelMetaWebhook(c.req.raw, process.env as any, cfD1, cfJson);
   });
 
   // --- MEDIA UPLOAD & DELETE PROXY (Cloudflare R2 / api.abdomedi.com) ---
@@ -6936,50 +6956,58 @@ async function startServer() {
   app.post("/api/whatsapp/sync-messages", handleSyncMessagesRoute);
   app.get("/api/whatsapp/sync-messages", handleSyncMessagesRoute);
 
-  // Background Auto-Sync Worker for WhatsApp replies (every 15 seconds)
+  // Background Auto-Sync Worker for WhatsApp replies (adaptive 60s when active, 5m when idle)
+  let nextWaSyncAllowedAt = 0;
   setInterval(async () => {
+    if (Date.now() < nextWaSyncAllowedAt) return;
     try {
-      const storesRes = await cfD1.prepare("SELECT settings_json FROM stores_data").all<any>();
+      const storesRes = await cfD1
+        .prepare("SELECT settings_json FROM stores_data WHERE settings_json LIKE '%ultramsg%'")
+        .all<any>();
       let config: any = null;
       for (const sRow of storesRes.results || []) {
         let sSettings: any = {};
         try { sSettings = JSON.parse(sRow.settings_json || "{}"); } catch {}
-        if (sSettings?.whatsappConfig?.isActive) {
+        if (sSettings?.whatsappConfig?.isActive && (sSettings.whatsappConfig.providerType === 'ultramsg' || sSettings.whatsappConfig.instanceId)) {
           config = sSettings.whatsappConfig;
           break;
         }
       }
 
-      if (config && (config.providerType === 'ultramsg' || config.instanceId)) {
-        const instanceId = (config.instanceId || '').replace(/\s+/g, '');
-        const token = (config.token || '').trim();
-        if (instanceId && token) {
-          const url = `https://api.ultramsg.com/${instanceId}/messages?token=${token}&page=1&limit=30&status=received`;
-          const res = await fetch(url).catch(() => null);
-          if (res && res.ok) {
-            const data: any = await res.json().catch(() => null);
-            const messages = Array.isArray(data) ? data : (data?.messages || []);
-            for (const msg of messages) {
-              const fromMe = msg.fromMe === true || msg.fromMe === "true" || msg.fromMe === 1;
-              if (!fromMe) {
-                const phone = msg.from || msg.phone || "";
-                const text = msg.body || msg.text || "";
-                const msgId = msg.id || `${phone}_${msg.time || text}`;
-                if (phone && text) {
-                  await processCustomerWhatsAppAction({
-                    phone,
-                    text,
-                    source: "bg-worker",
-                    messageId: msgId
-                  });
-                }
+      if (!config) {
+        // No active UltraMsg store configured — back off for 5 minutes before checking again
+        nextWaSyncAllowedAt = Date.now() + 5 * 60 * 1000;
+        return;
+      }
+
+      const instanceId = (config.instanceId || '').replace(/\s+/g, '');
+      const token = (config.token || '').trim();
+      if (instanceId && token) {
+        const url = `https://api.ultramsg.com/${instanceId}/messages?token=${token}&page=1&limit=30&status=received`;
+        const res = await fetch(url).catch(() => null);
+        if (res && res.ok) {
+          const data: any = await res.json().catch(() => null);
+          const messages = Array.isArray(data) ? data : (data?.messages || []);
+          for (const msg of messages) {
+            const fromMe = msg.fromMe === true || msg.fromMe === "true" || msg.fromMe === 1;
+            if (!fromMe) {
+              const phone = msg.from || msg.phone || "";
+              const text = msg.body || msg.text || "";
+              const msgId = msg.id || `${phone}_${msg.time || text}`;
+              if (phone && text) {
+                await processCustomerWhatsAppAction({
+                  phone,
+                  text,
+                  source: "bg-worker",
+                  messageId: msgId
+                });
               }
             }
           }
         }
       }
     } catch (_) {}
-  }, 15000);
+  }, 60000);
 
   // Interactive Webhook Simulator Endpoint
   app.post("/api/whatsapp/simulate-callback", async (c) => {
@@ -7270,6 +7298,38 @@ async function startServer() {
         messageId,
         referral
       });
+
+      const actionHandled = Boolean((result as any)?.orderId || (result as any)?.action || (result as any)?.updatedStatus);
+      if (!actionHandled) {
+        const storesAll = await cfD1.prepare("SELECT id, settings_json FROM stores_data LIMIT 10").all<any>().catch(() => ({ results: [] }));
+        const phoneIdHint = body.entry?.[0]?.changes?.[0]?.value?.metadata?.phone_number_id || "";
+        let targetStoreRow = (storesAll.results || []).find((st: any) => {
+          try {
+            const s = JSON.parse(st.settings_json || "{}");
+            return phoneIdHint && (s?.metaWhatsAppConfig?.phoneNumberId === phoneIdHint || s?.whatsappConfig?.phoneNumberId === phoneIdHint);
+          } catch {
+            return false;
+          }
+        });
+        if (!targetStoreRow) {
+          targetStoreRow = (storesAll.results || []).find((st: any) => {
+            try {
+              const s = JSON.parse(st.settings_json || "{}");
+              return Boolean(s?.omnichannelAutoReplyConfig?.enabled && s?.omnichannelAutoReplyConfig?.whatsapp?.enabled);
+            } catch {
+              return false;
+            }
+          });
+        }
+        if (targetStoreRow?.id) {
+          await processWhatsAppAutoReply(cfD1, process.env as any, targetStoreRow.id, {
+            senderPhone: phone,
+            customerName: contactName || phone,
+            messageId: messageId || `wa_${Date.now()}`,
+            textBody: buttonText
+          }).catch(() => {});
+        }
+      }
 
       return c.json(result);
     } catch (err: any) {
@@ -7623,6 +7683,203 @@ async function startServer() {
     } catch (error: any) {
       console.error("[GEMINI-DESC-ERROR]", error);
       return c.json({ success: false, error: error.message });
+    }
+  });
+
+  // Gemini OCR & Structured Parser for Bank Receipts, InstaPay Screenshots, Scanned PDFs, and Bank SMS/Emails
+  app.post("/api/ai/parse-bank-receipt", async (c) => {
+    try {
+      const body = await c.req.json();
+      const base64Data = typeof body?.base64Data === "string" ? body.base64Data.trim() : "";
+      const mimeType = typeof body?.mimeType === "string" && body.mimeType.trim() ? body.mimeType.trim() : "image/jpeg";
+      const rawText = typeof body?.rawText === "string" ? body.rawText.trim() : "";
+      const fileName = typeof body?.fileName === "string" ? body.fileName.trim() : "";
+
+      if (!base64Data && !rawText) {
+        return c.json({ success: false, error: "يجب إرسال صورة الإيصال أو نص إشعار البنك." }, 400);
+      }
+
+      const instruction = `You are a financial bank transfer & Egyptian banking receipt parser (CIB, NBE/الأهلي, Banque Misr/بنك مصر, QNB, AAIB, InstaPay/إنستاباي, EG-ACH Transfer Advice, Bosta CODs).
+Extract ALL incoming bank deposit / transfer credit transactions from the provided ${base64Data ? "image" : "text"}.
+Rules:
+1. Return ONLY verified monetary deposits/transfers (ignore bank fees unless part of net transferred amount; report the actual amount deposited or transferred in EGP).
+2. Convert dates to YYYY-MM-DD format when possible (Egyptian receipts often use DD/MM/YYYY or DD-MM-YYYY).
+3. If the description/remittance mentions Bosta CODs or a 5-9 digit cashout code (e.g. "Bosta CODs 23-11-26 224003" -> cashoutId: "224003"), extract cashoutId cleanly.
+4. Detect transfer status: "Accepted" (if completed/successful/accepted/تم التحويل/تم الإيداع), "Rejected" (if failed/rejected/مرفوض), or "Pending".
+5. Extract IBAN if visible (creditor/beneficiary IBAN) and bank reference / Transaction ID / IPN reference.`;
+
+      const contents = base64Data
+        ? {
+            parts: [
+              {
+                inlineData: {
+                  mimeType,
+                  data: base64Data.replace(/^data:[^;]+;base64,/, "")
+                }
+              },
+              {
+                text: `${instruction}${fileName ? `\nFilename: ${fileName}` : ""}`
+              }
+            ]
+          }
+        : `${instruction}\n\nBank SMS / Email Text:\n${rawText}`;
+
+      const response = await generateContentWithRobustRetry({
+        model: "gemini-4-hydrogen",
+        contents,
+        config: {
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.ARRAY,
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                amount: { type: Type.NUMBER, description: "Transferred or deposited amount in EGP" },
+                date: { type: Type.STRING, description: "ISO YYYY-MM-DD date if visible, else empty string" },
+                reference: { type: Type.STRING, description: "Transaction ID, bank reference, or InstaPay ref" },
+                cashoutId: { type: Type.STRING, description: "Shipping carrier cashout code (e.g. 224003) if present" },
+                senderName: { type: Type.STRING, description: "Debtor / sender name (e.g. Bosta, InstaPay sender)" },
+                receiverBank: { type: Type.STRING, description: "Creditor / beneficiary bank name" },
+                receiverIban: { type: Type.STRING, description: "Beneficiary IBAN or masked account number" },
+                status: { type: Type.STRING, description: "Accepted, Rejected, or Pending" },
+                description: { type: Type.STRING, description: "Remittance info or concise transfer description" }
+              },
+              required: ["amount", "status"]
+            }
+          }
+        }
+      });
+
+      const rawJson = (response.text ?? "[]").trim();
+      let items: any[] = [];
+      try {
+        const parsed = JSON.parse(rawJson);
+        items = Array.isArray(parsed) ? parsed : [];
+      } catch {
+        items = [];
+      }
+
+      return c.json({
+        success: true,
+        items: items.filter((it) => Number(it?.amount) > 0 || String(it?.status || "").toLowerCase().includes("reject"))
+      });
+    } catch (error: any) {
+      console.error("[AI-BANK-RECEIPT-ERROR]", error);
+      return c.json(
+        {
+          success: false,
+          error: error?.message || "تعذر تحليل إيصال البنك بالذكاء الاصطناعي"
+        },
+        500
+      );
+    }
+  });
+
+  // Secure allowlisted proxy to fetch Bosta ACH transfer proof PDFs directly from signed Bosta links
+  app.post("/api/cod/fetch-bosta-proof-pdf", async (c) => {
+    try {
+      const body = await c.req.json();
+      const rawUrl = typeof body?.url === "string" ? body.url.trim() : "";
+      if (!rawUrl || rawUrl.length > 4096) {
+        return c.json({ success: false, error: "يرجى إدخال رابط إثبات تحويل بوسطة صالح." }, 400);
+      }
+
+      let parsed: URL;
+      try {
+        parsed = new URL(rawUrl);
+      } catch {
+        return c.json({ success: false, error: "صيغة الرابط غير صالحة." }, 400);
+      }
+
+      if (parsed.protocol !== "https:" || parsed.username || parsed.password || parsed.port) {
+        return c.json({ success: false, error: "يُسمح فقط بروابط HTTPS الرسمية من بوسطة." }, 400);
+      }
+
+      const host = parsed.hostname.toLowerCase();
+      const decodedPath = decodeURIComponent(parsed.pathname);
+      if (decodedPath.includes("..") || decodedPath.includes("\\")) {
+        return c.json({ success: false, error: "مسار الملف في الرابط غير صالح." }, 400);
+      }
+      const pathLower = decodedPath.toLowerCase();
+
+      const isAllowedBostaGcs =
+        host === "storage.googleapis.com" &&
+        pathLower.startsWith("/businesses_cashout_ach_production/") &&
+        pathLower.endsWith(".pdf");
+      const isAllowedBostaHost =
+        (host === "bosta.co" || host.endsWith(".bosta.co")) &&
+        pathLower.endsWith(".pdf");
+
+      if (!isAllowedBostaGcs && !isAllowedBostaHost) {
+        return c.json(
+          {
+            success: false,
+            error: "الرابط غير مدعوم — يُسمح فقط بروابط إثبات التحويل الرسمية من بوسطة (PDF)."
+          },
+          400
+        );
+      }
+
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 15000);
+      let upstream: Response;
+      try {
+        upstream = await fetch(parsed.toString(), {
+          method: "GET",
+          redirect: "error",
+          signal: controller.signal,
+          headers: { Accept: "application/pdf" }
+        });
+      } finally {
+        clearTimeout(timeout);
+      }
+
+      if (!upstream.ok) {
+        const expiredHint =
+          upstream.status === 403 || upstream.status === 400
+            ? "رابط بوسطة منتهي الصلاحية (تنتهي روابط بوسطة بعد ساعة واحدة) — انسخ رابطاً جديداً أو ارفع ملف الـ PDF."
+            : `تعذر جلب ملف الـ PDF من بوسطة (HTTP ${upstream.status}).`;
+        return c.json({ success: false, error: expiredHint }, upstream.status === 403 ? 410 : 502);
+      }
+
+      const MAX_BYTES = 12 * 1024 * 1024;
+      const contentLength = Number(upstream.headers.get("content-length") || 0);
+      if (contentLength > MAX_BYTES) {
+        return c.json({ success: false, error: "حجم ملف الـ PDF يتجاوز الحد الأقصى (12 ميجابايت)." }, 413);
+      }
+
+      const buf = Buffer.from(await upstream.arrayBuffer());
+      if (buf.byteLength === 0 || buf.byteLength > MAX_BYTES) {
+        return c.json({ success: false, error: "حجم ملف الـ PDF غير صالح أو يتجاوز 12 ميجابايت." }, 413);
+      }
+
+      // Verify %PDF- magic header
+      if (buf.byteLength < 5 || buf.subarray(0, 5).toString("ascii") !== "%PDF-") {
+        return c.json({ success: false, error: "الملف الذي تم جلبه ليس مستند PDF صالحاً." }, 422);
+      }
+
+      const rawFileName = decodedPath.split("/").pop() || "bosta-transfer-proof.pdf";
+      const safeFileName = rawFileName.replace(/[^a-zA-Z0-9._\-\u0600-\u06FF]/g, "_").slice(0, 140) || "bosta-transfer-proof.pdf";
+
+      return c.json({
+        success: true,
+        fileName: safeFileName,
+        mimeType: "application/pdf",
+        size: buf.byteLength,
+        base64Pdf: buf.toString("base64")
+      });
+    } catch (error: any) {
+      const isAbort = error?.name === "AbortError";
+      console.error("[BOSTA-PROOF-FETCH-ERROR]", error?.message || error);
+      return c.json(
+        {
+          success: false,
+          error: isAbort
+            ? "انتهت مهلة تحميل إثبات بوسطة، يرجى المحاولة مرة أخرى."
+            : "تعذر تحميل ملف إثبات التحويل من الرابط."
+        },
+        isAbort ? 504 : 500
+      );
     }
   });
 
@@ -9017,6 +9274,107 @@ async function startServer() {
     } catch (err: any) {
       console.error("[BOSTA-TRACK-ERROR]", err);
       return c.json({ success: false, error: err.message || "فشل تتبع الشحنة مع بوسطة" }, 200);
+    }
+  });
+
+  // 5.1 Search / List Deliveries from Bosta API (Feature #1: Direct Carrier API Fetch for COD Hunter)
+  app.post("/api/bosta/deliveries/search", async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const apiKey = resolveBostaKey(c, body?.apiKey || body?.config?.apiKey);
+      const isStaging = body?.staging === true || body?.config?.environment === "staging";
+      if (!apiKey) {
+        return c.json({ success: false, error: "مفتاح Bosta API غير مضبوط في إعدادات الشحن." }, 400);
+      }
+
+      const page = Math.max(1, Number(body?.page || 1));
+      const perPage = Math.min(200, Math.max(10, Number(body?.perPage || 100)));
+      const baseUrls = isStaging
+        ? ["https://stg-app.bosta.co"]
+        : ["https://app.bosta.co", "https://api.bosta.co"];
+      const authHeaders: Record<string, string> = {
+        Authorization: apiKey,
+        "x-api-key": apiKey,
+        "Content-Type": "application/json"
+      };
+
+      const v2Payload: Record<string, any> = {
+        page,
+        perPage
+      };
+      if (body?.createdFrom) v2Payload.createdFrom = body.createdFrom;
+      if (body?.createdTo) v2Payload.createdTo = body.createdTo;
+      if (body?.state) v2Payload.state = body.state;
+      if (body?.searchTerm) v2Payload.searchText = body.searchTerm;
+
+      let deliveries: any[] | null = null;
+      let totalCount = 0;
+      let lastError = "";
+
+      for (const baseUrl of baseUrls) {
+        if (deliveries) break;
+        // Attempt 1: Bosta v2 deliveries search
+        const v2Res = await safeBostaFetch(`${baseUrl}/api/v2/deliveries/search`, {
+          method: "POST",
+          headers: authHeaders,
+          body: JSON.stringify(v2Payload)
+        });
+        if (v2Res.ok && v2Res.data) {
+          const list =
+            v2Res.data?.data?.deliveries ||
+            v2Res.data?.deliveries ||
+            v2Res.data?.data?.list ||
+            (Array.isArray(v2Res.data?.data) ? v2Res.data.data : null);
+          if (Array.isArray(list)) {
+            deliveries = list;
+            totalCount = Number(v2Res.data?.data?.count ?? v2Res.data?.count ?? list.length);
+            break;
+          }
+        } else if (v2Res.data?.message) {
+          lastError = v2Res.data.message;
+        }
+
+        // Attempt 2: Bosta v0 deliveries pagination endpoint
+        const qs = new URLSearchParams({
+          pageId: String(page),
+          perPage: String(perPage)
+        });
+        if (body?.searchTerm) qs.set("searchTerm", String(body.searchTerm));
+        const v0Res = await safeBostaFetch(`${baseUrl}/api/v0/deliveries?${qs.toString()}`, {
+          headers: authHeaders
+        });
+        if (v0Res.ok && v0Res.data) {
+          const list =
+            v0Res.data?.data?.deliveries ||
+            v0Res.data?.deliveries ||
+            v0Res.data?.data?.list ||
+            (Array.isArray(v0Res.data?.data) ? v0Res.data.data : null);
+          if (Array.isArray(list)) {
+            deliveries = list;
+            totalCount = Number(v0Res.data?.data?.count ?? v0Res.data?.count ?? list.length);
+            break;
+          }
+        } else if (v0Res.data?.message) {
+          lastError = v0Res.data.message;
+        }
+      }
+
+      if (!deliveries) {
+        return c.json({
+          success: false,
+          error: lastError || "تعذر جلب قائمة الشحنات من Bosta API"
+        }, 200);
+      }
+
+      return c.json({
+        success: true,
+        deliveries,
+        count: totalCount,
+        page,
+        perPage
+      });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || "فشل جلب شحنات بوسطة" }, 200);
     }
   });
 

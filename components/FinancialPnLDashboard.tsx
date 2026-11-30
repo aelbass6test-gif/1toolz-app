@@ -6,6 +6,7 @@ import {
   PieChart, BarChart2, Calendar, FileText, Download, Printer, ShieldAlert, Sparkles
 } from 'lucide-react';
 import { printHTMLDirectly } from '../utils/printHelper';
+import { calculateOrderProfitLoss, getOrderCollectionAmount } from '../utils/financials';
 import * as XLSX from 'xlsx';
 
 interface FinancialPnLDashboardProps {
@@ -44,32 +45,39 @@ export const FinancialPnLDashboard: React.FC<FinancialPnLDashboardProps> = ({
       filteredSupplyOrders = (settings.supplyOrders || []).filter(s => new Date(s.date).getTime() >= past);
     }
 
-    // 1. Gross Revenue (Total Customer Invoices)
-    const grossRevenue = filteredOrders.reduce((sum, o) => {
-      if (o.status === 'ملغي') return sum;
-      return sum + (o.totalPrice || 0);
-    }, 0);
+    // 1. Gross Revenue & 2. Collected Sales Revenue
+    let grossRevenue = 0;
+    let collectedRevenue = 0;
+    let totalCogs = 0;
+    let logisticsCosts = 0;
+    let ordersNetProfit = 0;
 
-    // 2. Collected Sales Revenue
-    const collectedRevenue = filteredOrders.reduce((sum, o) => {
-      if (['تم_التحصيل', 'مدفوعة', 'تم_التوصيل'].includes(o.status) || o.paymentStatus === 'مدفوع') {
-        return sum + (o.totalPrice || 0);
+    filteredOrders.forEach(o => {
+      const isCancelledOrReturned = [
+        'ملغي',
+        'مرفوض',
+        'مرتجع',
+        'فشل_التوصيل',
+        'تمت_الاعادة_لشركة_الشحن'
+      ].includes(o.status);
+      const isCollected =
+        o.collectionProcessed === true ||
+        o.paymentStatus === 'مدفوع' ||
+        ['تم_التحصيل', 'مدفوعة', 'تم_توصيلها', 'تم_التوصيل'].includes(o.status);
+
+      const orderRev = !isCancelledOrReturned ? getOrderCollectionAmount(o, settings, 'revenue') : 0;
+      grossRevenue += orderRev;
+      if (isCollected && !isCancelledOrReturned) {
+        collectedRevenue += orderRev;
       }
-      return sum;
-    }, 0);
 
-    // 3. Total COGS (Cost of Goods Sold)
-    const totalCogs = filteredOrders.reduce((sum, o) => {
-      if (o.status === 'ملغي' || o.status === 'مرتجع') return sum;
-      const itemsCost = (o.items || []).reduce((iSum, item) => iSum + ((item.cost || 0) * (item.quantity || 1)), 0);
-      return sum + itemsCost;
-    }, 0);
-
-    // 4. Logistics & Shipping Costs (Paid to carriers)
-    const logisticsCosts = filteredOrders.reduce((sum, o) => {
-      if (o.status === 'ملغي') return sum;
-      return sum + (o.shippingFee || 0);
-    }, 0);
+      const pnl = calculateOrderProfitLoss(o, settings);
+      if (!isCancelledOrReturned) {
+        totalCogs += pnl.productCost;
+      }
+      logisticsCosts += pnl.carrierFees;
+      ordersNetProfit += pnl.net;
+    });
 
     // 5. Operating & Miscellaneous Expenses (Treasury Withdrawals / Supply Other Fees)
     let operatingExpenses = 0;
@@ -86,23 +94,23 @@ export const FinancialPnLDashboard: React.FC<FinancialPnLDashboardProps> = ({
     const totalPurchasesCost = filteredSupplyOrders.reduce((sum, s) => sum + (s.grandTotal || s.totalCost || 0), 0);
 
     // 6. Net Profit Calculation
-    const grossProfit = grossRevenue - totalCogs;
-    const netOperatingProfit = grossProfit - logisticsCosts - operatingExpenses;
+    const grossProfit = Math.round((grossRevenue - totalCogs) * 100) / 100;
+    const netOperatingProfit = Math.round((ordersNetProfit - operatingExpenses) * 100) / 100;
 
     return {
-      grossRevenue,
-      collectedRevenue,
-      totalCogs,
-      logisticsCosts,
-      operatingExpenses,
+      grossRevenue: Math.round(grossRevenue * 100) / 100,
+      collectedRevenue: Math.round(collectedRevenue * 100) / 100,
+      totalCogs: Math.round(totalCogs * 100) / 100,
+      logisticsCosts: Math.round(logisticsCosts * 100) / 100,
+      operatingExpenses: Math.round(operatingExpenses * 100) / 100,
       totalPurchasesCost,
       grossProfit,
       netOperatingProfit,
       totalOrdersCount: filteredOrders.length,
-      deliveredOrdersCount: filteredOrders.filter(o => ['تم_التحصيل', 'مدفوعة', 'تم_التوصيل'].includes(o.status)).length,
-      returnedOrdersCount: filteredOrders.filter(o => ['مرتجع', 'فشل_التوصيل', 'مرتجع_جزئي'].includes(o.status)).length
+      deliveredOrdersCount: filteredOrders.filter(o => ['تم_التحصيل', 'مدفوعة', 'تم_التوصيل', 'تم_توصيلها'].includes(o.status)).length,
+      returnedOrdersCount: filteredOrders.filter(o => ['مرتجع', 'فشل_التوصيل', 'مرتجع_جزئي', 'تمت_الاعادة_لشركة_الشحن'].includes(o.status)).length
     };
-  }, [orders, settings.supplyOrders, treasury, period]);
+  }, [orders, settings, treasury, period]);
 
   const handleExportExcel = () => {
     const data = [

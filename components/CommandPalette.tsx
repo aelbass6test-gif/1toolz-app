@@ -146,6 +146,14 @@ export const CommandPalette: React.FC<CommandPaletteProps> = ({ isOpen, onClose,
       icon: <Wallet className="text-indigo-500" size={18} />,
       path: `${storePrefix}/wallet`,
     },
+    {
+      id: 'shipping-wallet-page',
+      title: 'محفظة مصاريف الشحن المقدم',
+      description: 'شحن رصيد الشحن المقدم، متابعة حركات الخصم والاسترداد، وفروقات الوزن',
+      category: 'المالية والمخزون',
+      icon: <Truck className="text-indigo-500" size={18} />,
+      path: `${storePrefix}/shipping-wallet`,
+    },
 
     // الـذكـاء الاصطنـاعي والـتسويق
     {

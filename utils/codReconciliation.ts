@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import {
+  CodCarrierPresetId,
   CodSettlementBatch,
   CodSheetAmountMode,
   CodSheetColumnProfile,
@@ -7,6 +8,8 @@ import {
   Settings
 } from '../types';
 import { calculateOrderProfitLoss } from './financials';
+import { getEffectivePrepaidShippingPoints } from './shippingPointsWallet';
+import { CARRIER_PRESETS, detectCarrierFromHeadersAndFilename } from './codCarrierPresets';
 
 // Brand Family normalization merges ONLY spelling/orthography variants of the exact same brand (NO merging of distinct brands like "وان تولز" vs "إن تولز")
 export const getBrandFamilyMeta = (name?: string): { key: string; label: string } => {
@@ -47,6 +50,8 @@ export interface UploadedSheetFile {
   id: string;
   fileName: string;
   role: UploadedSheetRole;
+  carrierName?: string;
+  presetId?: CodCarrierPresetId;
   sheetNames: string[];
   headers: string[];
   rows: Array<{
@@ -54,6 +59,8 @@ export interface UploadedSheetFile {
     rowIndex: number;
     raw: Record<string, unknown>;
   }>;
+  attachmentDataUrl?: string;
+  attachmentMimeType?: string;
   uploadedAt: string;
 }
 
@@ -80,6 +87,9 @@ export interface OrderCodExpectation {
   settledBatchNumber?: string;
   expectedGrossCod: number;
   expectedCarrierFees: number;
+  expectedCarrierBankNet: number;
+  prepaidShippingPointsUsed: number;
+  expectedMerchantFees: number;
   expectedNetPayout: number;
   orderDateMs: number;
   daysElapsed: number;
@@ -116,6 +126,7 @@ export interface SheetAuditRow {
   id: string;
   fileName: string;
   fileRole: UploadedSheetRole;
+  carrierName?: string;
   sheetName: string;
   rowIndex: number;
   trackingKey: string;
@@ -158,7 +169,17 @@ export interface SheetAuditRow {
   sheetNetPayout: number;
   feeBreakdown?: SheetRowFeeBreakdown;
   matchedOrder: Order | null;
-  matchedBy?: 'waybill' | 'order_number' | 'phone_amount' | 'cross_sheet';
+  matchedBy?: 'waybill' | 'order_number' | 'phone_amount' | 'phone_date' | 'cross_sheet';
+  suggestedOrderMatch?: {
+    orderId: string;
+    orderNumber: string;
+    customerName: string;
+    phone: string;
+    date: string;
+    expectedGrossCod: number;
+    reason: string;
+    confidence: 'high' | 'medium';
+  };
   expectation: OrderCodExpectation | null;
   category: SheetRowCategory;
   netVariance: number;
@@ -1024,7 +1045,21 @@ export type BankMatchStatus =
   | 'bank_matched_exact'
   | 'bank_short_deposit'
   | 'bank_missing_deposit'
-  | 'bank_outside_range';
+  | 'bank_outside_range'
+  | 'bank_rejected_advice';
+
+export interface BankSuggestedMatch {
+  bankRowId: string;
+  bankDate: string;
+  bankAmount: number;
+  bankDescription: string;
+  bankReference: string;
+  cashoutIds: string[];
+  totalCashoutAmount: number;
+  diff: number;
+  confidence: 'high' | 'medium';
+  reason: string;
+}
 
 export interface CashoutForensicAuditEntry {
   id: string;
@@ -1057,6 +1092,19 @@ export interface CashoutForensicAuditEntry {
   bankMatchedDescription?: string;
   bankMatchedRef?: string;
   bankDepositDiff?: number;
+  bankSourceType?: 'pdf_ach' | 'csv_xlsx' | 'receipt_ocr' | 'bank_sms';
+  bankAchStatus?: string;
+  bankAchReason?: string;
+  bankCreditorIban?: string;
+  bankCreditorBank?: string;
+  bankCreditorName?: string;
+  bankDebtorName?: string;
+  bankIbanMismatch?: boolean;
+  bankCombinedCashoutIds?: string[];
+  bankSuggestedMatch?: BankSuggestedMatch;
+  bankMatchedFileId?: string;
+  bankMatchedFileName?: string;
+  bankMatchedPageNumber?: number;
   reasonSummary: string;
 }
 
@@ -1100,14 +1148,31 @@ export interface DeliveriesVsCyclesMismatchAlert {
 
 export interface BankStatementRow {
   id: string;
+  fileId?: string;
   fileName: string;
   rowIndex: number;
+  attachmentPageNumber?: number;
   date: string;
   amount: number;
   description: string;
   reference: string;
   matchedCashoutId?: string;
+  matchedCashoutIds?: string[];
   matchDiff?: number;
+  sourceType?: 'pdf_ach' | 'csv_xlsx' | 'receipt_ocr' | 'bank_sms';
+  achStatus?: string;
+  achReason?: string;
+  transactionId?: string;
+  batchId?: string;
+  extractedCashoutId?: string;
+  extractedBrand?: string;
+  creditorIban?: string;
+  creditorBank?: string;
+  creditorName?: string;
+  debtorName?: string;
+  isDuplicateRef?: boolean;
+  ibanMismatch?: boolean;
+  suggestedMatch?: BankSuggestedMatch;
 }
 
 export interface CycleTotalsReconciliation {
@@ -1138,6 +1203,10 @@ export interface CashoutForensicSummary {
   bankDateRange: { min: string; max: string } | null;
   txDateRange: { min: string; max: string } | null;
   bankRows: BankStatementRow[];
+  bankSuggestedMatches: BankSuggestedMatch[];
+  bankRejectedCount: number;
+  bankIbanMismatchCount: number;
+  bankDuplicateRefCount: number;
   shortCashoutCount: number;
   shortCashoutDeficitTotal: number;
   verifiedCashoutCount: number;
@@ -1544,7 +1613,8 @@ function readWorkbookSafely(buffer: ArrayBuffer, fileName: string): XLSX.WorkBoo
 
 export async function parseExcelOrCsvFiles(
   fileList: FileList | File[],
-  forcedRole?: UploadedSheetRole
+  forcedRole?: UploadedSheetRole,
+  preferredPreset: CodCarrierPresetId = 'auto'
 ): Promise<UploadedSheetFile[]> {
   const files = Array.from(fileList);
   const parsedFiles: UploadedSheetFile[] = [];
@@ -1579,10 +1649,16 @@ export async function parseExcelOrCsvFiles(
     if (combinedRows.length > 0) {
       const headers = Array.from(headerSet);
       const role = forcedRole || detectUploadedSheetRole(file.name, workbook.SheetNames, headers);
+      const detectedCarrier =
+        role === 'bank_statement'
+          ? { presetId: 'auto' as CodCarrierPresetId, carrierName: 'كشف حساب بنكي' }
+          : detectCarrierFromHeadersAndFilename(file.name, headers, preferredPreset);
       parsedFiles.push({
         id: `sheet_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
         fileName: file.name,
         role,
+        carrierName: detectedCarrier.carrierName,
+        presetId: detectedCarrier.presetId,
         sheetNames: workbook.SheetNames,
         headers,
         rows: combinedRows,
@@ -1617,8 +1693,15 @@ const findBestHeader = (
 
 export function autoDetectSheetMapping(
   headers: string[],
-  savedProfile?: CodSheetColumnProfile | null
+  savedProfile?: CodSheetColumnProfile | null,
+  carrierPreset: CodCarrierPresetId = 'auto'
 ): ColumnMappingConfig {
+  const presetDef = CARRIER_PRESETS[carrierPreset] || CARRIER_PRESETS.auto;
+  const mergePatterns = (presetList: string[], baseList: string[]) =>
+    carrierPreset !== 'auto'
+      ? Array.from(new Set([...presetList, ...baseList]))
+      : Array.from(new Set([...baseList, ...presetList]));
+
   if (savedProfile && headers.includes(savedProfile.trackingCol)) {
     return {
       amountMode: savedProfile.amountMode,
@@ -1651,58 +1734,87 @@ export function autoDetectSheetMapping(
         savedProfile.dateCol && headers.includes(savedProfile.dateCol)
           ? savedProfile.dateCol
           : '',
-      paymentStatusCol: findBestHeader(headers, ['payment status', 'حالة الدفع', 'حالة التحويل'], ['flex']),
-      cashoutIdCol: findBestHeader(headers, ['cash-out id', 'cashout id', 'رقم التحويل', 'cashout_id']),
-      deliveredAtCol: findBestHeader(headers, ['delivered at', 'confirmed delivery at', 'تاريخ التسليم']),
-      businessRefCol: findBestHeader(headers, [
-        'business reference number',
-        'business reference',
-        'order reference',
-        'الرقم المرجعي',
-        'رقم الأوردر'
-      ])
+      paymentStatusCol: findBestHeader(
+        headers,
+        mergePatterns(presetDef.paymentStatusPatterns, ['payment status', 'حالة الدفع', 'حالة التحويل']),
+        ['flex']
+      ),
+      cashoutIdCol: findBestHeader(
+        headers,
+        mergePatterns(presetDef.cashoutIdPatterns, ['cash-out id', 'cashout id', 'رقم التحويل', 'cashout_id'])
+      ),
+      deliveredAtCol: findBestHeader(
+        headers,
+        mergePatterns(presetDef.deliveredAtPatterns, ['delivered at', 'confirmed delivery at', 'تاريخ التسليم'])
+      ),
+      businessRefCol: findBestHeader(
+        headers,
+        mergePatterns(presetDef.referencePatterns, [
+          'business reference number',
+          'business reference',
+          'order reference',
+          'الرقم المرجعي',
+          'رقم الأوردر'
+        ])
+      )
     };
   }
 
   const trackingCol =
-    findBestHeader(headers, [
-      'tracking number',
-      'trackingnumber',
-      'tracking_number',
-      'tracking',
-      'order id',
-      'waybill',
-      'awb',
-      'بوليصة',
-      'بوليصه',
-      'رقم الشحنة',
-      'رقم الشحنه',
-      'رقم البوليصة',
-      'رقم التتبع',
-      'رقم الطلب',
-      'order number',
-      'كود الشحنة',
-      'كود'
-    ]) ||
+    findBestHeader(
+      headers,
+      mergePatterns(presetDef.trackingPatterns, [
+        'tracking number',
+        'trackingnumber',
+        'tracking_number',
+        'airway_bill',
+        'airway bill',
+        'billcode',
+        'barcode',
+        'tracking',
+        'order id',
+        'waybill',
+        'awb',
+        'بوليصة',
+        'بوليصه',
+        'رقم الشحنة',
+        'رقم الشحنه',
+        'رقم البوليصة',
+        'رقم التتبع',
+        'رقم الطلب',
+        'order number',
+        'كود الشحنة',
+        'كود'
+      ])
+    ) ||
     headers[0] ||
     '';
 
-  const businessRefCol = findBestHeader(headers, [
-    'business reference number',
-    'business reference',
-    'order reference',
-    'businessreference',
-    'الرقم المرجعي',
-    'مرجع الأوردر',
-    'رقم الأوردر الداخلي'
-  ]);
+  const businessRefCol = findBestHeader(
+    headers,
+    mergePatterns(presetDef.referencePatterns, [
+      'business reference number',
+      'business reference',
+      'order reference',
+      'shipper ref',
+      'merchant ref',
+      'client_code',
+      'businessreference',
+      'الرقم المرجعي',
+      'مرجع الأوردر',
+      'رقم الأوردر الداخلي'
+    ])
+  );
 
   const netAmountCol = findBestHeader(
     headers,
-    [
+    mergePatterns(presetDef.netPatterns, [
       'net value',
       'net payout',
       'net amount',
+      'net remitted',
+      'net settlement',
+      'net payable',
       'payout',
       'transferred',
       'صافي التحويل',
@@ -1713,14 +1825,17 @@ export function autoDetectSheetMapping(
       'المستحق للتاجر',
       'صافي',
       'net'
-    ],
+    ]),
     ['phone', 'date']
   );
 
   const grossAmountCol = findBestHeader(
     headers,
-    [
+    mergePatterns(presetDef.codPatterns, [
       'cod amount',
+      'cod value',
+      'cod collected',
+      'amount_to_be_collected',
       'cod',
       'collected amount',
       'cash collected',
@@ -1730,23 +1845,29 @@ export function autoDetectSheetMapping(
       'اجمالي التحصيل',
       'المبلغ المحصل',
       'قيمة التحصيل',
+      'المطلوب تحصيله',
       'قيمة الاوردر',
       'التحصيل',
       'المحصل',
       'المطلوب',
       'المبلغ',
       'amount'
-    ],
+    ]),
     ['fee', 'رسوم', 'عمولة', 'شحن', 'net', 'صافي', 'cashout', 'online', 'flex', 'deposit']
   );
 
   const feesAmountCol = findBestHeader(
     headers,
-    [
+    mergePatterns(presetDef.feesPatterns, [
       'total fees',
       'shipping fee',
+      'shipping_fees',
       'shipping cost',
       'delivery fee',
+      'delivery_fees',
+      'service fee',
+      'delivery charge',
+      'freight',
       'fees',
       'deduction',
       'مصاريف الشحن',
@@ -1757,7 +1878,7 @@ export function autoDetectSheetMapping(
       'اجمالي الرسوم',
       'الخصم',
       'شحن'
-    ],
+    ]),
     ['address', 'area', 'company', 'منطقة', 'شركة', 'transfer']
   );
 
@@ -1779,56 +1900,97 @@ export function autoDetectSheetMapping(
 
   const statusCol = findBestHeader(
     headers,
-    ['delivery state', 'order status', 'status', 'state', 'حالة الشحنة', 'حالة', 'حاله', 'الحالة'],
+    mergePatterns(presetDef.statusPatterns, [
+      'delivery state',
+      'order_status',
+      'order status',
+      'package status',
+      'scan status',
+      'last status',
+      'status',
+      'state',
+      'حالة الشحنة',
+      'حالة الأوردر',
+      'حالة',
+      'حاله',
+      'الحالة'
+    ]),
     ['payment', 'whatsapp', 'flex']
   );
 
   const paymentStatusCol = findBestHeader(
     headers,
-    ['payment status', 'حالة الدفع', 'حالة التحويل', 'حالة التسوية'],
+    mergePatterns(presetDef.paymentStatusPatterns, [
+      'payment status',
+      'payment_status',
+      'settlement status',
+      'cod status',
+      'حالة الدفع',
+      'حالة التحويل',
+      'حالة التسوية'
+    ]),
     ['flex']
   );
 
-  const cashoutIdCol = findBestHeader(headers, [
-    'cash-out id',
-    'cashout id',
-    'cashout_id',
-    'remittance id',
-    'رقم التحويل',
-    'رقم التسوية'
-  ]);
+  const cashoutIdCol = findBestHeader(
+    headers,
+    mergePatterns(presetDef.cashoutIdPatterns, [
+      'cash-out id',
+      'cashout id',
+      'cashout_id',
+      'collection_code',
+      'remittance id',
+      'remittance batch',
+      'settlement_id',
+      'رقم التحويل',
+      'رقم التسوية'
+    ])
+  );
 
-  const deliveredAtCol = findBestHeader(headers, [
-    'delivered at',
-    'confirmed delivery at',
-    'delivery date',
-    'تاريخ التسليم'
-  ]);
+  const deliveredAtCol = findBestHeader(
+    headers,
+    mergePatterns(presetDef.deliveredAtPatterns, [
+      'delivered at',
+      'confirmed delivery at',
+      'delivery date',
+      'delivered_date',
+      'pod date',
+      'تاريخ التسليم'
+    ])
+  );
 
-  const phoneCol = findBestHeader(headers, [
-    'consignee phone',
-    'phone',
-    'mobile',
-    'tel',
-    'هاتف',
-    'تليفون',
-    'موبايل',
-    'جوال',
-    'رقم العميل'
-  ]);
+  const phoneCol = findBestHeader(
+    headers,
+    mergePatterns(presetDef.phonePatterns, [
+      'consignee phone',
+      'receiver_phone',
+      'customer_phone',
+      'phone',
+      'mobile',
+      'tel',
+      'هاتف',
+      'تليفون',
+      'موبايل',
+      'جوال',
+      'رقم العميل'
+    ])
+  );
 
-  const dateCol = findBestHeader(headers, [
-    'paid at',
-    'payout date',
-    'settlement date',
-    'delivered at',
-    'delivery date',
-    'created at',
-    'تاريخ التحويل',
-    'تاريخ التسليم',
-    'التاريخ',
-    'date'
-  ]);
+  const dateCol = findBestHeader(
+    headers,
+    mergePatterns(presetDef.datePatterns, [
+      'paid at',
+      'payout date',
+      'settlement date',
+      'delivered at',
+      'delivery date',
+      'created at',
+      'تاريخ التحويل',
+      'تاريخ التسليم',
+      'التاريخ',
+      'date'
+    ])
+  );
 
   let amountMode: CodSheetAmountMode = 'net_payout';
   if (grossAmountCol && feesAmountCol && !netAmountCol) {
@@ -1940,9 +2102,19 @@ export function computeOrderCodExpectation(
 
   const expectedGrossCod = isPrepaidOrPos ? 0 : Math.round(calculatedGross * 100) / 100;
   const expectedCarrierFees = isPrepaidOrPos ? 0 : Math.round((pl.carrierFees || 0) * 100) / 100;
-  const expectedNetPayout = Math.max(
+  const expectedCarrierBankNet = Math.max(
     0,
     Math.round((expectedGrossCod - expectedCarrierFees) * 100) / 100
+  );
+  const prepaidShippingPointsUsed = isPrepaidOrPos ? 0 : getEffectivePrepaidShippingPoints(order);
+  const recordedOverage = isPrepaidOrPos ? 0 : Math.max(0, Number(order.shippingOverageDeducted || 0));
+  const expectedMerchantFees = Math.max(
+    recordedOverage,
+    Math.round((expectedCarrierFees - prepaidShippingPointsUsed) * 100) / 100
+  );
+  const expectedNetPayout = Math.max(
+    0,
+    Math.round((expectedGrossCod - expectedMerchantFees) * 100) / 100
   );
 
   const dateSource =
@@ -1958,6 +2130,9 @@ export function computeOrderCodExpectation(
     settledBatchNumber: settledCheck.batchNumber,
     expectedGrossCod,
     expectedCarrierFees,
+    expectedCarrierBankNet,
+    prepaidShippingPointsUsed,
+    expectedMerchantFees,
     expectedNetPayout,
     orderDateMs,
     daysElapsed
@@ -1976,9 +2151,15 @@ const isReturnedOrUncollectedStatus = (statusStr: string): boolean => {
     low.includes('fail') ||
     low.includes('lost') ||
     low.includes('damaged') ||
+    low.includes('rto') ||
     low.includes('مرتجع') ||
     low.includes('ملغي') ||
+    low.includes('إلغاء') ||
+    low.includes('الغاء') ||
     low.includes('محذوف') ||
+    low.includes('مرفوض') ||
+    low.includes('رافض') ||
+    low.includes('تعذر') ||
     low.includes('فشل')
   );
 };
@@ -1994,8 +2175,15 @@ const isSheetInTransitStatus = (statusStr: string): boolean => {
     low.includes('out for delivery') ||
     low.includes('heading') ||
     low.includes('in progress') ||
+    low.includes('on the way') ||
+    low.includes('hub') ||
     low.includes('قيد الشحن') ||
+    low.includes('قيد التوصيل') ||
     low.includes('جاري التوصيل') ||
+    low.includes('خرج للتسليم') ||
+    low.includes('مع المندوب') ||
+    low.includes('بالمخزن') ||
+    low.includes('في المخزن') ||
     low.includes('تم الاستلام من التاجر')
   );
 };
@@ -2006,9 +2194,13 @@ const isExplicitDeliveredStatus = (statusStr: string): boolean => {
   return (
     low === 'delivered' ||
     low.includes('delivered') ||
+    low.includes('signed') ||
+    low.includes('completed') ||
     low.includes('تم التسليم') ||
     low.includes('تم التوصيل') ||
-    low.includes('تم التحصيل')
+    low.includes('تم التحصيل') ||
+    low.includes('سلمت') ||
+    low.includes('مسلم')
   );
 };
 
@@ -2070,6 +2262,9 @@ export function runTwoWayCodAudit(params: {
   productPriceAuditSource?: 'hybrid' | 'inventory_only' | 'sheet_median';
   manualMatches?: Record<string, string>;
   manualCreditTrackingMap?: Record<string, string>;
+  manualBankMatches?: Record<string, string>;
+  expectedCreditorIban?: string;
+  carrierPreset?: CodCarrierPresetId;
   nowMs?: number;
 }): TwoWayCodAuditResult {
   const {
@@ -2088,6 +2283,9 @@ export function runTwoWayCodAudit(params: {
     productPriceAuditSource = 'hybrid',
     manualMatches = {},
     manualCreditTrackingMap = {},
+    manualBankMatches = {},
+    expectedCreditorIban = '',
+    carrierPreset = 'auto',
     nowMs = Date.now()
   } = params;
 
@@ -2970,7 +3168,15 @@ export function runTwoWayCodAudit(params: {
       // Match Order (when matchWithStoreOrders === true)
       let matchedOrder: Order | null = null;
       let matchedBy: SheetAuditRow['matchedBy'];
+      let suggestedOrderMatch: SheetAuditRow['suggestedOrderMatch'];
       let expectation: OrderCodExpectation | null = null;
+
+      const parseOrderDateMs = (dStr?: string): number | null => {
+        if (!dStr) return null;
+        const t = Date.parse(String(dStr).slice(0, 10));
+        return Number.isFinite(t) ? t : null;
+      };
+      const rowRefDateMs = parseOrderDateMs(sheetDeliveredAt || sheetDate || sheetPaidAt);
 
       if (matchWithStoreOrders) {
         const rowManualKey = `${file.id}_${entry.sheetName}_${entry.rowIndex}`;
@@ -2998,26 +3204,117 @@ export function runTwoWayCodAudit(params: {
         }
 
         if (!matchedOrder && phoneRaw) {
-          const candidates = phoneOrdersMap.get(phoneRaw) || [];
-          if (candidates.length === 1) {
-            matchedOrder = candidates[0];
-            matchedBy = 'phone_amount';
-          } else if (candidates.length > 1) {
-            const targetAmt = sheetGrossAmount || sheetNetPayout;
-            const byAmount = candidates.find(c => {
-              const exp = expectationsByOrderId.get(c.id);
-              if (!exp) return false;
-              return (
-                Math.abs(exp.expectedGrossCod - targetAmt) <= Math.max(toleranceEgp, 5) ||
-                Math.abs(exp.expectedNetPayout - sheetNetPayout) <= Math.max(toleranceEgp, 5)
-              );
-            });
-            if (byAmount) {
-              matchedOrder = byAmount;
+          const candidates = (phoneOrdersMap.get(phoneRaw) || []).filter(
+            c => !matchedOrderIdsInSheets.has(c.id)
+          );
+          const allPhoneCandidates = candidates.length > 0 ? candidates : phoneOrdersMap.get(phoneRaw) || [];
+          const targetAmt = sheetGrossAmount || sheetNetPayout;
+
+          if (allPhoneCandidates.length === 1) {
+            const single = allPhoneCandidates[0];
+            const exp = expectationsByOrderId.get(single.id);
+            const amtClose =
+              !exp ||
+              targetAmt <= 0 ||
+              Math.abs(exp.expectedGrossCod - targetAmt) <= Math.max(toleranceEgp, 35) ||
+              Math.abs(exp.expectedCarrierBankNet - sheetNetPayout) <= Math.max(toleranceEgp, 35) ||
+              Math.abs(exp.expectedNetPayout - sheetNetPayout) <= Math.max(toleranceEgp, 35);
+            if (amtClose) {
+              matchedOrder = single;
               matchedBy = 'phone_amount';
+            } else {
+              suggestedOrderMatch = {
+                orderId: single.id,
+                orderNumber: single.orderNumber || single.id,
+                customerName: single.customerName || '',
+                phone: single.customerPhone || '',
+                date: String(single.date || single.createdAt || '').slice(0, 10),
+                expectedGrossCod: exp?.expectedGrossCod || 0,
+                reason: 'تطابق رقم هاتف العميل (مع فرق في مبلغ التحصيل)',
+                confidence: 'high'
+              };
+            }
+          } else if (allPhoneCandidates.length > 1) {
+            // Rank by exact amount first, then closest date within ±14 days
+            const scored = allPhoneCandidates
+              .map(c => {
+                const exp = expectationsByOrderId.get(c.id);
+                const grossDiff = exp ? Math.abs(exp.expectedGrossCod - targetAmt) : 99999;
+                const bankNetDiff = exp ? Math.abs(exp.expectedCarrierBankNet - sheetNetPayout) : 99999;
+                const netDiff = exp ? Math.abs(exp.expectedNetPayout - sheetNetPayout) : 99999;
+                const bestAmtDiff = Math.min(grossDiff, bankNetDiff, netDiff);
+                const oMs = parseOrderDateMs(c.date || c.createdAt);
+                const daysDiff =
+                  rowRefDateMs !== null && oMs !== null
+                    ? Math.abs(Math.round((rowRefDateMs - oMs) / 86400000))
+                    : 7;
+                return { c, exp, bestAmtDiff, daysDiff };
+              })
+              .sort((a, b) => {
+                const aAmtOk = a.bestAmtDiff <= Math.max(toleranceEgp, 5) ? 0 : 1;
+                const bAmtOk = b.bestAmtDiff <= Math.max(toleranceEgp, 5) ? 0 : 1;
+                if (aAmtOk !== bAmtOk) return aAmtOk - bAmtOk;
+                if (a.daysDiff !== b.daysDiff) return a.daysDiff - b.daysDiff;
+                return a.bestAmtDiff - b.bestAmtDiff;
+              });
+
+            const best = scored[0];
+            if (best && best.bestAmtDiff <= Math.max(toleranceEgp, 5) && best.daysDiff <= 21) {
+              matchedOrder = best.c;
+              matchedBy = 'phone_amount';
+            } else if (best && best.daysDiff <= 10 && !matchedOrderIdsInSheets.has(best.c.id)) {
+              // High-confidence suggestion for phone + close date (±10 days)
+              suggestedOrderMatch = {
+                orderId: best.c.id,
+                orderNumber: best.c.orderNumber || best.c.id,
+                customerName: best.c.customerName || '',
+                phone: best.c.customerPhone || '',
+                date: String(best.c.date || best.c.createdAt || '').slice(0, 10),
+                expectedGrossCod: best.exp?.expectedGrossCod || 0,
+                reason: `تطابق الهاتف + تاريخ قريب (${best.daysDiff} يوم)`,
+                confidence: best.bestAmtDiff <= 50 ? 'high' : 'medium'
+              };
             }
           }
         }
+
+        // Level 3C Suggestion: Exact COD Amount + Name overlap + Date ±7d (when phone missing or different)
+        if (!matchedOrder && !suggestedOrderMatch && sheetGrossAmount > 0 && customerName && rowRefDateMs !== null) {
+          const normRowName = customerName.toLowerCase().replace(/[^\u0600-\u06FFa-z0-9\s]/g, '').trim();
+          const rowTokens = normRowName.split(/\s+/).filter(t => t.length >= 2);
+          if (rowTokens.length > 0) {
+            let bestCand: { order: Order; exp: OrderCodExpectation; daysDiff: number } | null = null;
+            for (const o of orders) {
+              if (matchedOrderIdsInSheets.has(o.id)) continue;
+              const exp = expectationsByOrderId.get(o.id);
+              if (!exp || Math.abs(exp.expectedGrossCod - sheetGrossAmount) > Math.max(toleranceEgp, 2)) {
+                continue;
+              }
+              const oMs = parseOrderDateMs(o.date || o.createdAt);
+              if (oMs === null) continue;
+              const daysDiff = Math.abs(Math.round((rowRefDateMs - oMs) / 86400000));
+              if (daysDiff > 10) continue;
+              const oName = String(o.customerName || '').toLowerCase();
+              const overlap = rowTokens.filter(t => oName.includes(t)).length;
+              if (overlap >= 1 && (!bestCand || daysDiff < bestCand.daysDiff)) {
+                bestCand = { order: o, exp, daysDiff };
+              }
+            }
+            if (bestCand) {
+              suggestedOrderMatch = {
+                orderId: bestCand.order.id,
+                orderNumber: bestCand.order.orderNumber || bestCand.order.id,
+                customerName: bestCand.order.customerName || '',
+                phone: bestCand.order.customerPhone || '',
+                date: String(bestCand.order.date || bestCand.order.createdAt || '').slice(0, 10),
+                expectedGrossCod: bestCand.exp.expectedGrossCod,
+                reason: `تطابق اسم العميل + مبلغ الـ COD + تاريخ قريب (${bestCand.daysDiff} يوم)`,
+                confidence: 'medium'
+              };
+            }
+          }
+        }
+
         expectation = matchedOrder ? expectationsByOrderId.get(matchedOrder.id) || null : null;
       }
 
@@ -3039,10 +3336,14 @@ export function runTwoWayCodAudit(params: {
           tx.linkedOrderCount += 1;
           if (returnedOrFailed) tx.linkedReturnedCount += 1;
           else tx.linkedDeliveredCount += 1;
+          const rowEffectiveFees =
+            sheetFeesAmount > 0
+              ? sheetFeesAmount
+              : Math.max(0, Math.round((sheetGrossAmount - sheetNetPayout) * 100) / 100);
           tx.linkedGrossTotal = Math.round((tx.linkedGrossTotal + sheetGrossAmount) * 100) / 100;
           tx.linkedNetTotal = Math.round((tx.linkedNetTotal + sheetNetPayout) * 100) / 100;
           tx.linkedFeesTotal =
-            Math.round((tx.linkedGrossTotal - tx.linkedNetTotal) * 100) / 100;
+            Math.round((tx.linkedFeesTotal + rowEffectiveFees) * 100) / 100;
         }
       }
 
@@ -3191,7 +3492,7 @@ export function runTwoWayCodAudit(params: {
           const targetExpected =
             mapping.amountMode === 'gross_only'
               ? expectation.expectedGrossCod
-              : expectation.expectedNetPayout;
+              : expectation.expectedCarrierBankNet;
           const actualCompared =
             mapping.amountMode === 'gross_only' ? sheetGrossAmount : sheetNetPayout;
 
@@ -3202,15 +3503,26 @@ export function runTwoWayCodAudit(params: {
           if (Math.abs(netVariance) <= toleranceEgp) {
             category = 'matched_ready';
             moneyStatusLabel = sheetCashoutId ? `تم التحويل (${sheetCashoutId})` : 'مطابق وجاهز للاعتماد';
+            const pointsSuffix =
+              expectation.prepaidShippingPointsUsed > 0
+                ? ` · شحن مسدد مقدماً (${expectation.prepaidShippingPointsUsed.toLocaleString()} ج.م) — صافي المحفظة المركزية ${expectation.expectedNetPayout.toLocaleString()} ج.م`
+                : '';
             reasonSummary =
               matchedOrder && isOrderDeliveredStatus(matchedOrder)
-                ? 'مطابقة مالية تامة — جاهز للاعتماد كـ تم التحصيل'
-                : `مطابق مالياً — سيتم ترقية حالته من (${matchedOrder?.status}) إلى (تم التحصيل)`;
+                ? `مطابقة مالية تامة — جاهز للاعتماد كـ تم التحصيل${pointsSuffix}`
+                : `مطابق مالياً — سيتم ترقية حالته من (${matchedOrder?.status}) إلى (تم التحصيل)${pointsSuffix}`;
           } else if (netVariance < -toleranceEgp) {
             category = 'short_paid';
             moneyStatusLabel = 'يوجد عجز في المبلغ';
             if (mapping.amountMode === 'gross_and_fees' && feesVariance > toleranceEgp) {
-              reasonSummary = `عجز ${Math.abs(netVariance).toLocaleString()} ج.م (شركة الشحن خصمت مصاريف إضافية بقيمة ${feesVariance.toLocaleString()} ج.م)`;
+              const prepaidOverageDiff =
+                expectation.prepaidShippingPointsUsed > 0
+                  ? Math.max(0, Math.round((sheetFeesAmount - expectation.prepaidShippingPointsUsed) * 100) / 100)
+                  : 0;
+              reasonSummary =
+                prepaidOverageDiff > toleranceEgp
+                  ? `عجز ${Math.abs(netVariance).toLocaleString()} ج.م — شركة الشحن خصمت مصاريف إضافية (اختلاف وزن/حجم بمقدار ${prepaidOverageDiff.toLocaleString()} ج.م عن الشحن المقدم) وسيُخصم الفرق من التحصيل`
+                  : `عجز ${Math.abs(netVariance).toLocaleString()} ج.م (شركة الشحن خصمت مصاريف إضافية بقيمة ${feesVariance.toLocaleString()} ج.م)`;
             } else {
               reasonSummary = `عجز في التحويل: ناقص ${Math.abs(netVariance).toLocaleString()} ج.م عن المستحق بالطلب`;
             }
@@ -3254,6 +3566,10 @@ export function runTwoWayCodAudit(params: {
         id: `${file.id}_${entry.sheetName}_${entry.rowIndex}`,
         fileName: file.fileName,
         fileRole: file.role,
+        carrierName:
+          file.carrierName ||
+          (carrierPreset !== 'auto' ? CARRIER_PRESETS[carrierPreset].orderCarrierName : undefined) ||
+          detectCarrierFromHeadersAndFilename(file.fileName, file.headers, carrierPreset).carrierName,
         sheetName: entry.sheetName,
         rowIndex: entry.rowIndex,
         trackingKey: trackingKey || businessRefKey || phoneRaw || `#${entry.rowIndex}`,
@@ -3325,6 +3641,7 @@ export function runTwoWayCodAudit(params: {
             : undefined,
         matchedOrder,
         matchedBy,
+        suggestedOrderMatch,
         expectation,
         category,
         netVariance,
@@ -7866,15 +8183,62 @@ export function runTwoWayCodAudit(params: {
     return std;
   };
 
-  // --- Layer 6 Pre-parse: Bank Statement / InstaPay CSV ---
+  // --- Layer 6 Pre-parse: Bank Statement / InstaPay CSV + EG-ACH PDF ---
   const bankRows: BankStatementRow[] = [];
   const allBankDates: string[] = [];
+  const seenBankTxIds = new Set<string>();
+  const normalizedExpectedIban = expectedCreditorIban.replace(/\s+/g, '').toUpperCase();
+
   bankStatementFiles.forEach(file => {
     file.rows.forEach(entry => {
-      const raw = entry.raw;
+      const raw = entry.raw as Record<string, unknown>;
+      const sourceType: 'pdf_ach' | 'csv_xlsx' | 'receipt_ocr' | 'bank_sms' =
+        raw._sourceType === 'pdf_ach'
+          ? 'pdf_ach'
+          : raw._sourceType === 'receipt_ocr'
+          ? 'receipt_ocr'
+          : raw._sourceType === 'bank_sms'
+          ? 'bank_sms'
+          : 'csv_xlsx';
+      const achStatus = typeof raw._achStatus === 'string' ? raw._achStatus : undefined;
+      const achReason = typeof raw._achReason === 'string' ? raw._achReason : undefined;
+      const transactionId =
+        typeof raw._transactionId === 'string' && raw._transactionId ? raw._transactionId : undefined;
+      const batchId = typeof raw._batchId === 'string' && raw._batchId ? raw._batchId : undefined;
+      const extractedCashoutId =
+        typeof raw._extractedCashoutId === 'string' && raw._extractedCashoutId
+          ? raw._extractedCashoutId
+          : String(raw['Cashout ID'] || '').trim() || undefined;
+      const extractedBrand =
+        typeof raw._extractedBrand === 'string' && raw._extractedBrand
+          ? raw._extractedBrand
+          : undefined;
+      const creditorIban =
+        typeof raw._creditorIban === 'string' && raw._creditorIban
+          ? raw._creditorIban.trim()
+          : undefined;
+      const creditorBank =
+        typeof raw._creditorBank === 'string' && raw._creditorBank
+          ? raw._creditorBank.trim()
+          : String(raw['Creditor Bank'] || raw['البنك'] || '').trim() || undefined;
+      const creditorName =
+        typeof raw._creditorName === 'string' && raw._creditorName
+          ? raw._creditorName.trim()
+          : String(
+              raw['Creditor Name'] ||
+                raw['Beneficiary Name'] ||
+                raw['Account Holder'] ||
+                raw['صاحب الحساب'] ||
+                raw['المستفيد'] ||
+                ''
+            ).trim() || undefined;
+      const debtorName =
+        typeof raw._debtorName === 'string' && raw._debtorName ? raw._debtorName.trim() : undefined;
+
       const dateStr = parseFlexibleBankDate(
         pickCell(raw, undefined, [
           'value date',
+          'settlement date',
           'transaction date',
           'posting date',
           'booking date',
@@ -7921,8 +8285,12 @@ export function runTwoWayCodAudit(params: {
         .trim()
         .toLowerCase();
 
+      const isRejectedAch = Boolean(achStatus && achStatus.toLowerCase().includes('reject'));
       let depositAmt = 0;
-      if (creditRaw !== undefined && String(creditRaw).trim() !== '') {
+      if (sourceType === 'pdf_ach' || sourceType === 'receipt_ocr' || sourceType === 'bank_sms') {
+        const rawAmt = Number(raw._rawAmount ?? parseNumericCell(creditRaw));
+        depositAmt = Number.isFinite(rawAmt) ? Math.abs(rawAmt) : 0;
+      } else if (creditRaw !== undefined && String(creditRaw).trim() !== '') {
         depositAmt = Math.abs(parseNumericCell(creditRaw));
       } else {
         const genericAmtRaw = pickCell(raw, undefined, [
@@ -7954,7 +8322,7 @@ export function runTwoWayCodAudit(params: {
         }
       }
 
-      if (depositAmt <= 0) return;
+      if (depositAmt <= 0 && !isRejectedAch) return;
 
       const description = String(
         pickCell(raw, undefined, [
@@ -7984,14 +8352,47 @@ export function runTwoWayCodAudit(params: {
         ]) || ''
       ).trim();
 
+      const dedupeKey = (transactionId || reference || '').trim().toUpperCase();
+      const isDuplicateRef = Boolean(dedupeKey && seenBankTxIds.has(dedupeKey));
+      if (dedupeKey) seenBankTxIds.add(dedupeKey);
+
+      const normalizedCredIban = (creditorIban || '').replace(/\s+/g, '').toUpperCase();
+      const ibanMismatch = Boolean(
+        normalizedExpectedIban &&
+          normalizedCredIban &&
+          normalizedCredIban !== normalizedExpectedIban
+      );
+
+      const attachmentPageNumber =
+        typeof raw._attachmentPageNumber === 'number' && raw._attachmentPageNumber > 0
+          ? raw._attachmentPageNumber
+          : sourceType === 'pdf_ach'
+          ? entry.rowIndex
+          : undefined;
+
       bankRows.push({
         id: `${file.id}_bank_${entry.rowIndex}`,
+        fileId: file.id,
         fileName: file.fileName,
         rowIndex: entry.rowIndex,
+        attachmentPageNumber,
         date: dateStr,
         amount: round2(depositAmt),
         description,
-        reference
+        reference,
+        sourceType,
+        achStatus,
+        achReason,
+        transactionId,
+        batchId,
+        extractedCashoutId,
+        extractedBrand,
+        creditorIban,
+        creditorBank,
+        creditorName,
+        debtorName,
+        isDuplicateRef,
+        ibanMismatch
       });
     });
   });
@@ -8232,7 +8633,7 @@ export function runTwoWayCodAudit(params: {
         const suspectHint =
           suspectedOmittedOrders.length > 0
             ? suspectedOmittedOrders[0].matchType === 'pair_net'
-              ? ` · مشتبه بسقوط بوليصتين: ${suspectedOmittedOrders[0].trackingKey} + ${suspectedOmittedOrders[0].pairWithTrackingKey}`
+              ? ` · مشتبه بسقوط بوليصتين: ${suspectedOmittedOrders[0].trackingKey} + ${rowSafePair(suspectedOmittedOrders[0])}`
               : ` · بوليصة مطابقة للفرق: ${suspectedOmittedOrders[0].trackingKey} (${suspectedOmittedOrders[0].sheetNetPayout.toLocaleString()} ج.م)`
             : '';
         reasonSummary = `عجز حقيقي في دفعة التحويل بقيمة ${Math.abs(unexplainedVariance).toLocaleString()} ج.م — المحوّل (${tx.cashoutAmount.toLocaleString()} ج.م) أقل من صافي بوالص الدفعة المستحق (${expectedFromOrdersNet.toLocaleString()} ج.م)${suspectHint}`;
@@ -8276,19 +8677,32 @@ export function runTwoWayCodAudit(params: {
     });
   });
 
-  // --- Layer 6: Bank Statement Auto-Matching against Cashouts ---
+  function rowSafePair(s: SuspectedOmittedOrder): string {
+    return s.pairWithTrackingKey || '';
+  }
+
+  // --- Layer 6: Smart Bank Statement & EG-ACH PDF Auto-Matching against Cashouts ---
   const hasBankStatementSheet = bankStatementFiles.length > 0;
+  const bankSuggestedMatches: BankSuggestedMatch[] = [];
+
   if (hasBankStatementSheet) {
     const bankTol = Math.max(toleranceEgp, 2);
     const isBostaDesc = (row: BankStatementRow): boolean => {
-      const txt = `${row.description} ${row.reference}`.toLowerCase();
+      const txt = `${row.description} ${row.reference} ${row.debtorName || ''}`.toLowerCase();
       return (
         txt.includes('bosta') ||
         txt.includes('بوسطة') ||
         txt.includes('بوسطه') ||
-        txt.includes('bostah')
+        txt.includes('bostah') ||
+        txt.includes('turbo') ||
+        txt.includes('تيربو') ||
+        txt.includes('aramex') ||
+        txt.includes('mylerz')
       );
     };
+    const isRejectedRow = (row: BankStatementRow): boolean =>
+      Boolean(row.achStatus && row.achStatus.toLowerCase().includes('reject'));
+
     const dayDiff = (bankDate: string, txDate: string): number | null => {
       const bMs = parseIsoDayMs(bankDate);
       const tMs = parseIsoDayMs(txDate);
@@ -8296,26 +8710,81 @@ export function runTwoWayCodAudit(params: {
       return Math.round((bMs - tMs) / 86400000);
     };
 
-    // Pass 1: Explicit Cashout ID in Bank description/reference
-    cashoutAudits.forEach(ca => {
-      if (ca.cashoutId.length < 5) return;
-      const needle = ca.cashoutId.toLowerCase();
-      const hit = bankRows.find(
-        br =>
-          !consumedBankRowIds.has(br.id) &&
-          (`${br.description} ${br.reference}`.toLowerCase().includes(needle))
-      );
-      if (hit) {
-        consumedBankRowIds.add(hit.id);
+    const applyBankHitToCashout = (
+      ca: CashoutForensicAuditEntry,
+      hit: BankStatementRow,
+      opts?: { combinedCashoutIds?: string[]; overrideStatus?: BankMatchStatus }
+    ) => {
+      const rejected = isRejectedRow(hit);
+      consumedBankRowIds.add(hit.id);
+      if (opts?.combinedCashoutIds && opts.combinedCashoutIds.length > 1) {
+        hit.matchedCashoutIds = opts.combinedCashoutIds;
+        hit.matchedCashoutId = opts.combinedCashoutIds[0];
+      } else {
         hit.matchedCashoutId = ca.cashoutId;
-        const diff = round2(hit.amount - ca.cashoutAmount);
-        hit.matchDiff = diff;
-        ca.bankMatchedDate = hit.date;
-        ca.bankMatchedAmount = hit.amount;
-        ca.bankMatchedDescription = hit.description;
-        ca.bankMatchedRef = hit.reference;
-        ca.bankDepositDiff = diff;
+      }
+      const diff = rejected ? -ca.cashoutAmount : round2(hit.amount - ca.cashoutAmount);
+      hit.matchDiff = diff;
+      ca.bankMatchedDate = hit.date;
+      ca.bankMatchedAmount = rejected ? 0 : hit.amount;
+      ca.bankMatchedDescription = hit.description;
+      ca.bankMatchedRef = hit.transactionId || hit.reference;
+      ca.bankDepositDiff = diff;
+      ca.bankSourceType = hit.sourceType;
+      ca.bankAchStatus = hit.achStatus;
+      ca.bankAchReason = hit.achReason;
+      ca.bankCreditorIban = hit.creditorIban;
+      ca.bankCreditorBank = hit.creditorBank;
+      ca.bankCreditorName = hit.creditorName;
+      ca.bankDebtorName = hit.debtorName;
+      ca.bankIbanMismatch = hit.ibanMismatch;
+      ca.bankMatchedFileId = hit.fileId;
+      ca.bankMatchedFileName = hit.fileName;
+      ca.bankMatchedPageNumber = hit.attachmentPageNumber;
+      if (opts?.combinedCashoutIds && opts.combinedCashoutIds.length > 1) {
+        ca.bankCombinedCashoutIds = opts.combinedCashoutIds;
+      }
+      if (rejected) {
+        ca.bankMatchStatus = 'bank_rejected_advice';
+      } else if (opts?.overrideStatus) {
+        ca.bankMatchStatus = opts.overrideStatus;
+      } else {
         ca.bankMatchStatus = diff < -bankTol ? 'bank_short_deposit' : 'bank_matched_exact';
+      }
+    };
+
+    // Pass 0: Manual explicit bank link overrides (bankRowId -> cashoutId)
+    Object.entries(manualBankMatches).forEach(([bankRowId, targetCashoutId]) => {
+      const br = bankRows.find(b => b.id === bankRowId && !consumedBankRowIds.has(b.id));
+      const ca = cashoutAudits.find(
+        c => c.cashoutId === targetCashoutId && c.bankMatchStatus === 'no_bank_sheet'
+      );
+      if (br && ca) {
+        applyBankHitToCashout(ca, br);
+      }
+    });
+
+    // Pass 1: Explicit Cashout ID in PDF Remittance (`extractedCashoutId`) or Bank description/reference
+    cashoutAudits.forEach(ca => {
+      if (ca.bankMatchStatus !== 'no_bank_sheet') return;
+      if (ca.cashoutId.length < 4) return;
+      const needle = ca.cashoutId.toLowerCase();
+      const hit =
+        bankRows.find(
+          br =>
+            !consumedBankRowIds.has(br.id) &&
+            !br.isDuplicateRef &&
+            br.extractedCashoutId &&
+            br.extractedCashoutId.toLowerCase() === needle
+        ) ||
+        bankRows.find(
+          br =>
+            !consumedBankRowIds.has(br.id) &&
+            !br.isDuplicateRef &&
+            `${br.description} ${br.reference}`.toLowerCase().includes(needle)
+        );
+      if (hit) {
+        applyBankHitToCashout(ca, hit);
       }
     });
 
@@ -8324,7 +8793,7 @@ export function runTwoWayCodAudit(params: {
       if (ca.bankMatchStatus !== 'no_bank_sheet') return;
       const candidates = bankRows
         .filter(br => {
-          if (consumedBankRowIds.has(br.id)) return false;
+          if (consumedBankRowIds.has(br.id) || br.isDuplicateRef || isRejectedRow(br)) return false;
           const d = dayDiff(br.date, ca.date);
           if (d !== null && (d < -2 || d > 10)) return false;
           const exactDiff = Math.abs(br.amount - ca.cashoutAmount);
@@ -8345,25 +8814,85 @@ export function runTwoWayCodAudit(params: {
 
       const best = candidates[0];
       if (best) {
-        consumedBankRowIds.add(best.id);
-        best.matchedCashoutId = ca.cashoutId;
-        const diff = round2(best.amount - ca.cashoutAmount);
-        best.matchDiff = diff;
-        ca.bankMatchedDate = best.date;
-        ca.bankMatchedAmount = best.amount;
-        ca.bankMatchedDescription = best.description;
-        ca.bankMatchedRef = best.reference;
-        ca.bankDepositDiff = diff;
-        ca.bankMatchStatus = 'bank_matched_exact';
+        applyBankHitToCashout(ca, best, { overrideStatus: 'bank_matched_exact' });
       }
     });
 
-    // Pass 3: Bosta-tagged Short Deposit in date window
+    // Pass 2B: Combined Multi-Cashout Deposit (1 bank deposit covering 2 or 3 cashouts merged together)
+    const unmatchedCashouts = cashoutAudits.filter(c => c.bankMatchStatus === 'no_bank_sheet');
+    if (unmatchedCashouts.length >= 2) {
+      const unclaimedBankRows = bankRows.filter(
+        br => !consumedBankRowIds.has(br.id) && !br.isDuplicateRef && !isRejectedRow(br) && br.amount > 0
+      );
+      unclaimedBankRows.forEach(br => {
+        if (consumedBankRowIds.has(br.id)) return;
+        const nearby = cashoutAudits.filter(c => {
+          if (c.bankMatchStatus !== 'no_bank_sheet') return false;
+          const d = dayDiff(br.date, c.date);
+          return d === null || (d >= -2 && d <= 8);
+        });
+        if (nearby.length < 2 || nearby.length > 40) return;
+
+        let matchedPair: CashoutForensicAuditEntry[] | null = null;
+        for (let i = 0; i < nearby.length && !matchedPair; i++) {
+          for (let j = i + 1; j < nearby.length; j++) {
+            const sum2 = round2(nearby[i].cashoutAmount + nearby[j].cashoutAmount);
+            if (Math.abs(br.amount - sum2) <= bankTol || Math.abs(br.amount - (sum2 - 25)) <= 3) {
+              matchedPair = [nearby[i], nearby[j]];
+              break;
+            }
+          }
+        }
+        if (!matchedPair && nearby.length <= 25) {
+          for (let i = 0; i < nearby.length && !matchedPair; i++) {
+            for (let j = i + 1; j < nearby.length && !matchedPair; j++) {
+              for (let k = j + 1; k < nearby.length; k++) {
+                const sum3 = round2(
+                  nearby[i].cashoutAmount + nearby[j].cashoutAmount + nearby[k].cashoutAmount
+                );
+                if (Math.abs(br.amount - sum3) <= bankTol || Math.abs(br.amount - (sum3 - 25)) <= 3) {
+                  matchedPair = [nearby[i], nearby[j], nearby[k]];
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (matchedPair) {
+          const ids = matchedPair.map(m => m.cashoutId);
+          const totalSum = round2(matchedPair.reduce((s, m) => s + m.cashoutAmount, 0));
+          consumedBankRowIds.add(br.id);
+          br.matchedCashoutIds = ids;
+          br.matchedCashoutId = ids[0];
+          br.matchDiff = round2(br.amount - totalSum);
+          matchedPair.forEach(m => {
+            m.bankMatchStatus = 'bank_matched_exact';
+            m.bankMatchedDate = br.date;
+            m.bankMatchedAmount = br.amount;
+            m.bankMatchedDescription = `تحويل مجمّع (${ids.join(' + ')}) · ${br.description}`;
+            m.bankMatchedRef = br.transactionId || br.reference;
+            m.bankDepositDiff = br.matchDiff;
+            m.bankSourceType = br.sourceType;
+            m.bankCreditorIban = br.creditorIban;
+            m.bankCreditorBank = br.creditorBank;
+            m.bankCreditorName = br.creditorName;
+            m.bankDebtorName = br.debtorName;
+            m.bankIbanMismatch = br.ibanMismatch;
+            m.bankMatchedFileId = br.fileId;
+            m.bankMatchedFileName = br.fileName;
+            m.bankMatchedPageNumber = br.attachmentPageNumber;
+            m.bankCombinedCashoutIds = ids;
+          });
+        }
+      });
+    }
+
+    // Pass 3: Carrier-tagged Short Deposit in date window
     cashoutAudits.forEach(ca => {
       if (ca.bankMatchStatus !== 'no_bank_sheet') return;
       const candidates = bankRows
         .filter(br => {
-          if (consumedBankRowIds.has(br.id)) return false;
+          if (consumedBankRowIds.has(br.id) || br.isDuplicateRef || isRejectedRow(br)) return false;
           if (!isBostaDesc(br)) return false;
           const d = dayDiff(br.date, ca.date);
           if (d !== null && (d < -2 || d > 10)) return false;
@@ -8376,16 +8905,47 @@ export function runTwoWayCodAudit(params: {
         });
       const best = candidates[0];
       if (best) {
-        consumedBankRowIds.add(best.id);
-        best.matchedCashoutId = ca.cashoutId;
-        const diff = round2(best.amount - ca.cashoutAmount);
-        best.matchDiff = diff;
-        ca.bankMatchedDate = best.date;
-        ca.bankMatchedAmount = best.amount;
-        ca.bankMatchedDescription = best.description;
-        ca.bankMatchedRef = best.reference;
-        ca.bankDepositDiff = diff;
-        ca.bankMatchStatus = 'bank_short_deposit';
+        applyBankHitToCashout(ca, best, { overrideStatus: 'bank_short_deposit' });
+      }
+    });
+
+    // Pass 3B: Fuzzy Smart Suggestions (±5 business days & up to 50 EGP bank/transfer fee variance)
+    const stillUnmatchedCashouts = cashoutAudits.filter(c => c.bankMatchStatus === 'no_bank_sheet');
+    const stillUnclaimedBank = bankRows.filter(
+      br => !consumedBankRowIds.has(br.id) && !br.isDuplicateRef && !isRejectedRow(br) && br.amount > 0
+    );
+    stillUnmatchedCashouts.forEach(ca => {
+      const candidate = stillUnclaimedBank
+        .map(br => {
+          const d = dayDiff(br.date, ca.date);
+          const diffAmt = round2(br.amount - ca.cashoutAmount);
+          const absAmtDiff = Math.abs(diffAmt);
+          const inWindow = d === null || (d >= -4 && d <= 12);
+          if (!inWindow || absAmtDiff > 55) return null;
+          return { br, d, diffAmt, absAmtDiff };
+        })
+        .filter((x): x is NonNullable<typeof x> => Boolean(x))
+        .sort((a, b) => a.absAmtDiff - b.absAmtDiff)[0];
+
+      if (candidate) {
+        const suggestion: BankSuggestedMatch = {
+          bankRowId: candidate.br.id,
+          bankDate: candidate.br.date,
+          bankAmount: candidate.br.amount,
+          bankDescription: candidate.br.description,
+          bankReference: candidate.br.transactionId || candidate.br.reference,
+          cashoutIds: [ca.cashoutId],
+          totalCashoutAmount: ca.cashoutAmount,
+          diff: candidate.diffAmt,
+          confidence: candidate.absAmtDiff <= 26 ? 'high' : 'medium',
+          reason:
+            candidate.diffAmt < 0
+              ? `فرق ${Math.abs(candidate.diffAmt)} ج.م (محتمل مصاريف تحويل بنكي)${candidate.d !== null ? ` · فرق ${candidate.d} يوم` : ''}`
+              : `فرق +${candidate.diffAmt} ج.م${candidate.d !== null ? ` · فرق ${candidate.d} يوم` : ''}`
+        };
+        ca.bankSuggestedMatch = suggestion;
+        candidate.br.suggestedMatch = suggestion;
+        bankSuggestedMatches.push(suggestion);
       }
     });
 
@@ -8727,11 +9287,16 @@ export function runTwoWayCodAudit(params: {
   const bankMatchedEntries = cashoutAudits.filter(c => c.bankMatchStatus === 'bank_matched_exact');
   const bankShortEntries = cashoutAudits.filter(c => c.bankMatchStatus === 'bank_short_deposit');
   const bankMissingEntries = cashoutAudits.filter(
-    c => c.bankMatchStatus === 'bank_missing_deposit'
+    c => c.bankMatchStatus === 'bank_missing_deposit' || c.bankMatchStatus === 'bank_rejected_advice'
   );
   const bankOutsideRangeCount = cashoutAudits.filter(
     c => c.bankMatchStatus === 'bank_outside_range'
   ).length;
+  const bankRejectedCount = cashoutAudits.filter(
+    c => c.bankMatchStatus === 'bank_rejected_advice'
+  ).length;
+  const bankIbanMismatchCount = bankRows.filter(b => b.ibanMismatch).length;
+  const bankDuplicateRefCount = bankRows.filter(b => b.isDuplicateRef).length;
 
   const bankMatchedAmount = round2(
     bankMatchedEntries.reduce((s, c) => s + (c.bankMatchedAmount ?? c.cashoutAmount), 0)
@@ -8752,6 +9317,10 @@ export function runTwoWayCodAudit(params: {
     bankDateRange,
     txDateRange,
     bankRows,
+    bankSuggestedMatches,
+    bankRejectedCount,
+    bankIbanMismatchCount,
+    bankDuplicateRefCount,
     shortCashoutCount: shortCashoutEntries.length,
     shortCashoutDeficitTotal,
     verifiedCashoutCount,
@@ -9659,7 +10228,7 @@ export function buildWhatsappClaimMessage(
     );
     result.shortPaid.slice(0, 15).forEach((item, i) => {
       lines.push(
-        `${i + 1}) بوليصة: ${item.trackingKey} | محوّل: ${item.sheetNetPayout.toLocaleString()} ج.م من أصل ${(item.expectation?.expectedNetPayout || 0).toLocaleString()} ج.م (عجز ${Math.abs(item.netVariance).toLocaleString()} ج.م)`
+        `${i + 1}) بوليصة: ${item.trackingKey} | محوّل: ${item.sheetNetPayout.toLocaleString()} ج.م من أصل ${(item.expectation?.expectedCarrierBankNet ?? item.expectation?.expectedNetPayout ?? 0).toLocaleString()} ج.م (عجز ${Math.abs(item.netVariance).toLocaleString()} ج.م)`
       );
     });
     lines.push('');

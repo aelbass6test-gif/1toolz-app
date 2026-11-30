@@ -107,7 +107,7 @@ export const InventoryAudit: React.FC<InventoryAuditProps> = ({ settings, setSet
                 setSharedAudits(list);
                 setLoadingShared(false);
             },
-            15000,
+            30000,
             (error) => {
                 console.warn('[InventoryAudit] Polling notice:', error?.message);
                 setLoadingShared(false);

@@ -22,6 +22,7 @@ import {
   isBosta, 
   getOrderProductCost,
   isSheetReconciledOrder,
+  isAllInclusiveSheetOrder,
   getCompanySpecificFees,
   getEffectiveInsuranceRate,
   getEffectiveInspectionFee,
@@ -141,7 +142,7 @@ export const OrderSlideOverDrawer: React.FC<OrderSlideOverDrawerProps> = ({
   const insuranceRate = getEffectiveInsuranceRate(order, settings);
 
   const isBostaSheetImport = order.platform === 'bosta_sheet_import';
-  const isAllInclusiveSheet = isBostaSheetImport && order.sheetFeeBillingMode !== 'store_company_fees';
+  const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
   const sheetActualCarrierFee = isAllInclusiveSheet ? getBostaSheetActualCarrierFee(order) : 0;
 
   const isInsured = isPos || isAllInclusiveSheet ? false : (order.isInsured ?? true);

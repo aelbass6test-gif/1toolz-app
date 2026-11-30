@@ -81,6 +81,7 @@ const PATH_TITLES: { [key: string]: string } = {
     '/discounts': 'كوبونات الخصم',
     '/shipping': 'الشحن واللوجستيات',
     '/wallet': 'المحفظة الماليّة المركزيّة',
+    '/shipping-wallet': 'محفظة مصاريف الشحن المقدم',
     '/treasury': 'الخزائن وصناديق السيولة',
     '/expenses': 'المصروفات والتكاليف العامة',
     '/employees-payroll': 'كشوف المرتبات والأجور',

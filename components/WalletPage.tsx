@@ -8,14 +8,15 @@ import {
   CheckCircle, Clock, ShieldCheck, Sparkles, Building2, Landmark, ArrowRightLeft, RefreshCw,
   FileSpreadsheet, Download, HelpCircle, PhoneCall, CheckCircle2, XCircle, ArrowRight, ExternalLink, ShieldAlert, Package, MapPin, User
 } from 'lucide-react';
-import { Wallet, Transaction, Order, Settings, TransactionCategory, WithdrawRequest, WalletSettings, BankAccount, Treasury, GovernanceCorrectionRequest, QuotaWalletTransaction } from '../types';
+import { Wallet, Transaction, Order, Settings, TransactionCategory, WithdrawRequest, WalletSettings, BankAccount, Treasury, GovernanceCorrectionRequest, QuotaWalletTransaction, ShippingPointsTransaction } from '../types';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ConfirmationModal } from './ConfirmationModal';
-import { calculateOrderProfitLoss, calculateOrderShippingAndFees, getAdvancePaymentCustodyName, stripConfidentialSheetDetailsFromNote } from '../utils/financials';
+import { calculateOrderProfitLoss, calculateOrderShippingAndFees, extractOrderNumberFromWalletTx, getAdvancePaymentCustodyName, getOrderWalletSlot, isAllInclusiveSheetOrder, isOrderReversalWalletTx, stripConfidentialSheetDetailsFromNote } from '../utils/financials';
 import { getStoreOwnedOrders } from '../utils/merchantProducts';
 import { CustodyLedger } from './AccountingReports';
 import { triggerCelebration } from '../utils/celebration';
 import { ensureStoreCommerceState, getCachedPlatformCommercialCatalog } from '../utils/commerceEcosystem';
+import { applyShippingPointsDeltaToSettings, isShippingPointsPaidOrder } from '../utils/shippingPointsWallet';
 import { inAppToast } from '../utils/inAppAlert';
 import { deleteStoreItems, isExplicitlyDeleted } from '../services/databaseService';
 
@@ -71,6 +72,9 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
   const [inspectedOrder, setInspectedOrder] = useState<Order | null>(null);
   const [showQuotaTransferModal, setShowQuotaTransferModal] = useState(false);
   const [quotaTransferAmount, setQuotaTransferAmount] = useState('500');
+  const [showShippingPointsTopupModal, setShowShippingPointsTopupModal] = useState(false);
+  const [shippingPointsTopupAmount, setShippingPointsTopupAmount] = useState('500');
+  const [showShippingPointsHistoryModal, setShowShippingPointsHistoryModal] = useState(false);
   const [correctionModalTx, setCorrectionModalTx] = useState<any | null>(null);
   const [correctionReason, setCorrectionReason] = useState('');
   
@@ -388,8 +392,28 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
 
     const currentTxs = wallet?.transactions || [];
 
-    // 1. Detect duplicate transaction IDs (e.g., from previous StrictMode double-push)
+    // 1. Detect duplicate transaction IDs OR duplicate semantic per-order slots (when order has no reversal and no duplicate live orders)
+    const orderNumCounts = new Map<string, number>();
+    const liveOrderByNum = new Map<string, Order>();
+    orders.forEach(o => {
+      const numKey = String(o.orderNumber || '').trim().toUpperCase();
+      if (!numKey) return;
+      orderNumCounts.set(numKey, (orderNumCounts.get(numKey) || 0) + 1);
+      if (!liveOrderByNum.has(numKey)) liveOrderByNum.set(numKey, o);
+    });
+
+    const reversedOrderKeys = new Set<string>();
+    const reversedOrderIds = new Set<string>();
+    currentTxs.forEach(tx => {
+      if (isOrderReversalWalletTx(tx)) {
+        const numKey = extractOrderNumberFromWalletTx(tx);
+        if (numKey) reversedOrderKeys.add(numKey);
+        if (tx.orderId) reversedOrderIds.add(String(tx.orderId));
+      }
+    });
+
     const seenCheck = new Set<string>();
+    const seenSlotCheck = new Set<string>();
     let hasDuplicates = false;
     for (const tx of currentTxs) {
       if (seenCheck.has(tx.id)) {
@@ -397,6 +421,20 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
         break;
       }
       seenCheck.add(tx.id);
+
+      const slotInfo = getOrderWalletSlot(tx);
+      if (
+        slotInfo &&
+        !reversedOrderKeys.has(slotInfo.orderNumberKey) &&
+        !(tx.orderId && reversedOrderIds.has(String(tx.orderId))) &&
+        (orderNumCounts.get(slotInfo.orderNumberKey) || 0) <= 1
+      ) {
+        if (seenSlotCheck.has(slotInfo.compositeKey)) {
+          hasDuplicates = true;
+          break;
+        }
+        seenSlotCheck.add(slotInfo.compositeKey);
+      }
     }
 
     const getSheetActualCarrierFee = (o: Order): number => {
@@ -427,8 +465,8 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
     // 2. Detect 0-COD all-inclusive bosta_sheet_import orders that got bogus deposits, missed shipping, or got under-deducted (base shippingFee instead of actual Bosta total fees)
     const zeroCodSheetOrders = orders.filter(
       o =>
-        o.platform === 'bosta_sheet_import' &&
-        o.sheetFeeBillingMode !== 'store_company_fees' &&
+        !isShippingPointsPaidOrder(o) &&
+        isAllInclusiveSheetOrder(o) &&
         getEffectiveOrderCod(o) === 0
     );
     const zeroCodOrderIds = new Set(zeroCodSheetOrders.map(o => o.id));
@@ -520,16 +558,61 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
       let changed = false;
       let balanceDelta = 0;
 
-      // Step A: Deduplicate by tx.id, strip bogus 0-COD deposits, & upgrade under-deducted 0-COD shipping txs to actual Bosta fees
+      // Step A: Deduplicate by tx.id AND semantic per-order slot, strip bogus 0-COD deposits, & upgrade under-deducted 0-COD shipping txs
+      // For semantic per-order slot collisions (e.g. re-imported sheet order leaving orphaned old txs), keep the tx tied to the live order (or latest by date).
+      const bestSlotTxIdMap = new Map<string, string>();
+      const bestSlotRankMap = new Map<string, { matchesLive: number; timeMs: number }>();
+      prevTxs.forEach(tx => {
+        const slotInfo = getOrderWalletSlot(tx);
+        if (!slotInfo) return;
+        if (
+          reversedOrderKeys.has(slotInfo.orderNumberKey) ||
+          (tx.orderId && reversedOrderIds.has(String(tx.orderId))) ||
+          (orderNumCounts.get(slotInfo.orderNumberKey) || 0) > 1
+        ) {
+          return;
+        }
+        const liveOrd = liveOrderByNum.get(slotInfo.orderNumberKey);
+        const matchesLive = liveOrd && tx.orderId === liveOrd.id ? 1 : 0;
+        const timeMs = new Date(tx.date || 0).getTime() || 0;
+        const prevBest = bestSlotRankMap.get(slotInfo.compositeKey);
+        if (
+          !prevBest ||
+          matchesLive > prevBest.matchesLive ||
+          (matchesLive === prevBest.matchesLive && timeMs > prevBest.timeMs)
+        ) {
+          bestSlotRankMap.set(slotInfo.compositeKey, { matchesLive, timeMs });
+          bestSlotTxIdMap.set(slotInfo.compositeKey, tx.id);
+        }
+      });
+
       const seenIds = new Set<string>();
+      const seenSlots = new Set<string>();
       const cleanedTxs: Transaction[] = [];
+      const removedDuplicateIds: string[] = [];
 
       for (const tx of prevTxs) {
-        const isDuplicate = seenIds.has(tx.id);
+        const isDuplicateId = seenIds.has(tx.id);
+        const slotInfo = getOrderWalletSlot(tx);
+        const canDedupeSlot = Boolean(
+          slotInfo &&
+          !reversedOrderKeys.has(slotInfo.orderNumberKey) &&
+          !(tx.orderId && reversedOrderIds.has(String(tx.orderId))) &&
+          (orderNumCounts.get(slotInfo.orderNumberKey) || 0) <= 1
+        );
+        const preferredIdForSlot = slotInfo ? bestSlotTxIdMap.get(slotInfo.compositeKey) : undefined;
+        const isDuplicateSlot = Boolean(
+          canDedupeSlot &&
+          slotInfo &&
+          ((preferredIdForSlot && tx.id !== preferredIdForSlot) || seenSlots.has(slotInfo.compositeKey))
+        );
         const isBogusZeroDeposit = isBogusZeroDepositTx(tx);
 
-        if (isDuplicate || isBogusZeroDeposit) {
+        if (isDuplicateId || isDuplicateSlot || isBogusZeroDeposit) {
           changed = true;
+          if ((isDuplicateSlot || isBogusZeroDeposit) && !isDuplicateId && tx.id) {
+            removedDuplicateIds.push(tx.id);
+          }
           if (tx.type === 'إيداع' && tx.status === 'completed') {
             balanceDelta -= Number(tx.amount) || 0;
           } else if (tx.type === 'سحب' && tx.status !== 'cancelled') {
@@ -538,6 +621,9 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
           continue;
         }
         seenIds.add(tx.id);
+        if (canDedupeSlot && slotInfo) {
+          seenSlots.add(slotInfo.compositeKey);
+        }
 
         if (tx.type === 'سحب' && tx.category === 'shipping' && tx.orderId && zeroCodById.has(tx.orderId)) {
           const ord = zeroCodById.get(tx.orderId)!;
@@ -632,13 +718,21 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
 
       if (!changed) return prev;
 
+      if (activeStoreId && removedDuplicateIds.length > 0) {
+        const storeForCleanup = activeStoreId;
+        const idsToDelete = [...removedDuplicateIds];
+        queueMicrotask(() => {
+          void deleteStoreItems(storeForCleanup, 'transactions', idsToDelete);
+        });
+      }
+
       return {
         ...prev,
         balance: Math.round(((Number(prev.balance) || 0) + balanceDelta) * 100) / 100,
         transactions: [...txsToAdd, ...cleanedTxs]
       };
     });
-  }, [orders, wallet?.transactions, setWallet, settings]);
+  }, [orders, wallet?.transactions, setWallet, settings, activeStoreId]);
 
 
   const findRelatedOrderForItem = (item: any): Order | null => {
@@ -1595,52 +1689,102 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
               </div>
             </motion.div>
 
-            {/* Unified Quota Wallet Bridge Strip */}
+            {/* Unified Quota Wallet & Shipping Points Bridge Strips */}
             {(() => {
               const cState = ensureStoreCommerceState(settings, activeStoreId);
               const catalog = getCachedPlatformCommercialCatalog();
               const cashbackPct = catalog.internalTransferCashbackPercent || 10;
+              const pointsBalance = Number(cState.shippingPointsBalance || 0);
+              const pointsTxs = cState.shippingPointsTransactions || [];
               return (
-                <div className="bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-900/50 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
-                  <div className="flex items-start gap-3">
-                    <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-[#008060] dark:text-emerald-400 flex items-center justify-center shrink-0">
-                      <Sparkles size={18} />
-                    </div>
-                    <div>
-                      <div className="text-xs font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
-                        <span>محفظة الكوتا التشغيلية الموحدة (للباقات والموديولات)</span>
-                        <span className="font-mono text-[#008060] dark:text-emerald-400 tabular-nums">
-                          {cState.quotaWalletBalance.toLocaleString()} ج.م
-                        </span>
-                        <span className="text-slate-400">·</span>
-                        <span className="font-mono text-slate-600 dark:text-slate-300 tabular-nums">
-                          {cState.rolloverOrdersBalance.toLocaleString()} أوردر دائم
-                        </span>
+                <div className="space-y-3">
+                  <div className="bg-white dark:bg-slate-900 border border-emerald-200/80 dark:border-emerald-900/50 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
+                    <div className="flex items-start gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-[#008060] dark:text-emerald-400 flex items-center justify-center shrink-0">
+                        <Sparkles size={18} />
                       </div>
-                      <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
-                        معزولة محاسبياً عن أرباح مبيعاتك — التحويل من أرباحك المتاحة يمنحك كاش باك +{cashbackPct}% رصيداً إضافياً فورياً.
-                      </p>
+                      <div>
+                        <div className="text-xs font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+                          <span>محفظة الكوتا التشغيلية الموحدة (للباقات والموديولات)</span>
+                          <span className="font-mono text-[#008060] dark:text-emerald-400 tabular-nums">
+                            {cState.quotaWalletBalance.toLocaleString()} ج.م
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span className="font-mono text-slate-600 dark:text-slate-300 tabular-nums">
+                            {cState.rolloverOrdersBalance.toLocaleString()} أوردر دائم
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          معزولة محاسبياً عن أرباح مبيعاتك — التحويل من أرباحك المتاحة يمنحك كاش باك +{cashbackPct}% رصيداً إضافياً فورياً.
+                        </p>
+                      </div>
                     </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => setShowQuotaTransferModal(true)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#008060] hover:bg-[#006e52] text-white text-xs font-black transition-all cursor-pointer"
-                    >
-                      <ArrowRightLeft size={14} />
-                      <span>تحويل أرباح لمحفظة الكوتا (+{cashbackPct}%)</span>
-                    </button>
-                    {activeStoreId && (
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => navigate(`/store/${activeStoreId}/subscription`)}
+                        onClick={() => setShowQuotaTransferModal(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#008060] hover:bg-[#006e52] text-white text-xs font-black transition-all cursor-pointer"
+                      >
+                        <ArrowRightLeft size={14} />
+                        <span>تحويل أرباح لمحفظة الكوتا (+{cashbackPct}%)</span>
+                      </button>
+                      {activeStoreId && (
+                        <button
+                          type="button"
+                          onClick={() => navigate(`/store/${activeStoreId}/subscription`)}
+                          className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-black transition-all cursor-pointer"
+                        >
+                          <span>إدارة الباقة والموديولات</span>
+                          <ChevronLeft size={14} />
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {/* Prepaid Shipping Wallet Card (Isolated Prepaid Shipping Ledger) */}
+                  <div className="bg-white dark:bg-slate-900 border border-indigo-200/80 dark:border-indigo-900/50 rounded-2xl p-4 sm:p-5 flex flex-col md:flex-row md:items-center justify-between gap-4 shadow-xs">
+                    <div className="flex items-start gap-3">
+                      <div className="w-10 h-10 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 flex items-center justify-center shrink-0">
+                        <Truck size={18} />
+                      </div>
+                      <div>
+                        <div className="text-xs font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+                          <span>محفظة مصاريف الشحن المقدم (سداد الشحن حسب إعدادات الشركة)</span>
+                          <span className="font-mono text-indigo-600 dark:text-indigo-400 tabular-nums px-2 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/40">
+                            {pointsBalance.toLocaleString()} ج.م
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          معزولة عن المحفظة المالية المركزية — تُشحن بالجنيه ويُخصم منها الشحن والتأمين والضريبة والـ COD مقدماً حسب إعدادات شركة الشحن، ليصل كامل التحصيل للمحفظة المركزية (مع خصم فرق الوزن/الحجم فقط إن وُجد).
+                        </p>
+                      </div>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setShowShippingPointsTopupModal(true)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black transition-all cursor-pointer"
+                      >
+                        <ArrowRightLeft size={14} />
+                        <span>شحن محفظة الشحن من الأرباح</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowShippingPointsHistoryModal(true)}
                         className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-black transition-all cursor-pointer"
                       >
-                        <span>إدارة الباقة والموديولات</span>
+                        <History size={14} />
+                        <span>سجل الشحن المقدم ({pointsTxs.length})</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => navigate(activeStoreId ? `/store/${activeStoreId}/shipping-wallet` : '/shipping-wallet')}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-indigo-50 hover:bg-indigo-100 dark:bg-indigo-950/50 dark:hover:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-800/60 text-xs font-black transition-all cursor-pointer"
+                      >
+                        <span>فتح الصفحة المستقلة</span>
                         <ChevronLeft size={14} />
                       </button>
-                    )}
+                    </div>
                   </div>
                 </div>
               );
@@ -4073,6 +4217,162 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
               </button>
             </div>
           </form>
+        </div>
+      )}
+
+      {/* Modal: Internal Transfer from Available Profits to Shipping Points Wallet (1 EGP = 1 Point) */}
+      {showShippingPointsTopupModal && (
+        <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm" onClick={() => setShowShippingPointsTopupModal(false)}>
+          <form
+            onClick={e => e.stopPropagation()}
+            onSubmit={e => {
+              e.preventDefault();
+              const amt = Math.round(Number(shippingPointsTopupAmount) * 100) / 100;
+              if (!Number.isFinite(amt) || amt <= 0) {
+                inAppToast('أدخل مبلغاً صحيحاً أكبر من الصفر.', 'warning');
+                return;
+              }
+              if (amt > walletStats.availableToWithdraw) {
+                inAppToast(`الرصيد المتاح للسحب (${walletStats.availableToWithdraw.toLocaleString()} ج.م) غير كافٍ.`, 'error');
+                return;
+              }
+              const nowIso = new Date().toISOString();
+              const txId = `SPT-TOP-${Date.now()}`;
+
+              setWallet(prev => ({
+                ...prev,
+                balance: Number(((prev.balance || 0) - amt).toFixed(2)),
+                transactions: [
+                  {
+                    id: txId,
+                    type: 'سحب',
+                    amount: amt,
+                    date: nowIso,
+                    status: 'completed',
+                    category: 'shipping',
+                    note: `شحن محفظة مصاريف الشحن المقدم (${amt.toLocaleString()} ج.م)`,
+                    details: { destinationType: 'shipping_points_wallet' }
+                  },
+                  ...(prev.transactions || [])
+                ]
+              }));
+
+              setSettings(prev =>
+                applyShippingPointsDeltaToSettings({
+                  settings: prev,
+                  storeId: activeStoreId,
+                  deltaPoints: amt,
+                  type: 'topup_from_wallet',
+                  txId,
+                  titleAr: `شحن محفظة الشحن المقدم من الأرباح المتاحة (+${amt.toLocaleString()} ج.م)`,
+                  notes: 'تحويل فوري من المحفظة المالية المركزية',
+                  performedBy: currentUser?.fullName || currentUser?.name || 'صاحب المتجر'
+                }).nextSettings
+              );
+
+              setShowShippingPointsTopupModal(false);
+              inAppToast(`تم شحن ${amt.toLocaleString()} ج.م في محفظة الشحن المقدم بنجاح!`, 'success');
+            }}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-md p-6 shadow-2xl space-y-4 text-right"
+          >
+            <div className="flex items-center justify-between border-b border-slate-100 dark:border-slate-800 pb-3">
+              <h3 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <Truck size={18} className="text-indigo-600" />
+                <span>شحن محفظة الشحن المقدم من الأرباح</span>
+              </h3>
+              <button type="button" onClick={() => setShowShippingPointsTopupModal(false)} className="text-slate-400 hover:text-slate-700">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="p-3 rounded-xl bg-indigo-50 dark:bg-indigo-950/30 border border-indigo-200 dark:border-indigo-800 text-xs font-bold text-slate-700 dark:text-slate-200 flex justify-between">
+              <span>المتاح للتحويل من أرباحك:</span>
+              <span className="font-mono font-black text-indigo-600 dark:text-indigo-400 tabular-nums">{walletStats.availableToWithdraw.toLocaleString()} ج.م</span>
+            </div>
+            <div>
+              <label className="block text-xs font-bold text-slate-600 dark:text-slate-400 mb-1">المبلغ المطلوب شحنه (ج.م)</label>
+              <input
+                type="number"
+                min={1}
+                step="any"
+                value={shippingPointsTopupAmount}
+                onChange={e => setShippingPointsTopupAmount(e.target.value)}
+                className="w-full bg-slate-50 dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-mono font-black text-slate-900 dark:text-white"
+                required
+              />
+              <p className="text-[11px] text-slate-500 mt-1.5">
+                يُخصص هذا الرصيد لسداد مصاريف الشحن والتأمين والمعاينة والـ COD مقدماً حسب إعدادات شركة الشحن، بحيث ينزل كامل مبلغ التحصيل في المحفظة المركزية.
+              </p>
+            </div>
+            <div className="flex gap-2 pt-2">
+              <button type="submit" className="flex-1 py-2.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer">
+                شحن محفظة الشحن الآن
+              </button>
+              <button type="button" onClick={() => setShowShippingPointsTopupModal(false)} className="px-4 py-2.5 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 text-xs font-bold cursor-pointer">
+                إلغاء
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {/* Modal: Prepaid Shipping Wallet Transaction Ledger */}
+      {showShippingPointsHistoryModal && (
+        <div className="fixed inset-0 z-[130] flex items-center justify-center p-4 bg-slate-950/60 backdrop-blur-sm" onClick={() => setShowShippingPointsHistoryModal(false)}>
+          <div
+            onClick={e => e.stopPropagation()}
+            className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl w-full max-w-2xl max-h-[85vh] flex flex-col shadow-2xl text-right overflow-hidden"
+          >
+            <div className="flex items-center justify-between px-6 py-4 border-b border-slate-100 dark:border-slate-800">
+              <div>
+                <h3 className="text-base font-black text-slate-900 dark:text-white flex items-center gap-2">
+                  <History size={18} className="text-indigo-600" />
+                  <span>سجل حركات محفظة الشحن المقدم</span>
+                </h3>
+                <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                  الرصيد الحالي: {Number(ensureStoreCommerceState(settings, activeStoreId).shippingPointsBalance || 0).toLocaleString()} ج.م
+                </p>
+              </div>
+              <button type="button" onClick={() => setShowShippingPointsHistoryModal(false)} className="text-slate-400 hover:text-slate-700">
+                <X size={18} />
+              </button>
+            </div>
+            <div className="p-5 overflow-y-auto space-y-2.5">
+              {(() => {
+                const txs: ShippingPointsTransaction[] = ensureStoreCommerceState(settings, activeStoreId).shippingPointsTransactions || [];
+                if (txs.length === 0) {
+                  return (
+                    <div className="py-12 text-center text-xs font-bold text-slate-400">
+                      لا توجد حركات في محفظة الشحن المقدم حتى الآن.
+                    </div>
+                  );
+                }
+                return txs.map(tx => {
+                  const isCredit = tx.pointsDelta >= 0;
+                  return (
+                    <div key={tx.id} className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200/70 dark:border-slate-700/70 flex items-center justify-between gap-3">
+                      <div className="min-w-0">
+                        <div className="text-xs font-black text-slate-900 dark:text-white">{tx.titleAr}</div>
+                        <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                          {new Date(tx.date).toLocaleString('ar-EG')}
+                          {tx.orderNumber ? ` · طلب #${tx.orderNumber}` : ''}
+                          {tx.performedBy ? ` · ${tx.performedBy}` : ''}
+                        </div>
+                        {tx.notes && <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">{tx.notes}</div>}
+                      </div>
+                      <div className="text-left shrink-0">
+                        <div className={`text-sm font-black font-mono tabular-nums ${isCredit ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                          {isCredit ? '+' : ''}{tx.pointsDelta.toLocaleString()} ج.م
+                        </div>
+                        <div className="text-[10px] font-mono tabular-nums text-slate-400">
+                          الرصيد: {tx.balanceAfter.toLocaleString()} ج.م
+                        </div>
+                      </div>
+                    </div>
+                  );
+                });
+              })()}
+            </div>
+          </div>
         </div>
       )}
 

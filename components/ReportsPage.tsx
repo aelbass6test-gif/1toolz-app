@@ -6,7 +6,7 @@ import { FinancialPnLDashboard } from './FinancialPnLDashboard';
 import { AccountingReports, CustodyLedger } from './AccountingReports';
 import { PeriodClosingModal } from './PeriodClosingModal';
 import { PartnerExitModal } from './PartnerExitModal';
-import { calculateOrderProfitLoss, calculateCodFee, getLatestProductCost, isBosta, calculateInsuranceFee, calculateBostaVat, getOrderProductCost, getStandardShippingFee, resolveCashHolderName, resolveItemCatalogPrice, findProductInSettings, getCompanySpecificFees, getEffectiveInsuranceRate, getEffectiveInspectionFee, getEffectiveReturnShippingFee } from '../utils/financials';
+import { calculateOrderProfitLoss, calculateCodFee, getLatestProductCost, isBosta, calculateInsuranceFee, calculateBostaVat, getOrderProductCost, getStandardShippingFee, resolveCashHolderName, resolveItemCatalogPrice, findProductInSettings, getCompanySpecificFees, getEffectiveInsuranceRate, getEffectiveInspectionFee, getEffectiveReturnShippingFee, isAllInclusiveSheetOrder, isPosOrDirectOrder, getEffectiveFlexShipConfig } from '../utils/financials';
 import { generateLossesReportHTML, generateComprehensiveFinancialReportHTML, generatePartnersFinancialReportHTML, generatePurchasesAndInventoryReportHTML, generatePosReportHTML, generateAbdoMediaPolicyHTML, ComprehensiveReportSections } from '../utils/reportGenerator';
 import { useInventoryVisibility } from '../utils/useInventoryVisibility';
 import * as htmlToImage from 'html-to-image';
@@ -1316,94 +1316,157 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
         let totalProductRevenue = 0;
         let totalProductExtraMarkup = 0;
         let totalExtraMarkup = 0;
+        let totalExtraServicesRevenue = 0;
         let totalShippingRevenue = 0;
         let totalActualShipping = 0;
         let totalShippingMarkup = 0;
         let totalCogs = 0;
         let totalInsuranceFees = 0;
+        let totalVatFees = 0;
         let totalInspectionFees = 0;
         let totalCodFees = 0;
+        let totalFlexShipFees = 0;
         let totalProfit = 0;
         let totalPercentageProfit = 0;
         let totalCommissionProfit = 0;
         let totalRequiredCollection = 0;
 
         collectedOrders.forEach(order => {
-            const { profit, netRevenue } = calculateOrderProfitLoss(order, settings);
-            const codFee = calculateCodFee(order, settings);
-            
-            const compFees = settings.companySpecificFees?.[order.shippingCompany];
-            const useCustom = compFees?.useCustomFees ?? false;
-            const insuranceRate = useCustom ? (compFees?.insuranceFeePercent ?? 0) : (settings.enableInsurance ? settings.insuranceFeePercent : 0);
-            const isPosOrder = order.channel === 'pos' || order.shippingCompany === 'كاشير - بيع مباشر';
-            const inspectionCost = !isPosOrder && (order.includeInspectionFee ?? true) ? (useCustom ? (compFees?.inspectionFee ?? 0) : (settings.enableInspection ? settings.inspectionFee : 0)) : 0;
-            const isInsured = order.isInsured ?? true;
-            const insuranceFee = !isPosOrder && isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0;
-            const inspectionAdjustment = (!isPosOrder && order.inspectionFeePaidByCustomer) ? 0 : inspectionCost;
+            const { profit, net, carrierFees, netRevenue, productCost } = calculateOrderProfitLoss(order, settings);
+            const isPosOrder = isPosOrDirectOrder(order);
+            const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
+            const isExchange = order.status === 'تم_الاستبدال';
 
-            const safeProductPrice = Number(order.productPrice) || 0;
-            const safeShippingFee = Number(order.shippingFee) || 0;
-            const safeDiscount = Number(order.discount) || 0;
-            const safeAdvance = Number(order.advancePayment) || 0;
+            const codFee = (order.status === 'مدفوعة' || isPosOrder || isExchange || isAllInclusiveSheet)
+                ? 0
+                : (order.codFee !== undefined && order.codFee !== null
+                    ? Math.max(0, Number(order.codFee) || 0)
+                    : calculateCodFee(order, settings));
 
-            const isDefinitivelyPosOrder = order.channel === 'pos' || order.shippingCompany === 'كاشير - بيع مباشر' || order.shippingArea === 'نقطة البيع' || (order.id && order.id.startsWith('POS-'));
-            const inspectionFeeParams = !isDefinitivelyPosOrder && (order.includeInspectionFee ?? true) ? (useCustom ? (compFees?.inspectionFee ?? 0) : (settings.enableInspection ? settings.inspectionFee : 0)) : 0;
-            
-            const totalCollected = order.totalAmountOverride !== undefined && order.totalAmountOverride !== null
-                ? order.totalAmountOverride + safeAdvance
-                : (safeProductPrice + safeShippingFee - safeDiscount + (order.inspectionFeePaidByCustomer ? inspectionFeeParams : 0));
+            const insuranceRate = isPosOrder || isAllInclusiveSheet ? 0 : getEffectiveInsuranceRate(order, settings);
+            const inspectionCost = isPosOrder || isAllInclusiveSheet
+                ? 0
+                : (order.inspectionFee !== undefined && order.inspectionFee !== null
+                    ? Math.max(0, Number(order.inspectionFee) || 0)
+                    : ((order.includeInspectionFee ?? true) ? getEffectiveInspectionFee(order, settings) : 0));
+            const isInsured = !isPosOrder && !isAllInclusiveSheet && (order.isInsured ?? true);
+            const insuranceFee = isPosOrder || isAllInclusiveSheet
+                ? 0
+                : (order.insuranceFee !== undefined && order.insuranceFee !== null
+                    ? Math.max(0, Number(order.insuranceFee) || 0)
+                    : (isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0));
+            const bostaVat = isPosOrder || isAllInclusiveSheet
+                ? 0
+                : (order.vatValue !== undefined && order.vatValue !== null
+                    ? Math.max(0, Number(order.vatValue) || 0)
+                    : calculateBostaVat(order, insuranceFee, settings));
+            const safeTax = isAllInclusiveSheet ? 0 : (Number(order.tax) || 0);
+            const orderVatTotal = Math.round((bostaVat + safeTax) * 100) / 100;
+            const inspectionExpense = (!isPosOrder && !isAllInclusiveSheet && (order.includeInspectionFee !== false)) ? inspectionCost : 0;
 
-            totalRevenue += totalCollected;
-            totalShippingRevenue += order.shippingFee;
+            const flexConfig = getEffectiveFlexShipConfig(order, settings);
+            const flexShipCompanyDeduction = (!isPosOrder && !isAllInclusiveSheet && !isExchange && flexConfig.enabled && order.flexShipFeePaidByCustomer)
+                ? flexConfig.flexShipCompanyFee
+                : 0;
+
+            const itemsProductPrice = (order.items || []).reduce((sum, item) => sum + (Number(item.price || 0) * Number(item.quantity || 1)), 0);
+            const safeProductPrice = isExchange ? 0 : ((Number(order.productPrice) && Number(order.productPrice) > 0) ? Number(order.productPrice) : itemsProductPrice);
+            const safeShippingFee = isExchange
+                ? (flexConfig.enabled ? flexConfig.flexShipFee : (order.customerPaidOriginalShipping === false ? 0 : (Number(order.shippingFee) || 0)))
+                : (Number(order.shippingFee) || 0);
+            const safeDiscount = isExchange ? 0 : (Number(order.discount) || 0);
+
+            // Reconcile recognized gross revenue strictly against calculateOrderProfitLoss
+            const recognizedGrossRevenue = Math.round((net + carrierFees + productCost) * 100) / 100;
+            const netAdjustmentBeyondBase = Math.round((recognizedGrossRevenue - (safeProductPrice - safeDiscount + safeShippingFee)) * 100) / 100;
+            const closingDiscount = netAdjustmentBeyondBase < 0 ? Math.abs(netAdjustmentBeyondBase) : 0;
+            const positiveExtraServices = netAdjustmentBeyondBase > 0 ? netAdjustmentBeyondBase : 0;
+
+            const manualShippingFee = (order.isManualShippingOverride && order.shippingFee !== undefined) ? Number(order.shippingFee) : null;
+            const baseShippingCost = isPosOrder
+                ? 0
+                : (isAllInclusiveSheet
+                    ? Math.min(safeShippingFee, carrierFees)
+                    : (manualShippingFee !== null ? manualShippingFee : safeShippingFee));
+            const shippingSpread = Math.round((safeShippingFee - baseShippingCost) * 100) / 100;
+
+            totalRevenue += recognizedGrossRevenue;
+            totalShippingRevenue += safeShippingFee;
             totalRequiredCollection += netRevenue;
+            totalActualShipping += baseShippingCost;
+            totalShippingMarkup += shippingSpread;
+            totalExtraServicesRevenue += positiveExtraServices;
 
-            const standardShipping = isPosOrder ? 0 : getStandardShippingFee(order, settings);
-            totalActualShipping += standardShipping;
-
-            const shippingMarkup = isPosOrder ? 0 : Math.max(0, order.shippingFee - standardShipping);
-            totalShippingMarkup += shippingMarkup;
-
-            totalCogs += (order.items || []).reduce((sum, item) => {
-                const product = findProductInSettings(item, settings);
-                const actualCost = (item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (getLatestProductCost(product?.id || item.productId, settings) || item.cost || 0);
-                return sum + (actualCost * item.quantity);
-            }, 0);
+            totalCogs += productCost;
             totalInsuranceFees += insuranceFee;
-            totalInspectionFees += inspectionAdjustment;
+            totalVatFees += orderVatTotal;
+            totalInspectionFees += inspectionExpense;
             totalCodFees += codFee;
+            totalFlexShipFees += flexShipCompanyDeduction;
             totalProfit += profit;
 
-            // Calculate item-level profits and separate base revenue from markup
+            // Calculate item-level profits and reconcile base revenue + markup with productPrice & discounts
             let orderProductExtraMarkup = 0;
             let orderBaseRevenue = 0;
-            order.items.forEach(item => {
-                const product = findProductInSettings(item, settings);
-                const variant = product?.variants?.find(v => v.id === item.productId);
-                const actualCost = (item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (getLatestProductCost(product?.id || item.productId, settings) || item.cost || 0);
-                const itemProfit = (item.price - actualCost) * item.quantity;
-                
-                const catalogPrice = resolveItemCatalogPrice(item, product, actualCost);
+            let orderCommissionSubtotal = 0;
+            let orderPercentageSubtotal = 0;
 
-                let basePercentageProfit = itemProfit;
-                if (item.price > catalogPrice) {
-                    orderBaseRevenue += catalogPrice * item.quantity;
-                    orderProductExtraMarkup += (item.price - catalogPrice) * item.quantity;
-                    basePercentageProfit = Math.max(0, (catalogPrice - actualCost) * item.quantity);
-                } else {
-                    orderBaseRevenue += item.price * item.quantity;
-                }
+            if (!isExchange) {
+                (order.items || []).forEach(item => {
+                    const product = findProductInSettings(item, settings);
+                    const catalogCost = getLatestProductCost(product?.id || item.productId, settings);
+                    const actualCost = (catalogCost > 0 && (item.cost === undefined || item.cost === null || item.cost === 0 || item.cost === item.price))
+                        ? catalogCost
+                        : ((item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (catalogCost || item.cost || 0));
+                    const itemProfit = (item.price - actualCost) * item.quantity;
+                    const catalogPrice = resolveItemCatalogPrice(item, product, actualCost);
 
-                if (product?.profitMode === 'commission') {
-                    totalCommissionProfit += basePercentageProfit;
+                    let basePercentageProfit = itemProfit;
+                    if (item.price > catalogPrice) {
+                        orderBaseRevenue += catalogPrice * item.quantity;
+                        orderProductExtraMarkup += (item.price - catalogPrice) * item.quantity;
+                        basePercentageProfit = Math.max(0, (catalogPrice - actualCost) * item.quantity);
+                    } else {
+                        orderBaseRevenue += item.price * item.quantity;
+                    }
+
+                    if (product?.profitMode === 'commission') {
+                        orderCommissionSubtotal += basePercentageProfit;
+                    } else {
+                        orderPercentageSubtotal += basePercentageProfit;
+                    }
+                });
+            }
+
+            if (isExchange) {
+                orderBaseRevenue = 0;
+                orderProductExtraMarkup = 0;
+                orderCommissionSubtotal = 0;
+                orderPercentageSubtotal = 0;
+            } else if ((order.items || []).length === 0 || Math.abs((orderBaseRevenue + orderProductExtraMarkup) - safeProductPrice) > 0.01) {
+                orderBaseRevenue = Math.max(0, safeProductPrice - orderProductExtraMarkup);
+            }
+
+            const totalOrderDiscounts = Math.round((safeDiscount + closingDiscount) * 100) / 100;
+            const netProductExtraMarkup = Math.max(0, Math.round((orderProductExtraMarkup - totalOrderDiscounts) * 100) / 100);
+            const remainingDiscountOnBase = Math.max(0, Math.round((totalOrderDiscounts - orderProductExtraMarkup) * 100) / 100);
+            const netBaseProductRevenue = Math.max(0, Math.round((orderBaseRevenue - remainingDiscountOnBase) * 100) / 100);
+
+            const expectedBaseGrossProfit = Math.round((netBaseProductRevenue - productCost) * 100) / 100;
+            const baseItemProfitDiff = Math.round((expectedBaseGrossProfit - (orderCommissionSubtotal + orderPercentageSubtotal)) * 100) / 100;
+            if (Math.abs(baseItemProfitDiff) > 0.01) {
+                if (orderPercentageSubtotal !== 0 || orderCommissionSubtotal === 0) {
+                    orderPercentageSubtotal = Math.round((orderPercentageSubtotal + baseItemProfitDiff) * 100) / 100;
                 } else {
-                    totalPercentageProfit += basePercentageProfit;
+                    orderCommissionSubtotal = Math.round((orderCommissionSubtotal + baseItemProfitDiff) * 100) / 100;
                 }
-            });
-            const totalOrderDiscounts = Number(order.discount) || 0;
-            const netProductExtraMarkup = Math.max(0, orderProductExtraMarkup - totalOrderDiscounts);
-            totalProductRevenue += orderBaseRevenue;
+            }
+
+            totalCommissionProfit += orderCommissionSubtotal;
+            totalPercentageProfit += orderPercentageSubtotal;
+            totalProductRevenue += netBaseProductRevenue;
             totalProductExtraMarkup += netProductExtraMarkup;
-            totalExtraMarkup += (netProductExtraMarkup + shippingMarkup);
+            totalExtraMarkup += (netProductExtraMarkup + shippingSpread);
         });
 
         let totalLoss = 0;
@@ -1455,7 +1518,7 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
         totalCogs += extraPosCOGS;
         totalProfit += extraPosProfit;
 
-        const totalNetRevenue = totalRevenue - totalActualShipping - totalInsuranceFees - totalInspectionFees - totalCodFees - totalReturnFees;
+        const totalNetRevenue = totalRevenue - totalActualShipping - totalInsuranceFees - totalVatFees - totalInspectionFees - totalCodFees - totalFlexShipFees - totalReturnFees;
 
         const totalExpenses = (wallet?.transactions || []).filter(t => t.type === 'سحب' && (t.category?.startsWith('expense_') || t.category?.startsWith('supply_expense_') || (settings?.expenseCategories || []).includes(t.category || ''))).reduce((sum, t) => sum + t.amount, 0);
 
@@ -1620,8 +1683,8 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
         }, 0);
 
         return { 
-            totalRevenue, totalProductRevenue, totalProductExtraMarkup, totalExtraMarkup, totalShippingRevenue, totalActualShipping, totalShippingMarkup, totalCogs, 
-            totalInsuranceFees, totalInspectionFees, totalCodFees, totalProfit, 
+            totalRevenue, totalProductRevenue, totalProductExtraMarkup, totalExtraMarkup, totalExtraServicesRevenue, totalShippingRevenue, totalActualShipping, totalShippingMarkup, totalCogs, 
+            totalInsuranceFees, totalVatFees, totalInspectionFees, totalCodFees, totalFlexShipFees, totalProfit, 
             totalLoss, totalFailedShipping, totalFailedInsurance, totalFailedInspection, 
             totalReturnFees, totalExpenses, finalNet, totalPercentageProfit, totalCommissionProfit, totalNetRevenue,
             successRate, lossRatio, avgProfitPerOrder, carrierStats, productStats, pendingCollection,
@@ -2006,12 +2069,13 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
                         <p className="text-xs text-blue-600/70 dark:text-blue-400/70">كل المبالغ التي تم تحصيلها من العملاء قبل أي خصومات.</p>
                     </div>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-5 gap-6">
-                    <ReportCard title="إجمالي مبيعات المنتجات" value={`${((stats.totalProductRevenue || 0) + (stats.totalProductExtraMarkup || 0)).toLocaleString('ar-EG')} ج.م`} icon={<Package size={24}/>} color="blue" subValue="ثمن البيع (الأساسي + زيادة المنتج)" tooltip="إجمالي المبالغ التي تم بيع المنتجات بها للعملاء (السعر الأساسي للمنتج + زيادة سعر المنتج)." />
-                    <ReportCard title="إجمالي المطلوب تحصيله" value={`${(stats.totalRequiredCollection || 0).toLocaleString('ar-EG')} ج.م`} icon={<DollarSign size={24}/>} color="blue" subValue="المبلغ المفترض تحصيله من العملاء" tooltip="إجمالي المبالغ المفترض تحصيلها من العملاء عند التوصيل (ثمن المنتج + الشحن - العربون والخصومات)." />
-                    <ReportCard title="مبيعات المنتجات (بالأساسي)" value={`${(stats.totalProductRevenue || 0).toLocaleString('ar-EG')} ج.م`} icon={<Package size={24}/>} color="blue" subValue="أصل ثمن البيع قبل الزيادة" tooltip="إجمالي السعر الأساسي للمنتجات المباعة، بدون حساب أي زيادة إضافية قمت بوضعها." />
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                    <ReportCard title="إجمالي مبيعات المنتجات" value={`${((stats.totalProductRevenue || 0) + (stats.totalProductExtraMarkup || 0)).toLocaleString('ar-EG')} ج.م`} icon={<Package size={24}/>} color="blue" subValue="صافي ثمن البيع بعد الخصم" tooltip="صافي إجمالي مبيعات المنتجات المحصلة من العملاء بعد الخصومات (الأساسي + تعلية المنتج)." />
+                    <ReportCard title="مبيعات المنتجات (بالأساسي)" value={`${(stats.totalProductRevenue || 0).toLocaleString('ar-EG')} ج.م`} icon={<Package size={24}/>} color="blue" subValue="أصل ثمن البيع قبل الزيادة" tooltip="إجمالي السعر الأساسي الصافي للمنتجات المباعة، بدون حساب أي زيادة إضافية قمت بوضعها." />
                     <ReportCard title="الربح الإضافي (تعلية المنتجات)" value={`${(stats.totalProductExtraMarkup || 0).toLocaleString('ar-EG')} ج.م`} icon={<TrendingUp size={24}/>} color="emerald" subValue="الفرق بين سعر البيع والأساسي" tooltip="إجمالي الأرباح الناتجة عن بيع المنتجات بسعر أعلى من سعرها الأساسي الموصى به." />
                     <ReportCard title="تحصيل الشحن" value={`${(stats.totalShippingRevenue || 0).toLocaleString('ar-EG')} ج.م`} icon={<Truck size={24}/>} color="blue" subValue="المبالغ المدفوعة للشحن" tooltip="إجمالي رسوم الشحن التي دفعها العملاء عند استلام الطلبات." />
+                    <ReportCard title="الخدمات الإضافية والتسويات" value={`${(stats.totalExtraServicesRevenue || 0).toLocaleString('ar-EG')} ج.م`} icon={<Coins size={24}/>} color="teal" subValue="معاينة محصلة / فروق تحصيل" tooltip="المبالغ الإضافية المحصلة فوق السعر الأساسي والشحن (مثل رسوم المعاينة المحصلة من العميل، فليكس شيب، أو فروق التقفيل الإيجابية)." />
+                    <ReportCard title="إجمالي المطلوب تحصيله" value={`${(stats.totalRequiredCollection || 0).toLocaleString('ar-EG')} ج.م`} icon={<DollarSign size={24}/>} color="blue" subValue="المنتجات + الشحن + الإضافات" tooltip="إجمالي المبالغ الفعلية المحصلة من العملاء (صافي المنتجات + تحصيل الشحن + الخدمات الإضافية والتسويات)." />
                 </div>
             </div>
 
@@ -2030,7 +2094,7 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
                 </div>
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
                     <ReportCard title="إجمالي تكلفة البضاعة" value={`${(stats.totalCogs || 0).toLocaleString('ar-EG')} ج.م`} icon={<Package size={24}/>} color="blue" subValue="للطلبات التي تم تحصيلها" tooltip="إجمالي التكلفة الأصلية للمنتجات (سعر الجملة) للطلبات التي تم تسليمها بنجاح." />
-                    <ReportCard title="مصاريف شحن الذهاب" value={`${(stats.totalShippingRevenue || 0).toLocaleString('ar-EG')} ج.م`} icon={<Truck size={24}/>} color="red" subValue="المدفوعة لشركات الشحن" tooltip="إجمالي مصاريف الشحن التي تم دفعها لشركات الشحن مقابل توصيل الطلبات الناجحة." />
+                    <ReportCard title="مصاريف شحن الذهاب" value={`${(stats.totalActualShipping || 0).toLocaleString('ar-EG')} ج.م`} icon={<Truck size={24}/>} color="red" subValue="المدفوعة لشركات الشحن" tooltip="إجمالي مصاريف الشحن الأساسية المستحقة لشركات الشحن مقابل توصيل الطلبات الناجحة." />
                 </div>
             </div>
 
@@ -2044,12 +2108,13 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
                     <div className="w-10 h-10 bg-amber-600 text-white rounded-full flex items-center justify-center font-black shadow-lg">3</div>
                     <div>
                         <h3 className="text-lg font-black text-amber-900 dark:text-amber-100">المرحلة الثالثة: الرسوم والأعباء (ماذا استنزف الربح؟)</h3>
-                        <p className="text-xs text-amber-600/70 dark:text-amber-400/70">رسوم الخدمات المخصومة من كل طلب ناجح.</p>
+                        <p className="text-xs text-amber-600/70 dark:text-amber-400/70">رسوم الخدمات والضرائب المخصومة من كل طلب ناجح.</p>
                     </div>
                 </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+                <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
                     <ReportCard title="إجمالي التأمين (ناجح)" value={`${(stats.totalInsuranceFees || 0).toLocaleString('ar-EG')} ج.م`} icon={<FileText size={24}/>} color="blue" subValue="رسوم التأمين للطلبات المحصلة" tooltip="إجمالي رسوم التأمين التي تم خصمها على الطلبات التي تم تسليمها بنجاح." />
-                    <ReportCard title="إجمالي المعاينة (ناجح)" value={`${(stats.totalInspectionFees || 0).toLocaleString('ar-EG')} ج.م`} icon={<Package size={24}/>} color="blue" subValue="رسوم المعاينة للطلبات المحصلة" tooltip="إجمالي رسوم المعاينة التي تم خصمها على الطلبات التي تم تسليمها بنجاح." />
+                    <ReportCard title="إجمالي الضريبة (ناجح)" value={`${(stats.totalVatFees || 0).toLocaleString('ar-EG')} ج.م`} icon={<Percent size={24}/>} color="amber" subValue="ضريبة القيمة المضافة والضرائب" tooltip="إجمالي ضريبة القيمة المضافة (14% على الشحن والخدمات) وأي ضرائب مخصومة على الطلبات التي تم تسليمها بنجاح." />
+                    <ReportCard title="إجمالي المعاينة (ناجح)" value={`${(stats.totalInspectionFees || 0).toLocaleString('ar-EG')} ج.م`} icon={<Package size={24}/>} color="blue" subValue="رسوم المعاينة للطلبات المحصلة" tooltip="إجمالي رسوم المعاينة التي تم خصمها من شركة الشحن على الطلبات التي تم تسليمها بنجاح." />
                     <ReportCard title="إجمالي الـ COD (ناجح)" value={`${(stats.totalCodFees || 0).toLocaleString('ar-EG')} ج.م`} icon={<DollarSign size={24}/>} color="blue" subValue="رسوم التحصيل للطلبات المحصلة" tooltip="إجمالي رسوم الدفع عند الاستلام (COD) التي تم خصمها على الطلبات التي تم تسليمها بنجاح." />
                 </div>
             </div>
@@ -2157,7 +2222,7 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
                     <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
                         <div className="bg-slate-800/50 p-6 rounded-2xl border border-slate-700">
                             <p className="text-slate-400 text-xs font-bold uppercase mb-2">إجمالي المبيعات (كلي)</p>
-                            <p className="text-2xl font-black">{((stats.totalProductRevenue || 0) + (stats.totalExtraMarkup || 0) + (stats.totalShippingRevenue || 0)).toLocaleString('ar-EG')} <span className="text-sm font-normal">ج.م</span></p>
+                            <p className="text-2xl font-black">{(stats.totalRevenue || 0).toLocaleString('ar-EG')} <span className="text-sm font-normal">ج.م</span></p>
                         </div>
                         <div className="bg-slate-800/50 p-6 rounded-2xl border border-slate-700">
                             <p className="text-slate-400 text-xs font-bold uppercase mb-2">إجمالي تكلفة البضاعة (COGS)</p>
@@ -2595,12 +2660,16 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
                                 <td className="p-3 border border-slate-200 dark:border-slate-700 text-emerald-600 font-bold">+{stats.totalShippingMarkup.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ج.م</td>
                             </tr>
                             <tr>
+                                <td className="p-3 border border-slate-200 dark:border-slate-700 pr-8" title="إجمالي المبالغ الإضافية المحصلة مثل المعاينة والفليكس شيب وفروق التقفيل الإيجابية.">(+) إيرادات الخدمات الإضافية والمعاينة والتسويات</td>
+                                <td className="p-3 border border-slate-200 dark:border-slate-700 text-emerald-600 font-bold">+{stats.totalExtraServicesRevenue.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ج.م</td>
+                            </tr>
+                            <tr>
                                 <td className="p-3 border border-slate-200 dark:border-slate-700 pr-8" title="إجمالي رسوم الشحن التي دفعها العملاء.">إجمالي تحصيل الشحن من العملاء</td>
                                 <td className="p-3 border border-slate-200 dark:border-slate-700 text-emerald-600 font-bold">+{stats.totalShippingRevenue.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ج.م</td>
                             </tr>
                             <tr className="bg-slate-50 dark:bg-slate-800/50 font-bold">
                                 <td className="p-3 border border-slate-200 dark:border-slate-700" title="مجموع الإيرادات بالكامل.">(=) إجمالي الإيرادات (Total Revenue)</td>
-                                <td className="p-3 border border-slate-200 dark:border-slate-700">{(stats.totalProductRevenue + stats.totalExtraMarkup + stats.totalShippingRevenue).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ج.م</td>
+                                <td className="p-3 border border-slate-200 dark:border-slate-700">{(stats.totalProductRevenue + stats.totalExtraMarkup + stats.totalExtraServicesRevenue + stats.totalShippingRevenue).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ج.م</td>
                             </tr>
 
                             <tr className="bg-slate-100 dark:bg-slate-800 font-bold">
@@ -2631,20 +2700,24 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
                                 <td className="p-3 border border-slate-200 dark:border-slate-700 text-emerald-600 font-bold text-sm">+{stats.totalShippingMarkup.toLocaleString()} ج.م</td>
                             </tr>
                             <tr>
+                                <td className="p-3 border border-slate-200 dark:border-slate-700 pr-8 text-sm text-slate-500" title="المبالغ الإضافية المحصلة مثل المعاينة والفليكس شيب وفروق التقفيل الإيجابية.">تفصيل الربح: خدمات إضافية ومعاينة وتسويات</td>
+                                <td className="p-3 border border-slate-200 dark:border-slate-700 text-emerald-600 font-bold text-sm">+{stats.totalExtraServicesRevenue.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })} ج.م</td>
+                            </tr>
+                            <tr>
                                 <td className="p-3 border border-slate-200 dark:border-slate-700 pr-8 text-sm text-slate-500" title="الربح من نظام المبيعات (النسبة المئوية).">تفصيل الربح: ربح المبيعات</td>
                                 <td className="p-3 border border-slate-200 dark:border-slate-700 text-emerald-600 font-bold text-sm">+{stats.totalPercentageProfit.toLocaleString()} ج.م</td>
                             </tr>
                             <tr className="bg-blue-100 dark:bg-blue-900/40 font-bold">
                                 <td className="p-3 border border-slate-200 dark:border-slate-700" title="مجموع الأرباح التشغيلية.">(=) إجمالي الربح التشغيلي</td>
-                                <td className="p-3 border border-slate-200 dark:border-slate-700 text-blue-700 dark:text-blue-300">{(stats.totalCommissionProfit + stats.totalPercentageProfit + stats.totalShippingMarkup + stats.totalProductExtraMarkup).toLocaleString()} ج.م</td>
+                                <td className="p-3 border border-slate-200 dark:border-slate-700 text-blue-700 dark:text-blue-300">{(stats.totalCommissionProfit + stats.totalPercentageProfit + stats.totalShippingMarkup + stats.totalProductExtraMarkup + stats.totalExtraServicesRevenue).toLocaleString()} ج.م</td>
                             </tr>
 
                             <tr className="bg-red-50 dark:bg-red-900/20 font-bold">
                                 <td className="p-3 border border-slate-200 dark:border-slate-700" colSpan={2} title="الخسائر والمصروفات الإدارية.">4. الخسائر والمصروفات (Losses & Expenses)</td>
                             </tr>
                             <tr>
-                                <td className="p-3 border border-slate-200 dark:border-slate-700 pr-8" title="مجموع رسوم التأمين والمعاينة والدفع عند الاستلام المخصومة من الطلبات الناجحة.">(-) إجمالي رسوم التأمين والمعاينة والتحصيل (للطلبات الناجحة)</td>
-                                <td className="p-3 border border-slate-200 dark:border-slate-700 text-red-600 font-bold">-${(stats.totalInsuranceFees + stats.totalInspectionFees + stats.totalCodFees).toLocaleString(undefined, {maximumFractionDigits: 2})} ج.م</td>
+                                <td className="p-3 border border-slate-200 dark:border-slate-700 pr-8" title="مجموع رسوم التأمين والضريبة والمعاينة والدفع عند الاستلام المخصومة من الطلبات الناجحة.">(-) إجمالي رسوم التأمين والضريبة والمعاينة والتحصيل (للطلبات الناجحة)</td>
+                                <td className="p-3 border border-slate-200 dark:border-slate-700 text-red-600 font-bold">-${(stats.totalInsuranceFees + stats.totalVatFees + stats.totalInspectionFees + stats.totalCodFees + stats.totalFlexShipFees).toLocaleString(undefined, {maximumFractionDigits: 2})} ج.م</td>
                             </tr>
                             <tr>
                                 <td className="p-3 border border-slate-200 dark:border-slate-700 pr-8" title="إجمالي مصاريف الشحن المهدرة على الطلبات الفاشلة والمرتجعة.">(-) إجمالي خسائر المرتجعات والفشل</td>
@@ -2655,7 +2728,7 @@ const ComprehensiveReport: React.FC<ReportsPageProps> = ({ orders, settings, wal
                                 <td className="p-3 border border-slate-200 dark:border-slate-700 text-red-600 font-bold">-${stats.totalExpenses.toLocaleString()} ج.م</td>
                             </tr>
                             {(() => {
-                                const otherAdjustments = (stats.totalCommissionProfit + stats.totalPercentageProfit + stats.totalShippingMarkup + stats.totalProductExtraMarkup) - (stats.totalInsuranceFees + stats.totalInspectionFees + stats.totalCodFees) - stats.totalLoss - stats.totalExpenses - stats.finalNet;
+                                const otherAdjustments = (stats.totalCommissionProfit + stats.totalPercentageProfit + stats.totalShippingMarkup + stats.totalProductExtraMarkup + stats.totalExtraServicesRevenue) - (stats.totalInsuranceFees + stats.totalVatFees + stats.totalInspectionFees + stats.totalCodFees + stats.totalFlexShipFees) - stats.totalLoss - stats.totalExpenses - stats.finalNet;
                                 if (Math.abs(otherAdjustments) > 0.01) {
                                     return (
                                         <tr>

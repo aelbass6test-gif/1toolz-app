@@ -1,4 +1,5 @@
 import React, { useState, useEffect, useMemo } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { Settings, ShippingOption, CompanyFees, CityOption } from '../types';
 import { Save, Info, Truck, Plus, Trash2, Edit2, Wallet, Scale, AlertCircle, XCircle, Package, RefreshCcw, Percent, Coins, Building2, MapPin, Repeat, Settings as SettingsIcon, ShieldCheck, Banknote, ChevronDown, ChevronUp, Eye, ArrowRight, Link2, Plug, CheckCircle2, Wrench, ArrowLeft, Map, Link as LinkIcon, Download, ListChecks, CheckSquare, Square, Search, Lock, Unlock, Unlink, X } from 'lucide-react';
 import SaveBar from './SaveBar';
@@ -280,7 +281,18 @@ const ShippingPage: React.FC<{
     setLocalSettings(settings);
   };
 
-  const [view, setView] = useState<'main' | string>('main');
+  const [searchParams, setSearchParams] = useSearchParams();
+  const requestedView = searchParams.get('view');
+  const [view, setView] = useState<'main' | string>(() =>
+    requestedView === 'bosta-system' || requestedView === 'turbo-system' ? requestedView : 'main'
+  );
+
+  useEffect(() => {
+    if (requestedView === 'bosta-system' || requestedView === 'turbo-system') {
+      setView(requestedView);
+    }
+  }, [requestedView]);
+
   const [showAddCompany, setShowAddCompany] = useState(false);
   const [newCompanyName, setNewCompanyName] = useState('');
   const [companyToDelete, setCompanyToDelete] = useState<string | null>(null);
@@ -296,9 +308,15 @@ const ShippingPage: React.FC<{
       if (ok) {
         handleDiscard();
         setView('main');
+        if (searchParams.has('view') || searchParams.has('tab')) {
+          setSearchParams({}, { replace: true });
+        }
       }
     } else {
       setView('main');
+      if (searchParams.has('view') || searchParams.has('tab')) {
+        setSearchParams({}, { replace: true });
+      }
     }
   };
 
@@ -354,7 +372,12 @@ const ShippingPage: React.FC<{
                 <ShippingDashboard 
                     settings={localSettings} 
                     setSettings={setLocalSettings} 
-                    onManageCompany={(company: string) => setView(company)} 
+                    onManageCompany={(company: string, tab?: string) => {
+                      if (tab) {
+                        setSearchParams({ view: company, tab }, { replace: true });
+                      }
+                      setView(company);
+                    }} 
                     onAddCompany={() => setShowAddCompany(true)} 
                     onDeleteCompany={(company: string) => setCompanyToDelete(company)} 
                 />
@@ -484,13 +507,22 @@ const ShippingDashboard: React.FC<any> = ({ settings, setSettings, onManageCompa
                           <h2 className="text-xl font-black">نظام بوسطة في الشحن (Bosta Shipping)</h2>
                           <p className="text-blue-100 text-xs font-bold max-w-2xl leading-relaxed">استعراض أسعار شركة بوسطة الرسمية بمصر وحاسبة الرسوم المتقدمة وإدارة الشحنات.</p>
                       </div>
-                      <button 
-                          type="button"
-                          onClick={() => onManageCompany('bosta-system')} 
-                          className="bg-white text-indigo-700 hover:bg-blue-50 px-5 py-3 rounded-xl font-black text-xs shadow-xl transition-all hover:scale-[1.02] active:scale-95 whitespace-nowrap self-stretch md:self-auto text-center"
-                      >
-                          فتح بوابة بوسطة
-                      </button>
+                      <div className="flex flex-col sm:flex-row gap-2 self-stretch md:self-auto">
+                          <button 
+                              type="button"
+                              onClick={() => onManageCompany('bosta-system', 'coverage')} 
+                              className="bg-white/15 hover:bg-white/25 text-white border border-white/30 px-4 py-3 rounded-xl font-black text-xs transition-all whitespace-nowrap text-center cursor-pointer"
+                          >
+                              مناطق خارج التغطية
+                          </button>
+                          <button 
+                              type="button"
+                              onClick={() => onManageCompany('bosta-system')} 
+                              className="bg-white text-indigo-700 hover:bg-blue-50 px-5 py-3 rounded-xl font-black text-xs shadow-xl transition-all hover:scale-[1.02] active:scale-95 whitespace-nowrap text-center cursor-pointer"
+                          >
+                              فتح بوابة بوسطة
+                          </button>
+                      </div>
                   </div>
               </motion.div>
 

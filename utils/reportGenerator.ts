@@ -327,7 +327,7 @@ export const generatePurchasesAndInventoryReportHTML = (stats: any, storeName: s
     `;
 };
 
-import { calculateOrderProfitLoss, calculateCodFee, getLatestProductCost, isBosta, calculateInsuranceFee, calculateBostaVat, getStandardShippingFee, getAdvancePaymentCustodyName, resolveCashHolderName, resolveItemCatalogPrice, findProductInSettings, getCompanySpecificFees, getEffectiveInsuranceRate, getEffectiveInspectionFee, getEffectiveReturnShippingFee } from './financials';
+import { calculateOrderProfitLoss, calculateCodFee, getLatestProductCost, isBosta, calculateInsuranceFee, calculateBostaVat, getStandardShippingFee, getAdvancePaymentCustodyName, resolveCashHolderName, resolveItemCatalogPrice, findProductInSettings, getCompanySpecificFees, getEffectiveInsuranceRate, getEffectiveInspectionFee, getEffectiveReturnShippingFee, isAllInclusiveSheetOrder, getEffectiveFlexShipConfig } from './financials';
 
 export const renderFlexShipAndCompensationBadges = (
   order: Order, 
@@ -1996,20 +1996,37 @@ export const generateLossesReportHTML = (orders: Order[], settings: Settings, st
         const useCustom = compFees?.useCustomFees ?? false;
         
         const isPosOrder = order.channel === 'pos' || order.shippingCompany === 'كاشير - بيع مباشر';
-        const insuranceRate = useCustom ? (compFees?.insuranceFeePercent ?? 0) : (settings.enableInsurance ? settings.insuranceFeePercent : 0);
-        const inspectionCost = !isPosOrder && (order.includeInspectionFee ?? true) ? (useCustom ? (compFees?.inspectionFee ?? 0) : (settings.enableInspection ? settings.inspectionFee : 0)) : 0;
+        const isAllInclusiveSheet = !isPosOrder && isAllInclusiveSheetOrder(order);
+        const insuranceRate = isAllInclusiveSheet ? 0 : getEffectiveInsuranceRate(order, settings);
+        const inspectionCost = (!isPosOrder && !isAllInclusiveSheet)
+          ? (order.inspectionFee !== undefined && order.inspectionFee !== null
+              ? Math.max(0, Number(order.inspectionFee) || 0)
+              : ((order.includeInspectionFee ?? true) ? getEffectiveInspectionFee(order, settings) : 0))
+          : 0;
         
-        const isInsured = order.isInsured ?? true;
-        const insuranceFee = !isPosOrder && isInsured ? calculateInsuranceFee(order, insuranceRate) : 0;
-        const bostaVat = !isPosOrder && isBosta(order.shippingCompany) ? calculateBostaVat(order, insuranceFee) : 0;
+        const isInsured = !isPosOrder && !isAllInclusiveSheet && (order.isInsured ?? true);
+        const insuranceFee = (!isPosOrder && !isAllInclusiveSheet)
+          ? (order.insuranceFee !== undefined && order.insuranceFee !== null
+              ? Math.max(0, Number(order.insuranceFee) || 0)
+              : (isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0))
+          : 0;
+        const bostaVat = (!isPosOrder && !isAllInclusiveSheet)
+          ? (order.vatValue !== undefined && order.vatValue !== null
+              ? Math.max(0, Number(order.vatValue) || 0)
+              : calculateBostaVat(order, insuranceFee, settings))
+          : 0;
         
-        const codFee = !isPosOrder ? calculateCodFee(order, settings) : 0;
+        const codFee = (!isPosOrder && !isAllInclusiveSheet)
+          ? (order.codFee !== undefined && order.codFee !== null
+              ? Math.max(0, Number(order.codFee) || 0)
+              : calculateCodFee(order, settings))
+          : 0;
         const { loss, net, closingDifference } = calculateOrderProfitLoss(order, settings);
         const actualLoss = loss > 0 ? loss : (net < 0 ? Math.abs(net) : 0);
         totalLoss += actualLoss;
         totalProductPrice += order.productPrice;
-        totalShippingFee += order.shippingFee;
-        totalInsuranceInspection += (insuranceFee + inspectionCost + bostaVat);
+        totalShippingFee += isAllInclusiveSheet ? actualLoss : order.shippingFee;
+        totalInsuranceInspection += isAllInclusiveSheet ? 0 : (insuranceFee + inspectionCost + bostaVat);
         totalProductCost += order.productCost;
 
         const st = order.status;
@@ -2717,7 +2734,7 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
     };
     const failedOrders = (orders || []).filter(o => {
         const { loss, net } = calculateOrderProfitLoss(o, settings);
-        return ['مرتجع', 'فشل_التوصيل', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'تمت_الاعادة_لشركة_الشحن', 'ملغي', 'تم_الاستبدال'].includes(o.status) || loss > 0 || net < 0;
+        return ['مرتجع', 'فشل_التوصيل', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'تمت_الاعادة_لشركة_الشحن', 'ملغي'].includes(o.status) || loss > 0 || net < 0;
     });
     const collectedOrders = (orders || []).filter(o => {
         return ['تم_التحصيل', 'مدفوعة', 'تم_توصيلها', 'تم_التوصيل', 'تم_الاستبدال'].includes(o.status) && !failedOrders.some(f => f.id === o.id);
@@ -2748,6 +2765,7 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
     }, 0);
 
     let totalProductRevenue = 0;
+    let totalGrossProductExtraMarkup = 0;
     let totalProductExtraMarkup = 0;
     let totalExtraMarkup = 0;
     let totalSuccessShippingOnly = 0;
@@ -2766,6 +2784,7 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
     let totalInspectionRevenue = 0;
     let totalRequiredCollection = 0;
     let totalDiscount = 0;
+    let totalRemainingBaseDiscount = 0;
     let sumCollectedProductPrice = 0;
     let sumCollectedShippingFee = 0;
     let sumCollectedTax = 0;
@@ -2800,86 +2819,126 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
     let pos_totalProfit = 0;
     let pos_totalExcluded = 0;
 
+    let ship_totalExtraAdjustments = 0;
+    let pos_totalExtraAdjustments = 0;
+
     const shippingCollectedRows = shippingCollectedOrders.map((order, idx) => {
-        const { profit, netRevenue, carrierFees, productCost, closingDifference } = calculateOrderProfitLoss(order, settings);
-        const codFee = calculateCodFee(order, settings);
-        
-        const compFees = settings.companySpecificFees?.[order.shippingCompany];
-        const useCustom = compFees?.useCustomFees ?? false;
-        const isPosOrder = false;
-        
-        const manualShippingFee = (order.isManualShippingOverride && order.shippingFee !== undefined) ? order.shippingFee : null;
-        const standardShipping = manualShippingFee !== null ? manualShippingFee : getStandardShippingFee(order, settings);
-        const feesOnly = Math.max(0, carrierFees - standardShipping);
-        
-        totalSuccessShippingOnly += standardShipping;
-        totalSuccessFeesOnly += feesOnly;
-        
-        const insuranceRate = useCustom ? (compFees?.insuranceFeePercent ?? 0) : (settings.enableInsurance ? settings.insuranceFeePercent : 0);
-        const inspectionCost = (order.includeInspectionFee ?? true) ? (useCustom ? (compFees?.inspectionFee ?? 0) : (settings.enableInspection ? settings.inspectionFee : 0)) : 0;
-        const isInsured = order.isInsured ?? true;
-        const insuranceFee = isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0;
-        const inspectionAdjustment = order.inspectionFeePaidByCustomer !== false ? 0 : inspectionCost;
-        const bostaVat = calculateBostaVat(order, insuranceFee, settings);
+        const { net, netRevenue, carrierFees, productCost, closingDifference } = calculateOrderProfitLoss(order, settings);
+        const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
+        const codFee = (order.status === 'مدفوعة' || isAllInclusiveSheet)
+            ? 0
+            : (order.codFee !== undefined && order.codFee !== null
+                ? Math.max(0, Number(order.codFee) || 0)
+                : calculateCodFee(order, settings));
+
+        const insuranceRate = isAllInclusiveSheet ? 0 : getEffectiveInsuranceRate(order, settings);
+        const inspectionCost = isAllInclusiveSheet
+            ? 0
+            : (order.inspectionFee !== undefined && order.inspectionFee !== null
+                ? Math.max(0, Number(order.inspectionFee) || 0)
+                : ((order.includeInspectionFee ?? true) ? getEffectiveInspectionFee(order, settings) : 0));
+        const isInsured = !isAllInclusiveSheet && (order.isInsured ?? true);
+        const insuranceFee = isAllInclusiveSheet
+            ? 0
+            : (order.insuranceFee !== undefined && order.insuranceFee !== null
+                ? Math.max(0, Number(order.insuranceFee) || 0)
+                : (isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0));
+        const bostaVat = isAllInclusiveSheet
+            ? 0
+            : (order.vatValue !== undefined && order.vatValue !== null
+                ? Math.max(0, Number(order.vatValue) || 0)
+                : calculateBostaVat(order, insuranceFee, settings));
+        const flexConfig = getEffectiveFlexShipConfig(order, settings);
+        const flexShipCompanyDeduction = (!isAllInclusiveSheet && order.status !== 'تم_الاستبدال' && flexConfig.enabled && order.flexShipFeePaidByCustomer) ? flexConfig.flexShipCompanyFee : 0;
+        const inspectionExpense = (!isAllInclusiveSheet && order.includeInspectionFee !== false) ? inspectionCost : 0;
 
         const itemsProductPrice = (order.items || []).reduce((sum, item) => sum + (Number(item.price || 0) * Number(item.quantity || 1)), 0);
-        const safeProductPrice = (Number(order.productPrice) && Number(order.productPrice) > 0) ? Number(order.productPrice) : itemsProductPrice;
-        const safeShippingFee = Number(order.shippingFee) || 0;
-        const safeDiscount = Number(order.discount) || 0;
+        const safeProductPrice = order.status === 'تم_الاستبدال' ? 0 : ((Number(order.productPrice) && Number(order.productPrice) > 0) ? Number(order.productPrice) : itemsProductPrice);
+        const safeShippingFee = order.status === 'تم_الاستبدال'
+            ? (flexConfig.enabled ? flexConfig.flexShipFee : (order.customerPaidOriginalShipping === false ? 0 : (Number(order.shippingFee) || 0)))
+            : (Number(order.shippingFee) || 0);
+        const safeDiscount = order.status === 'تم_الاستبدال' ? 0 : (Number(order.discount) || 0);
         const safeAdvance = Number(order.advancePayment) || 0;
         const safeTax = Number((order as any).tax) || 0;
 
-        const totalCollected = order.totalAmountOverride !== undefined && order.totalAmountOverride !== null
-            ? order.totalAmountOverride + safeAdvance
-            : (safeProductPrice + safeShippingFee + safeTax - safeDiscount);
+        // Reconcile recognized revenue strictly against calculateOrderProfitLoss
+        const recognizedGrossRevenue = Math.round((net + carrierFees + productCost) * 100) / 100;
+        const netAdjustmentBeyondBase = Math.round((recognizedGrossRevenue - (safeProductPrice - safeDiscount + safeShippingFee)) * 100) / 100;
+        const closingDiscount = netAdjustmentBeyondBase < 0 ? Math.abs(netAdjustmentBeyondBase) : 0;
+        const positiveExtraServices = netAdjustmentBeyondBase > 0 ? netAdjustmentBeyondBase : 0;
 
-        const inspectionFeeCollected = order.inspectionFeePaidByCustomer !== false ? inspectionCost : 0;
-        const baseExpected = safeProductPrice + safeShippingFee + safeTax - safeDiscount + inspectionFeeCollected;
-        const overrideAdjustment = totalCollected - baseExpected;
+        const manualShippingFee = (order.isManualShippingOverride && order.shippingFee !== undefined) ? Number(order.shippingFee) : null;
+        const baseShippingCost = isAllInclusiveSheet
+            ? Math.min(safeShippingFee, carrierFees)
+            : (manualShippingFee !== null ? manualShippingFee : safeShippingFee);
+        const shippingSpread = Math.round((safeShippingFee - baseShippingCost) * 100) / 100;
+        const itemizedExtraFees = Math.round((insuranceFee + bostaVat + safeTax + inspectionExpense + codFee + flexShipCompanyDeduction) * 100) / 100;
+        const totalOrderExpenses = isAllInclusiveSheet
+            ? Math.max(0, Math.round((carrierFees - baseShippingCost) * 100) / 100)
+            : Math.max(0, Math.round((carrierFees - baseShippingCost) * 100) / 100);
 
-        totalShippingRevenue += order.shippingFee;
-
-        // Use the full carrierFees for accurate expense reporting
+        totalSuccessShippingOnly += baseShippingCost;
+        totalSuccessFeesOnly += totalOrderExpenses;
+        totalShippingRevenue += safeShippingFee;
         totalActualShipping += carrierFees;
-
-        const shippingMarkup = Math.max(0, order.shippingFee - standardShipping);
-        totalShippingMarkup += shippingMarkup;
+        totalShippingMarkup += shippingSpread;
 
         let orderBaseRevenue = 0;
         let orderProductExtraMarkup = 0;
         let orderPercentageProfit = 0;
         let orderSurplusProfit = 0;
+        let orderCommissionSubtotal = 0;
+        let orderPercentageSubtotal = 0;
 
-        order.items.forEach(item => {
-            const product = findProductInSettings(item, settings);
-            const actualCost = (item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (getLatestProductCost(product?.id || item.productId, settings) || item.cost || 0);
-            const catalogPrice = resolveItemCatalogPrice(item, product, actualCost);
-            const itemProfit = (item.price - actualCost) * item.quantity;
+        if (order.status !== 'تم_الاستبدال') {
+            order.items.forEach(item => {
+                const product = findProductInSettings(item, settings);
+                const catalogCost = getLatestProductCost(product?.id || item.productId, settings);
+                const actualCost = (catalogCost > 0 && (item.cost === undefined || item.cost === null || item.cost === 0 || item.cost === item.price))
+                    ? catalogCost
+                    : ((item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (catalogCost || item.cost || 0));
+                const catalogPrice = resolveItemCatalogPrice(item, product, actualCost);
+                const itemProfit = (item.price - actualCost) * item.quantity;
 
-            let basePercentageProfit = itemProfit;
-            if (item.price > catalogPrice) {
-                orderBaseRevenue += catalogPrice * item.quantity;
-                const extra = (item.price - catalogPrice) * item.quantity;
-                orderProductExtraMarkup += extra;
-                orderSurplusProfit += extra;
-                basePercentageProfit = Math.max(0, (catalogPrice - actualCost) * item.quantity);
-                orderPercentageProfit += basePercentageProfit;
-            } else {
-                orderBaseRevenue += item.price * item.quantity;
-                orderPercentageProfit += Math.max(0, itemProfit);
-            }
+                let basePercentageProfit = itemProfit;
+                if (item.price > catalogPrice) {
+                    orderBaseRevenue += catalogPrice * item.quantity;
+                    const extra = (item.price - catalogPrice) * item.quantity;
+                    orderProductExtraMarkup += extra;
+                    orderSurplusProfit += extra;
+                    basePercentageProfit = Math.max(0, (catalogPrice - actualCost) * item.quantity);
+                    orderPercentageProfit += basePercentageProfit;
+                } else {
+                    orderBaseRevenue += item.price * item.quantity;
+                    orderPercentageProfit += Math.max(0, itemProfit);
+                }
 
-            if (product?.profitMode === 'commission') {
-                totalCommissionProfit += basePercentageProfit;
-            } else {
-                totalPercentageProfit += basePercentageProfit;
-            }
-        });
+                if (product?.profitMode === 'commission') {
+                    orderCommissionSubtotal += basePercentageProfit;
+                } else {
+                    orderPercentageSubtotal += basePercentageProfit;
+                }
+            });
+        }
 
-        const totalOrderDiscounts = safeDiscount + (closingDifference < 0 ? Math.abs(closingDifference) : 0);
-        const netSurplusProfit = Math.max(0, orderSurplusProfit - totalOrderDiscounts);
-        const discountRemainingAfterSurplus = Math.max(0, totalOrderDiscounts - orderSurplusProfit);
-        const netPercentageProfit = Math.max(0, orderPercentageProfit - discountRemainingAfterSurplus);
+        if (order.status === 'تم_الاستبدال') {
+            orderBaseRevenue = 0;
+            orderProductExtraMarkup = 0;
+            orderSurplusProfit = 0;
+            orderPercentageProfit = 0;
+        } else if ((order.items || []).length === 0 || Math.abs((orderBaseRevenue + orderProductExtraMarkup) - safeProductPrice) > 0.01) {
+            orderBaseRevenue = Math.max(0, safeProductPrice - orderProductExtraMarkup);
+        }
+
+        totalCommissionProfit += orderCommissionSubtotal;
+        totalPercentageProfit += orderPercentageSubtotal;
+
+        const totalOrderDiscounts = Math.round((safeDiscount + closingDiscount) * 100) / 100;
+        const netSurplusProfit = Math.max(0, Math.round((orderSurplusProfit - totalOrderDiscounts) * 100) / 100);
+        const remainingBaseDiscount = Math.max(0, Math.round((totalOrderDiscounts - orderSurplusProfit) * 100) / 100);
+        const orderPriceAfterDiscount = Math.round((safeProductPrice - totalOrderDiscounts) * 100) / 100;
+        const currentCogs = productCost;
+        const netPercentageProfit = Math.round(((orderPriceAfterDiscount - currentCogs) - netSurplusProfit) * 100) / 100;
 
         const displaySurplusProfit = netSurplusProfit;
         const displayPercentageProfit = netPercentageProfit;
@@ -2887,57 +2946,58 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
         const isMultiProfitOrder = displaySurplusProfit > 0;
         const rowStyle = isMultiProfitOrder ? 'background-color: #f0f9ff !important; border-right: 4px solid #0ea5e9;' : '';
 
-        const currentCogs = (order.items || []).reduce((sum, item) => {
-            const product = findProductInSettings(item, settings);
-            const costVal = (item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (getLatestProductCost(product?.id || item.productId, settings) || item.cost || 0);
-            return sum + (costVal * item.quantity);
-        }, 0);
-
-        const totalProfitBeforeExp = displaySurplusProfit + displayPercentageProfit;
-        const totalOrderExpenses = insuranceFee + (bostaVat + safeTax) + inspectionAdjustment + codFee;
+        const totalProfitBeforeExp = Math.round((displaySurplusProfit + displayPercentageProfit + positiveExtraServices + shippingSpread) * 100) / 100;
         const displayOrderProfit = Math.round((totalProfitBeforeExp - totalOrderExpenses) * 100) / 100;
         const excludedForOrder = !s.showExtraServicesRow
-            ? (s.includeMarkupsInProductRevenue ? (overrideAdjustment + inspectionFeeCollected) : (displaySurplusProfit + overrideAdjustment + inspectionFeeCollected))
+            ? (s.includeMarkupsInProductRevenue ? positiveExtraServices : (displaySurplusProfit + positiveExtraServices))
             : 0;
-        const displayProductPrice = safeProductPrice - excludedForOrder;
+        const shownProfitBeforeExp = Math.round((totalProfitBeforeExp - excludedForOrder) * 100) / 100;
+        const shownOrderProfit = Math.round((displayOrderProfit - excludedForOrder) * 100) / 100;
 
         totalProductRevenue += orderBaseRevenue;
-        totalDiscount += safeDiscount;
+        totalDiscount += totalOrderDiscounts;
+        totalRemainingBaseDiscount += remainingBaseDiscount;
         sumCollectedProductPrice += safeProductPrice;
-        sumCollectedShippingFee += order.shippingFee;
-        sumCollectedTax += (bostaVat + safeTax);
+        sumCollectedShippingFee += safeShippingFee;
+        sumCollectedTax += (isAllInclusiveSheet ? 0 : (bostaVat + safeTax));
+        totalGrossProductExtraMarkup += orderSurplusProfit;
         totalProductExtraMarkup += displaySurplusProfit;
-        totalOverrideAdjustment += overrideAdjustment;
-        totalInspectionRevenue += inspectionFeeCollected;
+        totalOverrideAdjustment += positiveExtraServices;
         totalRequiredCollection += netRevenue;
-        totalExtraMarkup += (displaySurplusProfit + overrideAdjustment);
+        totalExtraMarkup += (displaySurplusProfit + positiveExtraServices);
         
         totalCogs += currentCogs;
         
         totalInsuranceFees += insuranceFee;
-        totalInspectionFees += inspectionAdjustment;
+        totalInspectionFees += inspectionExpense;
         totalCodFees += codFee;
         totalProfit += displayOrderProfit;
 
+        const extraProfitNoteVal = Math.round((s.showExtraServicesRow ? (positiveExtraServices + shippingSpread) : shippingSpread) * 100) / 100;
+
         // Subtotals for Shipping Table
         ship_sumProductPrice += safeProductPrice;
-        ship_sumPriceAfterDiscount += (safeProductPrice - safeDiscount - (closingDifference < 0 ? Math.abs(closingDifference) : 0));
+        ship_sumPriceAfterDiscount += orderPriceAfterDiscount;
         ship_totalExcluded += excludedForOrder;
-        ship_sumShippingFee += order.shippingFee;
-        ship_sumTax += (bostaVat + safeTax);
+        ship_sumShippingFee += safeShippingFee;
+        ship_sumTax += (isAllInclusiveSheet ? 0 : (bostaVat + safeTax));
         ship_totalCogs += currentCogs;
         ship_totalSurplusProfit += displaySurplusProfit;
         ship_totalPercentageProfit += displayPercentageProfit;
-        ship_totalProfitBeforeExpenses += (displaySurplusProfit + displayPercentageProfit);
-        ship_sumDiscounts += (safeDiscount + (closingDifference < 0 ? Math.abs(closingDifference) : 0));
+        ship_totalExtraAdjustments += extraProfitNoteVal;
+        ship_totalProfitBeforeExpenses += shownProfitBeforeExp;
+        ship_sumDiscounts += totalOrderDiscounts;
         ship_totalInsurance += insuranceFee;
-        ship_totalInspection += inspectionAdjustment;
+        ship_totalInspection += inspectionExpense;
         ship_totalCod += codFee;
-        ship_totalProfit += displayOrderProfit;
+        ship_totalProfit += shownOrderProfit;
 
         const productDetails = order.items.map(item => {
             const product = findProductInSettings(item, settings);
-            const actualCost = (item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (getLatestProductCost(product?.id || item.productId, settings) || item.cost || 0);
+            const catalogCost = getLatestProductCost(product?.id || item.productId, settings);
+            const actualCost = (catalogCost > 0 && (item.cost === undefined || item.cost === null || item.cost === 0 || item.cost === item.price))
+                ? catalogCost
+                : ((item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (catalogCost || item.cost || 0));
             const catalogPrice = resolveItemCatalogPrice(item, product, actualCost);
             const isMulti = item.price > catalogPrice && displaySurplusProfit > 0;
             return `
@@ -2948,9 +3008,8 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
             `;
         }).join('');
         
-        const taxDisplay = (bostaVat + safeTax) > 0 ? (bostaVat + safeTax).toLocaleString() : '-';
-
-        const orderPriceAfterDiscount = safeProductPrice - totalOrderDiscounts;
+        const taxValueForRow = isAllInclusiveSheet ? 0 : (bostaVat + safeTax);
+        const taxDisplay = taxValueForRow > 0 ? fmt(taxValueForRow) : '-';
 
         return `
             <tr style="${rowStyle}">
@@ -2970,92 +3029,118 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                   <div>${safeProductPrice.toLocaleString()}</div>
                   ${excludedForOrder > 0 ? `
                   <div style="margin-top: 4px; font-size: 8.5px; color: #b91c1c; background: #fee2e2; border: 1px dashed #fecaca; padding: 1.5px 4px; border-radius: 4px; display: inline-block; font-weight: bold; white-space: nowrap;">
-                    مستبعد فرق وتسويات: ${excludedForOrder.toLocaleString()} ج.م
+                    مستبعد فرق وتسويات: ${fmt(excludedForOrder)} ج.م
                   </div>
                   ` : ''}
                 </td>` : ''}
-                ${s.showColDiscounts ? `<td style="color: ${totalOrderDiscounts > 0 ? '#b91c1c' : '#64748b'}; font-weight: ${totalOrderDiscounts > 0 ? '700' : 'normal'}; background: rgba(239, 68, 68, 0.03);">${totalOrderDiscounts > 0 ? `-${totalOrderDiscounts.toLocaleString()}` : '-'}</td>` : ''}
-                ${s.showColPriceAfterDiscount ? `<td style="font-weight: 800; color: #0f172a; background: rgba(59, 130, 246, 0.04);">${orderPriceAfterDiscount.toLocaleString()}</td>` : ''}
-                ${s.showColCost ? `<td style="color: #475569; font-weight: 500;">${productCost.toLocaleString()}</td>` : ''}
+                ${s.showColDiscounts ? `<td style="color: ${totalOrderDiscounts > 0 ? '#b91c1c' : '#64748b'}; font-weight: ${totalOrderDiscounts > 0 ? '700' : 'normal'}; background: rgba(239, 68, 68, 0.03);">${totalOrderDiscounts > 0 ? `-${fmt(totalOrderDiscounts)}` : '-'}</td>` : ''}
+                ${s.showColPriceAfterDiscount ? `<td style="font-weight: 800; color: #0f172a; background: rgba(59, 130, 246, 0.04);">${fmt(orderPriceAfterDiscount)}</td>` : ''}
+                ${s.showColCost ? `<td style="color: #475569; font-weight: 500;">${fmt(productCost)}</td>` : ''}
                 ${s.showColSurplusProfit ? `<td style="text-align: center; font-weight: bold; color: ${displaySurplusProfit > 0 ? '#0284c7' : '#94a3b8'};">${displaySurplusProfit > 0 ? fmt(displaySurplusProfit) : '&empty;'}</td>` : ''}
                 ${s.showColPercentageProfit ? `<td style="text-align: center; font-weight: bold; color: #4f46e5;">${fmt(displayPercentageProfit)}</td>` : ''}
                 ${s.showColTotalProfitBeforeExpenses ? `
                 <td style="text-align: center; font-weight: 900; color: #047857; background-color: #f0fdf4; border-left: 1px solid #bbf7d0; border-right: 1px solid #bbf7d0;">
-                  <div style="font-size: 13px;">${fmt(totalProfitBeforeExp)}</div>
-                  <div style="font-size: 8px; color: #059669; font-weight: 600; opacity: 0.85;">قبل المصاريف</div>
+                  <div style="font-size: 13px;">${fmt(shownProfitBeforeExp)}</div>
+                  <div style="font-size: 8px; color: ${extraProfitNoteVal < 0 ? '#b91c1c' : '#059669'}; font-weight: 600; opacity: 0.9;">
+                    ${extraProfitNoteVal > 0 ? `+${fmt(extraProfitNoteVal)} إضافات/فروق` : (extraProfitNoteVal < 0 ? `${fmt(extraProfitNoteVal)} دعم شحن` : 'قبل المصاريف')}
+                  </div>
                 </td>` : ''}
-                ${s.showColShipping ? `<td style="color: #475569;">${order.shippingFee.toLocaleString()}</td>` : ''}
-                ${s.showColInsurance ? `<td style="color: ${insuranceFee > 0 ? '#b45309' : '#94a3b8'}; font-weight: ${insuranceFee > 0 ? '600' : 'normal'};">${insuranceFee > 0 ? `-${insuranceFee.toLocaleString()}` : '-'}</td>` : ''}
-                ${s.showColTax ? `<td style="color: ${(bostaVat + safeTax) > 0 ? '#b45309' : '#94a3b8'}; font-weight: ${(bostaVat + safeTax) > 0 ? '600' : 'normal'};">${(bostaVat + safeTax) > 0 ? `-${taxDisplay}` : '-'}</td>` : ''}
-                ${s.showColInspection ? `<td style="color: ${inspectionAdjustment > 0 ? '#b45309' : '#94a3b8'}; font-weight: ${inspectionAdjustment > 0 ? '600' : 'normal'};">${inspectionAdjustment > 0 ? `-${inspectionAdjustment.toLocaleString()}` : '-'}</td>` : ''}
-                ${s.showColCod ? `<td style="color: ${codFee > 0 ? '#b45309' : '#94a3b8'}; font-weight: ${codFee > 0 ? '600' : 'normal'};">${codFee > 0 ? `-${codFee.toLocaleString()}` : '-'}</td>` : ''}
+                ${s.showColShipping ? `<td style="color: #475569;">
+                  <div>${fmt(safeShippingFee)}</div>
+                  ${isAllInclusiveSheet ? `<div style="font-size: 8px; color: #0369a1; font-weight: 700; margin-top: 2px;">شامل بوسطة: -${fmt(carrierFees)}</div>` : ''}
+                </td>` : ''}
+                ${s.showColInsurance ? `<td style="color: ${insuranceFee > 0 ? '#b45309' : '#94a3b8'}; font-weight: ${insuranceFee > 0 ? '600' : 'normal'};">${insuranceFee > 0 ? `-${fmt(insuranceFee)}` : '-'}</td>` : ''}
+                ${s.showColTax ? `<td style="color: ${taxValueForRow > 0 ? '#b45309' : '#94a3b8'}; font-weight: ${taxValueForRow > 0 ? '600' : 'normal'};">${taxValueForRow > 0 ? `-${taxDisplay}` : '-'}</td>` : ''}
+                ${s.showColInspection ? `<td style="color: ${inspectionExpense > 0 ? '#b45309' : '#94a3b8'}; font-weight: ${inspectionExpense > 0 ? '600' : 'normal'};">${inspectionExpense > 0 ? `-${fmt(inspectionExpense)}` : '-'}</td>` : ''}
+                ${s.showColCod ? `<td style="color: ${codFee > 0 ? '#b45309' : '#94a3b8'}; font-weight: ${codFee > 0 ? '600' : 'normal'};">${codFee > 0 ? `-${fmt(codFee)}` : '-'}</td>` : ''}
                 ${s.showColNetProfit ? `
                 <td style="color: #15803d; font-weight: 900; background-color: #ecfdf5; border-right: 2px solid #10b981; border-left: 2px solid #10b981;">
-                  <div style="font-size: 13.5px;">${fmt(displayOrderProfit)}</div>
+                  <div style="font-size: 13.5px;">${fmt(shownOrderProfit)}</div>
                   ${totalOrderExpenses > 0 ? `
                   <div style="font-size: 8.5px; color: #047857; font-weight: 600; margin-top: 2px; direction: ltr; display: inline-block;">
-                    ${fmt(totalProfitBeforeExp)} - ${fmt(totalOrderExpenses)}
+                    ${fmt(shownProfitBeforeExp)} - ${fmt(totalOrderExpenses)}
                   </div>` : ''}
+                  ${(!isAllInclusiveSheet && flexShipCompanyDeduction > 0 && Math.abs(totalOrderExpenses - itemizedExtraFees) < 0.02) ? `
+                  <div style="font-size: 7.5px; color: #64748b; margin-top: 1px;">شامل فليكس شيب: -${fmt(flexShipCompanyDeduction)}</div>` : ''}
                 </td>` : ''}
             </tr>`;
     }).join('');
 
     const posCollectedRows = posCollectedOrders.map((order, idx) => {
-        const { profit, netRevenue, productCost, closingDifference } = calculateOrderProfitLoss(order, settings);
-        const isPosOrder = true;
+        const { net, netRevenue, carrierFees, productCost } = calculateOrderProfitLoss(order, settings);
         
         const posItemsProductPrice = (order.items || []).reduce((sum, item) => sum + (Number(item.price || 0) * Number(item.quantity || 1)), 0);
-        const safeProductPrice = (Number(order.productPrice) && Number(order.productPrice) > 0) ? Number(order.productPrice) : posItemsProductPrice;
+        const safeProductPrice = order.status === 'تم_الاستبدال' ? 0 : ((Number(order.productPrice) && Number(order.productPrice) > 0) ? Number(order.productPrice) : posItemsProductPrice);
         const safeShippingFee = Number(order.shippingFee) || 0;
-        const safeDiscount = Number(order.discount) || 0;
+        const safeDiscount = order.status === 'تم_الاستبدال' ? 0 : (Number(order.discount) || 0);
         const safeAdvance = Number(order.advancePayment) || 0;
         const safeTax = Number((order as any).tax) || 0;
 
-        const totalCollected = order.totalAmountOverride !== undefined && order.totalAmountOverride !== null
-            ? order.totalAmountOverride + safeAdvance
-            : (safeProductPrice + safeShippingFee + safeTax - safeDiscount);
+        const recognizedGrossRevenue = Math.round((net + carrierFees + productCost) * 100) / 100;
+        const netAdjustmentBeyondBase = Math.round((recognizedGrossRevenue - (safeProductPrice - safeDiscount + safeShippingFee)) * 100) / 100;
+        const closingDiscount = netAdjustmentBeyondBase < 0 ? Math.abs(netAdjustmentBeyondBase) : 0;
+        const positiveExtraServices = netAdjustmentBeyondBase > 0 ? netAdjustmentBeyondBase : 0;
 
-        const baseExpected = safeProductPrice + safeShippingFee + safeTax - safeDiscount;
-        const overrideAdjustment = totalCollected - baseExpected;
-
-        totalShippingRevenue += order.shippingFee;
+        totalShippingRevenue += safeShippingFee;
         totalActualShipping += 0;
+        totalShippingMarkup += safeShippingFee;
 
         let orderBaseRevenue = 0;
         let orderProductExtraMarkup = 0;
         let orderPercentageProfit = 0;
         let orderSurplusProfit = 0;
+        let orderCommissionSubtotal = 0;
+        let orderPercentageSubtotal = 0;
 
-        order.items.forEach(item => {
-            const product = findProductInSettings(item, settings);
-            const actualCost = (item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (getLatestProductCost(product?.id || item.productId, settings) || item.cost || 0);
-            const catalogPrice = resolveItemCatalogPrice(item, product, actualCost);
-            const itemProfit = (item.price - actualCost) * item.quantity;
+        if (order.status !== 'تم_الاستبدال') {
+            order.items.forEach(item => {
+                const product = findProductInSettings(item, settings);
+                const catalogCost = getLatestProductCost(product?.id || item.productId, settings);
+                const actualCost = (catalogCost > 0 && (item.cost === undefined || item.cost === null || item.cost === 0 || item.cost === item.price))
+                    ? catalogCost
+                    : ((item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (catalogCost || item.cost || 0));
+                const catalogPrice = resolveItemCatalogPrice(item, product, actualCost);
+                const itemProfit = (item.price - actualCost) * item.quantity;
 
-            let basePercentageProfit = itemProfit;
-            if (item.price > catalogPrice) {
-                orderBaseRevenue += catalogPrice * item.quantity;
-                const extra = (item.price - catalogPrice) * item.quantity;
-                orderProductExtraMarkup += extra;
-                orderSurplusProfit += extra;
-                basePercentageProfit = Math.max(0, (catalogPrice - actualCost) * item.quantity);
-                orderPercentageProfit += basePercentageProfit;
-            } else {
-                orderBaseRevenue += item.price * item.quantity;
-                orderPercentageProfit += Math.max(0, itemProfit);
-            }
+                let basePercentageProfit = itemProfit;
+                if (item.price > catalogPrice) {
+                    orderBaseRevenue += catalogPrice * item.quantity;
+                    const extra = (item.price - catalogPrice) * item.quantity;
+                    orderProductExtraMarkup += extra;
+                    orderSurplusProfit += extra;
+                    basePercentageProfit = Math.max(0, (catalogPrice - actualCost) * item.quantity);
+                    orderPercentageProfit += basePercentageProfit;
+                } else {
+                    orderBaseRevenue += item.price * item.quantity;
+                    orderPercentageProfit += Math.max(0, itemProfit);
+                }
 
-            if (product?.profitMode === 'commission') {
-                totalCommissionProfit += basePercentageProfit;
-            } else {
-                totalPercentageProfit += basePercentageProfit;
-            }
-        });
+                if (product?.profitMode === 'commission') {
+                    orderCommissionSubtotal += basePercentageProfit;
+                } else {
+                    orderPercentageSubtotal += basePercentageProfit;
+                }
+            });
+        }
 
-        const totalOrderDiscounts = safeDiscount + (closingDifference < 0 ? Math.abs(closingDifference) : 0);
-        const netSurplusProfit = Math.max(0, orderSurplusProfit - totalOrderDiscounts);
-        const discountRemainingAfterSurplus = Math.max(0, totalOrderDiscounts - orderSurplusProfit);
-        const netPercentageProfit = Math.max(0, orderPercentageProfit - discountRemainingAfterSurplus);
+        if (order.status === 'تم_الاستبدال') {
+            orderBaseRevenue = 0;
+            orderProductExtraMarkup = 0;
+            orderSurplusProfit = 0;
+            orderPercentageProfit = 0;
+        } else if ((order.items || []).length === 0 || Math.abs((orderBaseRevenue + orderProductExtraMarkup) - safeProductPrice) > 0.01) {
+            orderBaseRevenue = Math.max(0, safeProductPrice - orderProductExtraMarkup);
+        }
+
+        totalCommissionProfit += orderCommissionSubtotal;
+        totalPercentageProfit += orderPercentageSubtotal;
+
+        const totalOrderDiscounts = Math.round((safeDiscount + closingDiscount) * 100) / 100;
+        const netSurplusProfit = Math.max(0, Math.round((orderSurplusProfit - totalOrderDiscounts) * 100) / 100);
+        const remainingBaseDiscount = Math.max(0, Math.round((totalOrderDiscounts - orderSurplusProfit) * 100) / 100);
+        const orderPriceAfterDiscount = Math.round((safeProductPrice - totalOrderDiscounts) * 100) / 100;
+        const currentCogs = productCost;
+        const netPercentageProfit = Math.round(((orderPriceAfterDiscount - currentCogs) - netSurplusProfit) * 100) / 100;
 
         const displaySurplusProfit = netSurplusProfit;
         const displayPercentageProfit = netPercentageProfit;
@@ -3063,49 +3148,53 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
         const isMultiProfitOrder = displaySurplusProfit > 0;
         const rowStyle = isMultiProfitOrder ? 'background-color: #f0f9ff !important; border-right: 4px solid #0ea5e9;' : '';
 
-        const currentCogs = (order.items || []).reduce((sum, item) => {
-            const product = findProductInSettings(item, settings);
-            const costVal = (item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (getLatestProductCost(product?.id || item.productId, settings) || item.cost || 0);
-            return sum + (costVal * item.quantity);
-        }, 0);
-
-        const totalProfitBeforeExp = displaySurplusProfit + displayPercentageProfit;
-        const totalPosExpenses = safeTax;
+        const totalPosExpenses = Math.max(0, Math.round(carrierFees * 100) / 100);
+        totalSuccessFeesOnly += totalPosExpenses;
+        const totalProfitBeforeExp = Math.round((displaySurplusProfit + displayPercentageProfit + positiveExtraServices + safeShippingFee) * 100) / 100;
         const displayOrderProfit = Math.round((totalProfitBeforeExp - totalPosExpenses) * 100) / 100;
         const posExcludedForOrder = !s.showExtraServicesRow
-            ? (s.includeMarkupsInProductRevenue ? overrideAdjustment : (displaySurplusProfit + overrideAdjustment))
+            ? (s.includeMarkupsInProductRevenue ? positiveExtraServices : (displaySurplusProfit + positiveExtraServices))
             : 0;
-        const displayProductPrice = safeProductPrice - posExcludedForOrder;
+        const shownProfitBeforeExp = Math.round((totalProfitBeforeExp - posExcludedForOrder) * 100) / 100;
+        const shownOrderProfit = Math.round((displayOrderProfit - posExcludedForOrder) * 100) / 100;
 
         totalProductRevenue += orderBaseRevenue;
-        totalDiscount += safeDiscount;
+        totalDiscount += totalOrderDiscounts;
+        totalRemainingBaseDiscount += remainingBaseDiscount;
         sumCollectedProductPrice += safeProductPrice;
-        sumCollectedShippingFee += order.shippingFee;
+        sumCollectedShippingFee += safeShippingFee;
         sumCollectedTax += safeTax;
+        totalGrossProductExtraMarkup += orderSurplusProfit;
         totalProductExtraMarkup += displaySurplusProfit;
-        totalOverrideAdjustment += overrideAdjustment;
+        totalOverrideAdjustment += positiveExtraServices;
         totalRequiredCollection += netRevenue;
-        totalExtraMarkup += (displaySurplusProfit + overrideAdjustment);
+        totalExtraMarkup += (displaySurplusProfit + positiveExtraServices);
         
         totalCogs += currentCogs;
         totalProfit += displayOrderProfit;
 
+        const posExtraProfitNoteVal = Math.round((s.showExtraServicesRow ? (positiveExtraServices + safeShippingFee) : safeShippingFee) * 100) / 100;
+
         // Subtotals POS
         pos_sumProductPrice += safeProductPrice;
-        pos_sumPriceAfterDiscount += (safeProductPrice - safeDiscount - (closingDifference < 0 ? Math.abs(closingDifference) : 0));
+        pos_sumPriceAfterDiscount += orderPriceAfterDiscount;
         pos_totalExcluded += posExcludedForOrder;
-        pos_sumShippingFee += order.shippingFee;
+        pos_sumShippingFee += safeShippingFee;
         pos_sumTax += safeTax;
         pos_totalCogs += currentCogs;
         pos_totalSurplusProfit += displaySurplusProfit;
         pos_totalPercentageProfit += displayPercentageProfit;
-        pos_totalProfitBeforeExpenses += (displaySurplusProfit + displayPercentageProfit);
-        pos_sumDiscounts += (safeDiscount + (closingDifference < 0 ? Math.abs(closingDifference) : 0));
-        pos_totalProfit += displayOrderProfit;
+        pos_totalExtraAdjustments += posExtraProfitNoteVal;
+        pos_totalProfitBeforeExpenses += shownProfitBeforeExp;
+        pos_sumDiscounts += totalOrderDiscounts;
+        pos_totalProfit += shownOrderProfit;
 
         const productDetails = order.items.map(item => {
             const product = findProductInSettings(item, settings);
-            const actualCost = (item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (getLatestProductCost(product?.id || item.productId, settings) || item.cost || 0);
+            const catalogCost = getLatestProductCost(product?.id || item.productId, settings);
+            const actualCost = (catalogCost > 0 && (item.cost === undefined || item.cost === null || item.cost === 0 || item.cost === item.price))
+                ? catalogCost
+                : ((item.cost !== undefined && item.cost !== null && item.cost > 0) ? item.cost : (catalogCost || item.cost || 0));
             const catalogPrice = resolveItemCatalogPrice(item, product, actualCost);
             const isMulti = item.price > catalogPrice && displaySurplusProfit > 0;
             return `
@@ -3115,8 +3204,6 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                 </div>
             `;
         }).join('');
-
-        const orderPriceAfterDiscount = safeProductPrice - totalOrderDiscounts;
 
         return `
             <tr style="${rowStyle}">
@@ -3138,26 +3225,28 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                   <div>${safeProductPrice.toLocaleString()}</div>
                   ${posExcludedForOrder > 0 ? `
                   <div style="margin-top: 4px; font-size: 8.5px; color: #b91c1c; background: #fee2e2; border: 1px dashed #fecaca; padding: 1.5px 4px; border-radius: 4px; display: inline-block; font-weight: bold; white-space: nowrap;">
-                    مستبعد فرق وتسويات: ${posExcludedForOrder.toLocaleString()} ج.م
+                    مستبعد فرق وتسويات: ${fmt(posExcludedForOrder)} ج.م
                   </div>
                   ` : ''}
                 </td>` : ''}
-                ${s.showColDiscounts ? `<td style="color: ${totalOrderDiscounts > 0 ? '#b91c1c' : '#64748b'}; font-weight: ${totalOrderDiscounts > 0 ? '700' : 'normal'}; background: rgba(239, 68, 68, 0.03);">${totalOrderDiscounts > 0 ? `-${totalOrderDiscounts.toLocaleString()}` : '-'}</td>` : ''}
-                ${s.showColPriceAfterDiscount ? `<td style="font-weight: 800; color: #0f172a; background: rgba(59, 130, 246, 0.04);">${orderPriceAfterDiscount.toLocaleString()}</td>` : ''}
-                ${s.showColCost ? `<td style="color: #475569; font-weight: 500;">${productCost.toLocaleString()}</td>` : ''}
+                ${s.showColDiscounts ? `<td style="color: ${totalOrderDiscounts > 0 ? '#b91c1c' : '#64748b'}; font-weight: ${totalOrderDiscounts > 0 ? '700' : 'normal'}; background: rgba(239, 68, 68, 0.03);">${totalOrderDiscounts > 0 ? `-${fmt(totalOrderDiscounts)}` : '-'}</td>` : ''}
+                ${s.showColPriceAfterDiscount ? `<td style="font-weight: 800; color: #0f172a; background: rgba(59, 130, 246, 0.04);">${fmt(orderPriceAfterDiscount)}</td>` : ''}
+                ${s.showColCost ? `<td style="color: #475569; font-weight: 500;">${fmt(productCost)}</td>` : ''}
                 ${s.showColSurplusProfit ? `<td style="text-align: center; font-weight: bold; color: ${displaySurplusProfit > 0 ? '#0284c7' : '#94a3b8'};">${displaySurplusProfit > 0 ? fmt(displaySurplusProfit) : '&empty;'}</td>` : ''}
                 ${s.showColPercentageProfit ? `<td style="text-align: center; font-weight: bold; color: #4f46e5;">${fmt(displayPercentageProfit)}</td>` : ''}
                 ${s.showColTotalProfitBeforeExpenses ? `
                 <td style="text-align: center; font-weight: 900; color: #047857; background-color: #f0fdf4; border-left: 1px solid #bbf7d0; border-right: 1px solid #bbf7d0;">
-                  <div style="font-size: 13px;">${fmt(totalProfitBeforeExp)}</div>
-                  <div style="font-size: 8px; color: #059669; font-weight: 600; opacity: 0.85;">قبل المصاريف</div>
+                  <div style="font-size: 13px;">${fmt(shownProfitBeforeExp)}</div>
+                  <div style="font-size: 8px; color: ${posExtraProfitNoteVal < 0 ? '#b91c1c' : '#059669'}; font-weight: 600; opacity: 0.9;">
+                    ${posExtraProfitNoteVal > 0 ? `+${fmt(posExtraProfitNoteVal)} إضافات/فروق` : (posExtraProfitNoteVal < 0 ? `${fmt(posExtraProfitNoteVal)} فرق` : 'قبل المصاريف')}
+                  </div>
                 </td>` : ''}
                 ${s.showColNetProfit ? `
                 <td style="color: #15803d; font-weight: 900; background-color: #ecfdf5; border-right: 2px solid #10b981; border-left: 2px solid #10b981;">
-                  <div style="font-size: 13.5px;">${fmt(displayOrderProfit)}</div>
+                  <div style="font-size: 13.5px;">${fmt(shownOrderProfit)}</div>
                   ${totalPosExpenses > 0 ? `
                   <div style="font-size: 8.5px; color: #047857; font-weight: 600; margin-top: 2px; direction: ltr; display: inline-block;">
-                    ${fmt(totalProfitBeforeExp)} - ${fmt(totalPosExpenses)}
+                    ${fmt(shownProfitBeforeExp)} - ${fmt(totalPosExpenses)}
                   </div>` : ''}
                 </td>` : ''}
             </tr>`;
@@ -3173,23 +3262,37 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
         const { loss, net } = calculateOrderProfitLoss(order, settings);
         const actualLoss = loss > 0 ? loss : (net < 0 ? Math.abs(net) : 0);
         
-        const compFees = getCompanySpecificFees(settings, order.shippingCompany);
-        const useCustom = compFees?.useCustomFees ?? false;
         const isPosOrder = order.channel === 'pos' || order.shippingCompany === 'كاشير - بيع مباشر';
-        const insuranceRate = getEffectiveInsuranceRate(order, settings);
-        const inspectionCost = !isPosOrder && (order.includeInspectionFee ?? true) ? getEffectiveInspectionFee(order, settings) : 0;
-        const isInsured = order.isInsured ?? true;
-        const insuranceFee = !isPosOrder && isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0;
-        const bostaVat = !isPosOrder && isBosta(order.shippingCompany) ? calculateBostaVat(order, insuranceFee, settings) : 0;
-        const displayInsuranceFee = insuranceFee + bostaVat;
+        const isAllInclusiveSheet = !isPosOrder && isAllInclusiveSheetOrder(order);
+        const insuranceRate = (isPosOrder || isAllInclusiveSheet) ? 0 : getEffectiveInsuranceRate(order, settings);
+        const inspectionCost = (!isPosOrder && !isAllInclusiveSheet)
+            ? (order.inspectionFee !== undefined && order.inspectionFee !== null
+                ? Math.max(0, Number(order.inspectionFee) || 0)
+                : ((order.includeInspectionFee ?? true) ? getEffectiveInspectionFee(order, settings) : 0))
+            : 0;
+        const isInsured = !isPosOrder && !isAllInclusiveSheet && (order.isInsured ?? true);
+        const insuranceFee = (!isPosOrder && !isAllInclusiveSheet)
+            ? (order.insuranceFee !== undefined && order.insuranceFee !== null
+                ? Math.max(0, Number(order.insuranceFee) || 0)
+                : (isInsured ? calculateInsuranceFee(order, insuranceRate, settings) : 0))
+            : 0;
+        const bostaVat = (!isPosOrder && !isAllInclusiveSheet)
+            ? (order.vatValue !== undefined && order.vatValue !== null
+                ? Math.max(0, Number(order.vatValue) || 0)
+                : calculateBostaVat(order, insuranceFee, settings))
+            : 0;
         
-        const { returnFeeAmount } = getEffectiveReturnShippingFee(order, settings);
-        const inspectionFeeCollected = 0;
+        const manualShippingFee = (order.isManualShippingOverride && order.shippingFee !== undefined) ? order.shippingFee : null;
+        const wastedShipping = isPosOrder ? 0 : (isAllInclusiveSheet ? actualLoss : (manualShippingFee !== null ? manualShippingFee : getStandardShippingFee(order, settings)));
+        const displayInsuranceFee = isAllInclusiveSheet ? 0 : (insuranceFee + bostaVat);
+        
+        const { returnFeeAmount } = isAllInclusiveSheet ? { returnFeeAmount: 0 } : getEffectiveReturnShippingFee(order, settings);
+        const returnFeeDisplay = (!isPosOrder && !isAllInclusiveSheet && ['مرتجع', 'فشل_التوصيل', 'تمت_الاعادة_لشركة_الشحن', 'مرتجع_بعد_الاستلام', 'ملغي'].includes(order.status)) ? returnFeeAmount : 0;
 
-        totalFailedShipping += order.shippingFee;
+        totalFailedShipping += wastedShipping;
         totalFailedInsurance += displayInsuranceFee;
         totalFailedInspection += inspectionCost;
-        totalReturnFees += returnFeeAmount;
+        totalReturnFees += returnFeeDisplay;
         totalLoss += actualLoss;
 
         const productDetails = order.items.map(item => `<div style="margin-bottom: 4px; line-height: 1.4;"><strong>${item.name}</strong> (${item.quantity})</div>`).join('');
@@ -3219,10 +3322,13 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                         return order.status.replace(/_/g, ' ');
                     })()}
                 </td>
-                <td>${order.shippingFee.toLocaleString()}</td>
-                <td>${displayInsuranceFee.toLocaleString()}</td>
-                <td>${(inspectionCost - inspectionFeeCollected).toLocaleString()}</td>
-                <td>${returnFeeAmount.toLocaleString()}</td>
+                <td>
+                  <div>${fmt(wastedShipping)}</div>
+                  ${isAllInclusiveSheet ? '<div style="font-size: 8px; color: #0369a1; font-weight: 700;">(خصم بوسطة الشامل)</div>' : ''}
+                </td>
+                <td>${fmt(displayInsuranceFee)}</td>
+                <td>${fmt(inspectionCost)}</td>
+                <td>${fmt(returnFeeDisplay)}</td>
                 <td style="font-weight: bold;">
                   ${(() => {
                     const isFlexPaid = !!(order.flexShipFeePaidByCustomer || order.flexShipTransactionAdded || (order.enableFlexShip && order.flexShipFeePaidByCustomer));
@@ -3802,20 +3908,35 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
 
     let sectionCounter = s.showSummary ? 3 : 1;
 
-    let displayProductRevenue = s.includeMarkupsInProductRevenue ? (totalProductRevenue + totalProductExtraMarkup) : totalProductRevenue;
-    let displayExtraMarkup = s.includeMarkupsInProductRevenue ? (totalExtraMarkup - totalProductExtraMarkup + totalInspectionRevenue) : (totalExtraMarkup + totalInspectionRevenue);
+    let displayProductRevenue = s.includeMarkupsInProductRevenue
+        ? Math.round((totalProductRevenue + totalGrossProductExtraMarkup) * 100) / 100
+        : Math.round(totalProductRevenue * 100) / 100;
+    let displayDiscount = s.includeMarkupsInProductRevenue
+        ? Math.round(totalDiscount * 100) / 100
+        : Math.round(totalRemainingBaseDiscount * 100) / 100;
+    let displayProductMarkup = s.includeMarkupsInProductRevenue
+        ? 0
+        : Math.round(totalProductExtraMarkup * 100) / 100;
+    let displayServiceExtras = Math.round((totalOverrideAdjustment + totalInspectionRevenue) * 100) / 100;
+    let displayExtraMarkup = s.includeMarkupsInProductRevenue
+        ? displayServiceExtras
+        : Math.round((displayProductMarkup + displayServiceExtras) * 100) / 100;
 
     if (!s.showExtraServicesRow) {
-        finalNet -= displayExtraMarkup;
-        totalProfit -= displayExtraMarkup;
-        totalRequiredCollection -= displayExtraMarkup;
+        finalNet = Math.round((finalNet - displayExtraMarkup) * 100) / 100;
+        totalProfit = Math.round((totalProfit - displayExtraMarkup) * 100) / 100;
+        totalRequiredCollection = Math.round((totalRequiredCollection - displayExtraMarkup) * 100) / 100;
+        displayProductMarkup = 0;
+        displayServiceExtras = 0;
         displayExtraMarkup = 0;
     }
-    const displayProductGrossProfit = displayProductRevenue - totalDiscount - totalCogs;
-    const netSales = displayProductRevenue - totalDiscount;
-    const totalOutflowExpenses = (totalSuccessFeesOnly + totalLoss + totalExpenses);
-    const totalGrossOverallProfit = finalNet + totalOutflowExpenses;
-    const totalInflow = (displayProductRevenue - totalDiscount + displayExtraMarkup + totalShippingRevenue);
+    const netSales = Math.round((displayProductRevenue - displayDiscount) * 100) / 100;
+    const displayProductGrossProfit = Math.round((netSales + displayProductMarkup - totalCogs) * 100) / 100;
+    const totalOutflowExpenses = Math.round((totalSuccessShippingOnly + totalSuccessFeesOnly + totalLoss + totalExpenses) * 100) / 100;
+    const totalGrossOverallProfit = Math.round((finalNet + totalOutflowExpenses) * 100) / 100;
+    const totalInflow = Math.round((netSales + displayProductMarkup + displayServiceExtras + totalShippingRevenue) * 100) / 100;
+    const waterfallGrossSurplusAfterCogs = Math.round((totalInflow - totalCogs) * 100) / 100;
+    const netShippingSpread = Math.round((totalShippingRevenue - totalSuccessShippingOnly) * 100) / 100;
 
     // Compute Health Index / Efficiency score
     const healthScore = Math.min(100, Math.max(20, Math.round(
@@ -3837,7 +3958,7 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                 <div class="kpi-box danger">
                     <div class="kpi-label">إجمالي التكاليف والمصروفات</div>
                     <div class="kpi-value">-${fmt(totalOutflowExpenses)} <span class="unit">ج.م</span></div>
-                    <div class="kpi-sub">رسوم + خسائر + مصاريف تشغيل</div>
+                    <div class="kpi-sub">شحن ورسوم + خسائر + مصاريف تشغيل</div>
                 </div>
                 <div class="kpi-box success">
                     <div class="kpi-label">صافي الربح النهائي الخالص</div>
@@ -3867,8 +3988,9 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                     <div class="wf-step">
                         <div class="wf-circle bg-blue">1</div>
                         <div class="wf-info">
-                            <span class="wf-title">${totalDiscount > 0 ? 'صافي المبيعات' : 'إجمالي المبيعات'}</span>
-                            <span class="wf-amount blue">+${fmt(netSales)} ج.م</span>
+                            <span class="wf-title">إجمالي التدفقات الداخلة</span>
+                            <span class="wf-amount blue">+${fmt(totalInflow)} ج.م</span>
+                            <span style="font-size: 9px; color: #64748b;">مبيعات ${fmt(netSales + displayProductMarkup)} + شحن ${fmt(totalShippingRevenue)}${displayServiceExtras > 0 ? ` + خدمات وتسويات ${fmt(displayServiceExtras)}` : ''}</span>
                         </div>
                     </div>
                     <div class="wf-arrow">←</div>
@@ -3883,15 +4005,15 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                     <div class="wf-step">
                         <div class="wf-circle bg-emerald">3</div>
                         <div class="wf-info">
-                            <span class="wf-title">مجمل ربح المنتجات</span>
-                            <span class="wf-amount emerald">+${fmt(displayProductGrossProfit)} ج.م</span>
+                            <span class="wf-title">مجمل الفائض (بعد البضاعة)</span>
+                            <span class="wf-amount emerald">+${fmt(waterfallGrossSurplusAfterCogs)} ج.م</span>
                         </div>
                     </div>
                     <div class="wf-arrow">←</div>
                     <div class="wf-step">
                         <div class="wf-circle bg-rose">4</div>
                         <div class="wf-info">
-                            <span class="wf-title">المصاريف والخسائر</span>
+                            <span class="wf-title">الشحن والرسوم والخسائر والمصاريف</span>
                             <span class="wf-amount rose">-${fmt(totalOutflowExpenses)} ج.م</span>
                         </div>
                     </div>
@@ -3914,8 +4036,9 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                 <thead><tr><th style="text-align: right;">بند الإيرادات والتدفقات</th><th>المبلغ المحصل (ج.م)</th></tr></thead>
                 <tbody>
                     <tr><td style="text-align: right; font-weight: 600;">مبيعات المنتجات (${s.includeMarkupsInProductRevenue ? 'شاملة تعلية السعر والزيادات' : 'بالسعر الأساسي'})</td><td style="color: #15803d; font-weight: bold;">+${fmt(displayProductRevenue)} ج.م</td></tr>
-                    ${totalDiscount > 0 ? `<tr><td style="text-align: right; color: #b91c1c;">(-) الخصومات الممنوحة للعملاء</td><td style="color: #b91c1c; font-weight: bold;">-${fmt(totalDiscount)} ج.م</td></tr>` : ''}
-                    ${s.showExtraServicesRow ? `<tr><td style="text-align: right;">إيرادات الخدمات الإضافية ${s.includeMarkupsInProductRevenue ? 'والمعاينة والتسويات' : 'وتعلية السعر والمعاينة والتسويات'}</td><td style="color: #15803d; font-weight: bold;">+${fmt(displayExtraMarkup)} ج.م</td></tr>` : ''}
+                    ${displayDiscount > 0 ? `<tr><td style="text-align: right; color: #b91c1c;">(-) الخصومات والتسويات الممنوحة للعملاء</td><td style="color: #b91c1c; font-weight: bold;">-${fmt(displayDiscount)} ج.م</td></tr>` : ''}
+                    ${(!s.includeMarkupsInProductRevenue && s.showExtraServicesRow && displayProductMarkup > 0) ? `<tr><td style="text-align: right;">(+) الربح الإضافي (تعلية أسعار المنتجات فوق الأساسي)</td><td style="color: #0284c7; font-weight: bold;">+${fmt(displayProductMarkup)} ج.م</td></tr>` : ''}
+                    ${s.showExtraServicesRow ? `<tr><td style="text-align: right;">إيرادات الخدمات الإضافية والتسويات (معاينة محصلة / فليكس شيب / فروق تحصيل)</td><td style="color: #15803d; font-weight: bold;">+${fmt(displayServiceExtras)} ج.م</td></tr>` : ''}
                     <tr><td style="text-align: right;">إجمالي تحصيل الشحن من العملاء</td><td style="color: #15803d; font-weight: bold;">+${fmt(totalShippingRevenue)} ج.م</td></tr>
                     <tr class="total-row" style="background: #f0fdf4 !important; border-top: 2px solid #86efac;"><td style="text-align: right; font-weight: 900; color: #166534;">إجمالي التدفقات النقدية الداخلة الكلية</td><td style="font-weight: 900; color: #15803d; font-size: 13.5px;">+${fmt(totalInflow)} ج.م</td></tr>
                 </tbody>
@@ -3928,7 +4051,8 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
             <table class="modern-table">
                 <thead><tr><th style="text-align: right;">بند التكاليف والمصروفات</th><th>المبلغ (ج.م)</th></tr></thead>
                 <tbody>
-                    <tr><td style="text-align: right;">رسوم تشغيل الشحنات (تأمين + معاينة + COD + ضريبة) للناجح</td><td style="color: #b45309; font-weight: bold;">-${fmt(totalSuccessFeesOnly)} ج.م</td></tr>
+                    <tr><td style="text-align: right;">تكلفة الشحن الأساسي المستحقة لشركات الشحن (للناجح)</td><td style="color: #b45309; font-weight: bold;">-${fmt(totalSuccessShippingOnly)} ج.م</td></tr>
+                    <tr><td style="text-align: right;">رسوم تشغيل الشحنات الإضافية (تأمين + معاينة + COD + ضريبة / فروق الشركة)</td><td style="color: #b45309; font-weight: bold;">-${fmt(totalSuccessFeesOnly)} ج.م</td></tr>
                     <tr><td style="text-align: right;">خسائر المرتجعات وفشل التوصيل (شحن مهدر ورسوم إعادة)</td><td style="color: #b91c1c; font-weight: bold;">-${fmt(totalLoss)} ج.م</td></tr>
                     <tr><td style="text-align: right;">المصروفات الإدارية والتشغيلية (إعلانات، رواتب، إيجار)</td><td style="color: #b91c1c; font-weight: bold;">-${fmt(totalExpenses)} ج.م</td></tr>
                     <tr class="total-row" style="background: #fef2f2 !important; border-top: 2px solid #fca5a5;"><td style="text-align: right; font-weight: 900; color: #991b1b;">إجمالي التكاليف والمصروفات التشغيلية</td><td style="color: #b91c1c; font-weight: 900; font-size: 13.5px;">-${fmt(totalOutflowExpenses)} ج.م</td></tr>
@@ -3955,17 +4079,23 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                         <!-- 1. قسم إيرادات المبيعات -->
                         <tr style="background: #f8fafc;"><td colspan="2" style="text-align: right; font-weight: 800; color: #1e40af; font-size: 11.5px; padding: 8px 12px; border-bottom: 1px solid #e2e8f0;">🔹 أولاً: إيرادات النشاط والمبيعات (Revenues)</td></tr>
                         <tr>
-                            <td style="text-align: right; padding-right: 24px;">إجمالي مبيعات المنتجات والخدمات</td>
+                            <td style="text-align: right; padding-right: 24px;">مبيعات المنتجات (${s.includeMarkupsInProductRevenue ? 'شاملة تعلية السعر والزيادات' : 'بالسعر الأساسي'})</td>
                             <td style="font-weight: 600; color: #0f172a;">${fmt(displayProductRevenue)}</td>
                         </tr>
-                        ${totalDiscount > 0 ? `
+                        ${displayDiscount > 0 ? `
                         <tr>
                             <td style="text-align: right; padding-right: 24px; color: #b91c1c;">(-) الخصومات والتخفيضات التجارية الممنوحة للعملاء</td>
-                            <td style="color: #b91c1c; font-weight: 600;">-${fmt(totalDiscount)}</td>
-                        </tr>
+                            <td style="color: #b91c1c; font-weight: 600;">-${fmt(displayDiscount)}</td>
+                        </tr>` : ''}
+                        ${(!s.includeMarkupsInProductRevenue && s.showExtraServicesRow && displayProductMarkup > 0) ? `
+                        <tr>
+                            <td style="text-align: right; padding-right: 24px;">(+) الربح الإضافي (تعلية أسعار المنتجات فوق السعر الأساسي)</td>
+                            <td style="color: #0284c7; font-weight: 600;">+${fmt(displayProductMarkup)}</td>
+                        </tr>` : ''}
+                        ${(displayDiscount > 0 || (!s.includeMarkupsInProductRevenue && s.showExtraServicesRow && displayProductMarkup > 0)) ? `
                         <tr style="background: #f0f7ff; font-weight: 700;">
                             <td style="text-align: right; padding-right: 24px; color: #1e40af;">(=) صافي إيراد مبيعات المنتجات</td>
-                            <td style="color: #1e40af; font-weight: 800;">${fmt(netSales)}</td>
+                            <td style="color: #1e40af; font-weight: 800;">${fmt(netSales + displayProductMarkup)}</td>
                         </tr>` : ''}
 
                         <!-- 2. قسم تكلفة البضاعة المباعة ومجمل الربح -->
@@ -3983,15 +4113,15 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                         <tr style="background: #f8fafc;"><td colspan="2" style="text-align: right; font-weight: 800; color: #92400e; font-size: 11.5px; padding: 8px 12px; border-bottom: 1px solid #e2e8f0;">🔹 ثالثاً: إيرادات واستقطاعات بوالص الشحن (Shipping & Operations)</td></tr>
                         ${s.showExtraServicesRow ? `
                         <tr>
-                            <td style="text-align: right; padding-right: 24px;">(+) أرباح الخدمات والإضافات التسويقية واليدوية</td>
-                            <td style="color: #059669; font-weight: 600;">+${fmt(displayExtraMarkup)}</td>
+                            <td style="text-align: right; padding-right: 24px;">(+) إيرادات الخدمات الإضافية والتسويات (معاينة محصلة / فليكس شيب / فروق تحصيل)</td>
+                            <td style="color: #059669; font-weight: 600;">+${fmt(displayServiceExtras)}</td>
                         </tr>` : ''}
                         <tr>
-                            <td style="text-align: right; padding-right: 24px;">(+) أرباح زيادة الشحن المحصلة من العملاء (Shipping Markup)</td>
-                            <td style="color: #059669; font-weight: 600;">+${fmt(totalShippingRevenue - totalSuccessShippingOnly)}</td>
+                            <td style="text-align: right; padding-right: 24px;">(+) صافي فرق الشحن المحصل من العملاء مقابل التوصيل الأساسي (Shipping Markup)</td>
+                            <td style="color: ${netShippingSpread >= 0 ? '#059669' : '#b91c1c'}; font-weight: 600;">${netShippingSpread >= 0 ? '+' : ''}${fmt(netShippingSpread)}</td>
                         </tr>
                         <tr>
-                            <td style="text-align: right; padding-right: 24px; color: #b45309;">(-) رسوم تشغيل الشحنات الناجحة (تأمين + ضريبة + معاينة + COD)</td>
+                            <td style="text-align: right; padding-right: 24px; color: #b45309;">(-) رسوم تشغيل الشحنات الناجحة (تأمين + ضريبة + معاينة + COD / فروق الشركة)</td>
                             <td style="color: #b45309; font-weight: 600;">-${fmt(totalSuccessFeesOnly)}</td>
                         </tr>
                         <tr>
@@ -4148,7 +4278,11 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                         ${s.showColCost ? `<td style="background-color: #f0fdf4; color: #475569; font-weight: 700;">${fmt(ship_totalCogs)}</td>` : ''}
                         ${s.showColSurplusProfit ? `<td style="background-color: #f0fdf4; color: #0284c7; font-weight: 800;">${fmt(ship_totalSurplusProfit)}</td>` : ''}
                         ${s.showColPercentageProfit ? `<td style="background-color: #f0fdf4; color: #4f46e5; font-weight: 800;">${fmt(ship_totalPercentageProfit)}</td>` : ''}
-                        ${s.showColTotalProfitBeforeExpenses ? `<td style="background-color: #dcfce7; color: #047857; font-weight: 900; font-size: 13px; border-left: 1px solid #bbf7d0; border-right: 1px solid #bbf7d0;">${fmt(ship_totalProfitBeforeExpenses)}</td>` : ''}
+                        ${s.showColTotalProfitBeforeExpenses ? `
+                        <td style="background-color: #dcfce7; color: #047857; font-weight: 900; font-size: 13px; border-left: 1px solid #bbf7d0; border-right: 1px solid #bbf7d0;">
+                          <div>${fmt(ship_totalProfitBeforeExpenses)}</div>
+                          ${Math.round(ship_totalExtraAdjustments * 100) / 100 !== 0 ? `<div style="font-size: 9px; color: ${ship_totalExtraAdjustments > 0 ? '#059669' : '#b91c1c'}; font-weight: 700; margin-top: 2px;">شامل ${ship_totalExtraAdjustments > 0 ? '+' : ''}${fmt(ship_totalExtraAdjustments)} إضافات/فروق</div>` : ''}
+                        </td>` : ''}
                         ${s.showColShipping ? `<td style="background-color: #fffbeb; color: #92400e; font-weight: 700;">${fmt(ship_sumShippingFee)}</td>` : ''}
                         ${s.showColInsurance ? `<td style="background-color: #fffbeb; color: #b45309; font-weight: 700;">${ship_totalInsurance > 0 ? `-${fmt(ship_totalInsurance)}` : '0'}</td>` : ''}
                         ${s.showColTax ? `<td style="background-color: #fffbeb; color: #b45309; font-weight: 700;">${ship_sumTax > 0 ? `-${fmt(ship_sumTax)}` : '0'}</td>` : ''}
@@ -4221,7 +4355,11 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
                         ${s.showColCost ? `<td style="background-color: #f0fdf4; color: #475569; font-weight: 700;">${fmt(pos_totalCogs)}</td>` : ''}
                         ${s.showColSurplusProfit ? `<td style="background-color: #f0fdf4; color: #0284c7; font-weight: 800;">${fmt(pos_totalSurplusProfit)}</td>` : ''}
                         ${s.showColPercentageProfit ? `<td style="background-color: #f0fdf4; color: #4f46e5; font-weight: 800;">${fmt(pos_totalPercentageProfit)}</td>` : ''}
-                        ${s.showColTotalProfitBeforeExpenses ? `<td style="background-color: #dcfce7; color: #047857; font-weight: 900; font-size: 13px; border-left: 1px solid #bbf7d0; border-right: 1px solid #bbf7d0;">${fmt(pos_totalProfitBeforeExpenses)}</td>` : ''}
+                        ${s.showColTotalProfitBeforeExpenses ? `
+                        <td style="background-color: #dcfce7; color: #047857; font-weight: 900; font-size: 13px; border-left: 1px solid #bbf7d0; border-right: 1px solid #bbf7d0;">
+                          <div>${fmt(pos_totalProfitBeforeExpenses)}</div>
+                          ${Math.round(pos_totalExtraAdjustments * 100) / 100 !== 0 ? `<div style="font-size: 9px; color: ${pos_totalExtraAdjustments > 0 ? '#059669' : '#b91c1c'}; font-weight: 700; margin-top: 2px;">شامل ${pos_totalExtraAdjustments > 0 ? '+' : ''}${fmt(pos_totalExtraAdjustments)} إضافات/فروق</div>` : ''}
+                        </td>` : ''}
                         ${s.showColNetProfit ? `
                         <td style="color: #15803d; font-weight: 900; background-color: #d1fae5; font-size: 14px; border-right: 2px solid #10b981; border-left: 2px solid #10b981;">
                           <div>${fmt(pos_totalProfit)}</div>

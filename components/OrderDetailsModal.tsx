@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import { 
   X, Copy, MapPin, Phone, User as UserIcon, Package, AlertCircle, 
@@ -8,7 +8,7 @@ import {
   TrendingUp, TrendingDown, Layers, FileSearch, ArrowDownRight, ArrowUpRight,
   RotateCcw, RefreshCcw, MessageSquare, Zap
 } from 'lucide-react';
-import { Order, Settings } from '../types';
+import { Order, Settings, Wallet } from '../types';
 import { ORDER_STATUS_METADATA } from '../constants';
 import { 
   calculateCodFee, calculateInsuranceFee, calculateBostaVat, 
@@ -25,12 +25,18 @@ import { CustomerDeliveryRateBadge } from './CustomerDeliveryRateBadge';
 import { OrderWhatsAppChatModal } from './OrderWhatsAppChatModal';
 import { createMoneyHashIntent, buildMoneyHashWhatsAppMessage, DEFAULT_MONEYHASH_CONFIG } from '../utils/moneyHashService';
 import { DEFAULT_BOSTA_BUSINESS_LOCATIONS } from '../utils/bostaService';
+import { buildOrder360Dossier } from '../utils/orderOperations360';
+import { loadCodHunterState } from '../utils/codStorage';
+import { OrderOperationsTimelineView } from './OrderOperationsDossierModal';
+import { BankReceiptPreviewData, BankReceiptPreviewModal } from './BankReceiptPreviewModal';
 
 interface OrderDetailsModalProps {
   order: Order;
   settings: Settings;
   treasury?: any;
+  wallet?: Wallet;
   allOrders?: Order[];
+  initialTab?: 'details' | 'financials' | 'tracking' | 'operations';
   onClose: () => void;
   onAddTransaction?: (type: 'إيداع' | 'سحب', amount: number, note: string, category: any) => void;
   onSendWhatsAppAPI?: (templateId: string) => void;
@@ -40,7 +46,9 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   order, 
   settings, 
   treasury,
-  allOrders = [], 
+  wallet,
+  allOrders = [],
+  initialTab = 'details',
   onClose,
   onAddTransaction,
   onSendWhatsAppAPI
@@ -48,12 +56,71 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   const navigate = useNavigate();
   const { storeId } = useParams<{ storeId: string }>();
   
-  const [activeTab, setActiveTab] = useState<'details' | 'financials' | 'tracking'>('details');
+  const [activeTab, setActiveTab] = useState<'details' | 'financials' | 'tracking' | 'operations'>(initialTab);
   const [showAdjustmentForm, setShowAdjustmentForm] = useState(false);
   const [adjAmount, setAdjAmount] = useState('');
   const [adjNote, setAdjNote] = useState('');
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [showWhatsAppChatModal, setShowWhatsAppChatModal] = useState(false);
+  const [previewedBankProof, setPreviewedBankProof] = useState<BankReceiptPreviewData | null>(null);
+
+  const order360Dossier = useMemo(() => {
+    const cloud = settings?.codCloudState;
+    return buildOrder360Dossier({
+      order,
+      bankConfirmedCashouts: cloud?.bankConfirmedCashouts || {},
+      claims: cloud?.claimTickets || [],
+      treasury,
+      wallet,
+      settings
+    });
+  }, [order, settings, treasury, wallet]);
+
+  const handleOpenAttachedBankProof = async () => {
+    const bp = order360Dossier.bankProof;
+    let attachmentDataUrl: string | undefined;
+    let attachmentMimeType: string | undefined;
+    let fileName = bp.fileName || '';
+    if (storeId) {
+      try {
+        const stored = await loadCodHunterState(storeId);
+        const files = stored?.uploadedFiles || [];
+        const matchedFile =
+          (bp.fileId ? files.find(f => f.id === bp.fileId) : undefined) ||
+          (bp.fileName ? files.find(f => f.fileName === bp.fileName) : undefined);
+        if (matchedFile) {
+          attachmentDataUrl = matchedFile.attachmentDataUrl;
+          attachmentMimeType = matchedFile.attachmentMimeType;
+          fileName = matchedFile.fileName;
+        }
+      } catch {
+        // fallback to structured bank proof summary card
+      }
+    }
+    setPreviewedBankProof({
+      cashoutId: order360Dossier.cashoutId || undefined,
+      fileName: fileName || undefined,
+      initialPageNumber: bp.pageNumber || 1,
+      attachmentDataUrl,
+      attachmentMimeType,
+      amount: order360Dossier.order?.codOperations?.cashoutAmount ?? order360Dossier.financials.netPayout,
+      date: bp.date,
+      reference: bp.reference,
+      creditorBank: bp.creditorBank,
+      description: order360Dossier.cashoutId
+        ? `إثبات التحويل البنكي لدفعة ${order360Dossier.cashoutId} — أوردر #${order.orderNumber}`
+        : `إثبات التحويل البنكي — أوردر #${order.orderNumber}`,
+      treasuryDeposited: order360Dossier.treasuryProof.deposited,
+      sourceType:
+        bp.sourceType === 'pdf_ach' ||
+        bp.sourceType === 'csv_xlsx' ||
+        bp.sourceType === 'receipt_ocr' ||
+        bp.sourceType === 'bank_sms'
+          ? bp.sourceType
+          : undefined,
+      achStatus: bp.rejected ? 'Rejected' : bp.verified ? 'Accepted' : undefined
+    });
+  };
 
   if (!settings) return null;
 
@@ -467,6 +534,25 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                   : profit >= 0 ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400' : 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400'
               }`}>
                 {profit >= 0 ? `+${profit.toFixed(0)}` : `${profit.toFixed(0)}`} ج.م
+              </span>
+            </button>
+
+            <button 
+              onClick={() => setActiveTab('operations')}
+              className={`flex items-center gap-2 px-5 py-2.5 rounded-2xl font-black text-xs sm:text-sm transition-all duration-200 whitespace-nowrap ${
+                activeTab === 'operations' 
+                  ? 'bg-slate-900 dark:bg-emerald-600 text-white shadow-lg scale-[1.02]' 
+                  : 'bg-white dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200/60 dark:border-white/5'
+              }`}
+            >
+              <Layers size={16} />
+              <span>سجل العمليات 360°</span>
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono tabular-nums font-black ${
+                activeTab === 'operations'
+                  ? 'bg-white/20 text-white'
+                  : 'bg-slate-100 dark:bg-slate-700 text-slate-700 dark:text-slate-200'
+              }`}>
+                {order360Dossier.timeline.length}
               </span>
             </button>
 
@@ -1436,6 +1522,24 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
             </div>
           )}
 
+          {/* TAB 4: UNIFIED 360 OPERATIONS TIMELINE */}
+          {activeTab === 'operations' && (
+            <div className="animate-in fade-in zoom-in-95 duration-200">
+              <OrderOperationsTimelineView
+                dossier={order360Dossier}
+                onPreviewBankProof={handleOpenAttachedBankProof}
+                onInspectCashout={
+                  storeId
+                    ? () => {
+                        onClose();
+                        navigate(`/store/${storeId}/excel-reconciliation`);
+                      }
+                    : undefined
+                }
+              />
+            </div>
+          )}
+
         </div>
         
         {/* Footer Status Bar */}
@@ -1462,6 +1566,11 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
           onClose={() => setShowWhatsAppChatModal(false)}
         />
       )}
+
+      <BankReceiptPreviewModal
+        data={previewedBankProof}
+        onClose={() => setPreviewedBankProof(null)}
+      />
     </div>
   );
 };

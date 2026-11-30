@@ -1,4 +1,5 @@
 import React, { useState, useMemo, useEffect } from 'react';
+import { useSearchParams } from 'react-router-dom';
 import { motion } from 'motion/react';
 import { User as AppUser, Order, BostaConfig, BostaPickupRequest } from '../types';
 import { 
@@ -8,14 +9,23 @@ import {
   ChevronDown, ChevronUp, Globe, Search, RefreshCw, X, ShieldCheck,
   Package, ShoppingCart, Minus, Check, Plus, User, Settings, Trash2,
   ExternalLink, Eye, EyeOff, AlertCircle, FileText, Send, Clock, Printer,
-  Code, Zap, CheckCheck, BookOpen, Radio, Key, MessageCircle
+  Code, Zap, CheckCheck, BookOpen, Radio, Key, MessageCircle,
+  ShieldAlert, Upload, RotateCcw
 } from 'lucide-react';
 import { ConfirmationModal } from './ConfirmationModal';
 import { bostaService, DEFAULT_BOSTA_BUSINESS_LOCATIONS, ensureSingleDefaultLocation } from '../utils/bostaService';
+import {
+  BOSTA_CATEGORY_ADMIN,
+  BOSTA_CATEGORY_DESERT_ROADS,
+  BostaCoverageAreaItem,
+  mergeBostaCoverageAreas,
+  parseBostaCoverageCsv,
+  normalizeArabicGeoText
+} from '../utils/bostaOutOfCoverage';
 import { printPdfBlob } from '../utils/printHelper';
 import { BostaPickupModal } from './BostaPickupModal';
 import { BostaTrackingModal } from './BostaTrackingModal';
-import { inAppAlert, inAppToast } from '../utils/inAppAlert';
+import { inAppAlert, inAppConfirm, inAppToast } from '../utils/inAppAlert';
 
 interface BostaSystemPortalProps {
   onBack: () => void;
@@ -132,12 +142,251 @@ const BOSTA_HUBS = [
 ];
 
 export default function BostaSystemPortal({ onBack, treasury, setTreasury, wallet, setWallet, settings, setSettings, orders = [], setOrders }: BostaSystemPortalProps) {
-  const [activePortalTab, setActivePortalTab] = useState<'locations' | 'calculator' | 'api-integration' | 'packaging' | 'pickups' | 'tracking' | 'products'>('locations');
+  const [portalSearchParams] = useSearchParams();
+  const [activePortalTab, setActivePortalTab] = useState<'locations' | 'coverage' | 'calculator' | 'api-integration' | 'packaging' | 'pickups' | 'tracking' | 'products'>(() => {
+    if (typeof window !== 'undefined') {
+      const tabParam = new URLSearchParams(window.location.search).get('tab');
+      if (tabParam === 'coverage') return 'coverage';
+    }
+    return 'locations';
+  });
+
+  useEffect(() => {
+    if (portalSearchParams.get('tab') === 'coverage') {
+      setActivePortalTab('coverage');
+    }
+  }, [portalSearchParams]);
   const [activeRegion, setActiveRegion] = useState<string>('القاهرة والجيزة');
   const [showVat, setShowVat] = useState<boolean>(true);
   const [pickupSearch, setPickupSearch] = useState<string>('');
   const [selectedHub, setSelectedHub] = useState<string>(BOSTA_HUBS[0]);
   const [isHubDropdownOpen, setIsHubDropdownOpen] = useState<boolean>(false);
+
+  // Coverage management states
+  const [coverageSearch, setCoverageSearch] = useState<string>('');
+  const [coverageGovFilter, setCoverageGovFilter] = useState<string>('all');
+  const [coverageCategoryFilter, setCoverageCategoryFilter] = useState<string>('all');
+  const [coverageStatusFilter, setCoverageStatusFilter] = useState<'all' | 'out' | 'covered'>('all');
+  const [showAddCoverageModal, setShowAddCoverageModal] = useState<boolean>(false);
+  const [newCovGov, setNewCovGov] = useState<string>('');
+  const [newCovCenter, setNewCovCenter] = useState<string>('');
+  const [newCovArea, setNewCovArea] = useState<string>('');
+  const [newCovCategory, setNewCovCategory] = useState<string>(BOSTA_CATEGORY_ADMIN);
+  const [showCsvImportModal, setShowCsvImportModal] = useState<boolean>(false);
+  const [csvImportText, setCsvImportText] = useState<string>('');
+
+  const allCoverageAreas = useMemo<BostaCoverageAreaItem[]>(
+    () => mergeBostaCoverageAreas(settings?.bostaConfig),
+    [settings?.bostaConfig]
+  );
+
+  const coverageStats = useMemo(() => {
+    const outCount = allCoverageAreas.filter((a) => !a.isCovered).length;
+    const coveredCount = allCoverageAreas.filter((a) => a.isCovered).length;
+    const customCount = allCoverageAreas.filter((a) => a.source === 'custom').length;
+    return { total: allCoverageAreas.length, outCount, coveredCount, customCount };
+  }, [allCoverageAreas]);
+
+  const coverageGovernorates = useMemo(() => {
+    return Array.from(new Set(allCoverageAreas.map((a) => a.governorate))).sort((a, b) =>
+      a.localeCompare(b, 'ar')
+    );
+  }, [allCoverageAreas]);
+
+  const filteredCoverageAreas = useMemo(() => {
+    const qNorm = normalizeArabicGeoText(coverageSearch);
+    return allCoverageAreas.filter((item) => {
+      if (coverageGovFilter !== 'all' && item.governorate !== coverageGovFilter) return false;
+      if (coverageCategoryFilter !== 'all' && item.category !== coverageCategoryFilter) return false;
+      if (coverageStatusFilter === 'out' && item.isCovered) return false;
+      if (coverageStatusFilter === 'covered' && !item.isCovered) return false;
+      if (qNorm) {
+        const hay = normalizeArabicGeoText(`${item.governorate} ${item.center} ${item.area} ${item.fullName}`);
+        if (!hay.includes(qNorm)) return false;
+      }
+      return true;
+    });
+  }, [allCoverageAreas, coverageSearch, coverageGovFilter, coverageCategoryFilter, coverageStatusFilter]);
+
+  const toggleCoverageAreaStatus = (item: BostaCoverageAreaItem) => {
+    if (!setSettings) return;
+    const willBeCovered = !item.isCovered;
+    setSettings((prev: any) => {
+      const currentIds: string[] = Array.isArray(prev?.bostaConfig?.coveredDefaultAreaIds)
+        ? prev.bostaConfig.coveredDefaultAreaIds
+        : [];
+      const nextIds = willBeCovered
+        ? Array.from(new Set([...currentIds, item.id]))
+        : currentIds.filter((id) => id !== item.id);
+      return {
+        ...prev,
+        bostaConfig: {
+          ...(prev?.bostaConfig || {}),
+          coveredDefaultAreaIds: nextIds,
+        },
+      };
+    });
+    inAppToast(
+      willBeCovered
+        ? `تم تحديث «${item.fullName}» إلى مغطاة الآن في بوسطة`
+        : `تمت إعادة «${item.fullName}» إلى قائمة خارج التغطية`,
+      'success'
+    );
+  };
+
+  const handleBulkSetCoverage = async (markAsCovered: boolean) => {
+    if (!setSettings || filteredCoverageAreas.length === 0) return;
+    const targets = filteredCoverageAreas.filter((item) => item.isCovered !== markAsCovered);
+    if (targets.length === 0) {
+      inAppToast('جميع المناطق المعروضة بهذه الحالة بالفعل', 'info');
+      return;
+    }
+    const ok = await inAppConfirm(
+      markAsCovered
+        ? `سيتم تحديد ${targets.length} منطقة معروضة كـ «مغطاة الآن» في بوسطة ولن يظهر لها تحذير عند إنشاء الأوردرات.`
+        : `سيتم إعادة ${targets.length} منطقة معروضة إلى قائمة «خارج التغطية» في بوسطة.`,
+      {
+        title: markAsCovered ? 'تحديد المناطق المعروضة كمغطاة' : 'إعادة المناطق لخارج التغطية',
+        type: 'question',
+        confirmText: 'تأكيد التطبيق',
+        cancelText: 'إلغاء',
+      }
+    );
+    if (!ok) return;
+    const targetIds = new Set(targets.map((t) => t.id));
+    setSettings((prev: any) => {
+      const currentIds: string[] = Array.isArray(prev?.bostaConfig?.coveredDefaultAreaIds)
+        ? prev.bostaConfig.coveredDefaultAreaIds
+        : [];
+      const nextIds = markAsCovered
+        ? Array.from(new Set([...currentIds, ...Array.from(targetIds)]))
+        : currentIds.filter((id) => !targetIds.has(id));
+      return {
+        ...prev,
+        bostaConfig: {
+          ...(prev?.bostaConfig || {}),
+          coveredDefaultAreaIds: nextIds,
+        },
+      };
+    });
+    inAppToast(`تم تحديث حالة ${targets.length} منطقة بنجاح`, 'success');
+  };
+
+  const handleAddCustomCoverageArea = () => {
+    if (!setSettings) return;
+    const gov = newCovGov.trim();
+    const center = newCovCenter.trim();
+    const area = newCovArea.trim() || '—';
+    if (!gov || !center) {
+      inAppAlert('يرجى إدخال المحافظة والمركز / المدينة على الأقل.', { type: 'warning', title: 'بيانات مطلوبة' });
+      return;
+    }
+    const fullName = area !== '—' ? `${center} - ${area}` : center;
+    const newEntry = {
+      id: `bosta_custom_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      governorate: gov,
+      center,
+      area,
+      fullName,
+      category: newCovCategory || BOSTA_CATEGORY_ADMIN,
+      source: 'custom' as const,
+    };
+    setSettings((prev: any) => ({
+      ...prev,
+      bostaConfig: {
+        ...(prev?.bostaConfig || {}),
+        customOutOfCoverageAreas: [
+          newEntry,
+          ...(Array.isArray(prev?.bostaConfig?.customOutOfCoverageAreas) ? prev.bostaConfig.customOutOfCoverageAreas : []),
+        ],
+      },
+    }));
+    setNewCovGov('');
+    setNewCovCenter('');
+    setNewCovArea('');
+    setShowAddCoverageModal(false);
+    inAppToast(`تمت إضافة «${fullName}» لقائمة خارج تغطية بوسطة`, 'success');
+  };
+
+  const handleDeleteCustomCoverageArea = (item: BostaCoverageAreaItem) => {
+    if (!setSettings || item.source !== 'custom') return;
+    setSettings((prev: any) => ({
+      ...prev,
+      bostaConfig: {
+        ...(prev?.bostaConfig || {}),
+        customOutOfCoverageAreas: (prev?.bostaConfig?.customOutOfCoverageAreas || []).filter(
+          (a: any) => a.id !== item.id
+        ),
+        coveredDefaultAreaIds: (prev?.bostaConfig?.coveredDefaultAreaIds || []).filter((id: string) => id !== item.id),
+      },
+    }));
+    inAppToast(`تم حذف المنطقة المخصصة «${item.fullName}»`, 'info');
+  };
+
+  const handleImportCoverageCsv = () => {
+    if (!setSettings) return;
+    const parsed = parseBostaCoverageCsv(csvImportText);
+    if (parsed.length === 0) {
+      inAppAlert('لم يتم العثور على صفوف صالحة في ملف CSV. تأكد من وجود المحافظة والمركز في كل سطر.', {
+        type: 'warning',
+        title: 'بيانات غير مكتملة',
+      });
+      return;
+    }
+    const existingKeys = new Set(
+      allCoverageAreas.map((a) => normalizeArabicGeoText(`${a.governorate}|${a.center}|${a.area}`))
+    );
+    const uniqueNew = parsed
+      .filter((row) => !existingKeys.has(normalizeArabicGeoText(`${row.governorate}|${row.center}|${row.area}`)))
+      .map((row, idx) => ({
+        ...row,
+        id: `bosta_custom_${Date.now()}_${idx}`,
+        source: 'custom' as const,
+      }));
+
+    if (uniqueNew.length === 0) {
+      inAppToast('جميع المناطق الموجودة في الملف مسجلة بالفعل', 'info');
+      setShowCsvImportModal(false);
+      return;
+    }
+
+    setSettings((prev: any) => ({
+      ...prev,
+      bostaConfig: {
+        ...(prev?.bostaConfig || {}),
+        customOutOfCoverageAreas: [
+          ...uniqueNew,
+          ...(Array.isArray(prev?.bostaConfig?.customOutOfCoverageAreas) ? prev.bostaConfig.customOutOfCoverageAreas : []),
+        ],
+      },
+    }));
+    setCsvImportText('');
+    setShowCsvImportModal(false);
+    inAppToast(`تم استيراد ${uniqueNew.length} منطقة جديدة لقائمة خارج التغطية`, 'success');
+  };
+
+  const handleResetCoverageOverrides = async () => {
+    if (!setSettings) return;
+    const ok = await inAppConfirm(
+      'هل تريد استعادة قائمة الـ 238 منطقة الافتراضية لبوسطة جميعها كـ «خارج التغطية» وحذف التعديلات اليدوية؟',
+      {
+        title: 'استعادة قائمة بوسطة الافتراضية',
+        type: 'warning',
+        confirmText: 'نعم، استعادة الافتراضي',
+        cancelText: 'إلغاء',
+      }
+    );
+    if (!ok) return;
+    setSettings((prev: any) => ({
+      ...prev,
+      bostaConfig: {
+        ...(prev?.bostaConfig || {}),
+        coveredDefaultAreaIds: [],
+        customOutOfCoverageAreas: [],
+      },
+    }));
+    inAppToast('تمت استعادة قائمة مناطق بوسطة الافتراضية بنجاح', 'success');
+  };
 
   // Bosta Business Products state (docs.bosta.co/api#/operations/listBusinessProducts)
   const [bostaProducts, setBostaProducts] = useState<any[]>([]);
@@ -1185,6 +1434,12 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
             className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${activePortalTab === 'locations' ? 'bg-emerald-600 text-white shadow font-black' : 'text-slate-600 dark:text-slate-300 hover:text-slate-800'}`}
           >
             <MapPin size={14} /> أماكن الشركة ({businessLocations.length})
+          </button>
+          <button 
+            onClick={() => setActivePortalTab('coverage')} 
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition flex items-center gap-2 ${activePortalTab === 'coverage' ? 'bg-rose-600 text-white shadow font-black' : 'text-slate-600 dark:text-slate-300 hover:text-slate-800'}`}
+          >
+            <ShieldAlert size={14} /> مناطق التغطية ({coverageStats.outCount})
           </button>
           <button 
             onClick={() => setActivePortalTab('calculator')} 
@@ -3027,6 +3282,258 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
             </div>
           )}
         </div>
+      ) : activePortalTab === 'coverage' ? (
+        <div className="space-y-5">
+          {/* Header Banner & Stats */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 p-5 sm:p-6 rounded-2xl shadow-sm space-y-5">
+            <div className="flex flex-col lg:flex-row justify-between items-start lg:items-center gap-4">
+              <div className="space-y-1">
+                <h2 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2">
+                  <ShieldAlert className="text-rose-600 dark:text-rose-400" size={22} />
+                  إدارة المناطق خارج تغطية شركة بوسطة (Bosta Only)
+                </h2>
+                <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed max-w-2xl">
+                  هذا السجل خاص <strong className="text-slate-700 dark:text-slate-200">بشركة بوسطة فقط</strong> ولا يؤثر على أي شركة شحن أخرى. عند اختيار أي منطقة مسجلة كـ «خارج التغطية» أثناء إنشاء الأوردر لبوسطة سيظهر تنبيه تلقائي، وإذا غطّت بوسطة أي منطقة مستقبلاً اضغط <strong className="text-emerald-600">«تحديد كمغطاة الآن»</strong> ليختفي التحذير عنها فوراً.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2 w-full lg:w-auto">
+                <button
+                  type="button"
+                  onClick={() => setShowAddCoverageModal(true)}
+                  className="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black shadow-sm transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Plus size={15} /> إضافة منطقة جديدة
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowCsvImportModal(true)}
+                  className="px-3.5 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Upload size={14} /> استيراد CSV
+                </button>
+                {(coverageStats.coveredCount > 0 || coverageStats.customCount > 0) && (
+                  <button
+                    type="button"
+                    onClick={handleResetCoverageOverrides}
+                    className="px-3.5 py-2 bg-amber-50 hover:bg-amber-100 dark:bg-amber-950/40 dark:hover:bg-amber-950/70 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded-xl text-xs font-bold transition flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RotateCcw size={14} /> استعادة الافتراضي
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {/* KPI Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+              <div className="p-4 rounded-2xl bg-rose-50/70 dark:bg-rose-950/20 border border-rose-200/80 dark:border-rose-900/60 flex items-center justify-between">
+                <div>
+                  <span className="text-[11px] font-bold text-rose-700 dark:text-rose-300 block">خارج التغطية حالياً</span>
+                  <span className="text-2xl font-black text-rose-600 dark:text-rose-400 tabular-nums">{coverageStats.outCount}</span>
+                </div>
+                <div className="w-10 h-10 rounded-xl bg-rose-100 dark:bg-rose-900/40 text-rose-600 dark:text-rose-300 flex items-center justify-center">
+                  <ShieldAlert size={20} />
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-200/80 dark:border-emerald-900/60 flex items-center justify-between">
+                <div>
+                  <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300 block">تم تفعيل تغطيتها بواسطتك</span>
+                  <span className="text-2xl font-black text-emerald-600 dark:text-emerald-400 tabular-nums">{coverageStats.coveredCount}</span>
+                </div>
+                <div className="w-10 h-10 rounded-xl bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-300 flex items-center justify-center">
+                  <CheckCircle2 size={20} />
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 flex items-center justify-between">
+                <div>
+                  <span className="text-[11px] font-bold text-slate-600 dark:text-slate-400 block">إجمالي السجل (الافتراضي + المخصص)</span>
+                  <span className="text-2xl font-black text-slate-800 dark:text-white tabular-nums">
+                    {coverageStats.total}
+                    {coverageStats.customCount > 0 && (
+                      <span className="text-xs font-bold text-indigo-600 dark:text-indigo-400 mr-1.5">(+{coverageStats.customCount} مخصصة)</span>
+                    )}
+                  </span>
+                </div>
+                <div className="w-10 h-10 rounded-xl bg-slate-200/70 dark:bg-slate-700 text-slate-600 dark:text-slate-300 flex items-center justify-center">
+                  <MapPin size={20} />
+                </div>
+              </div>
+            </div>
+
+            {/* Filters Bar */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
+              <div className="relative">
+                <Search size={16} className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                <input
+                  type="text"
+                  value={coverageSearch}
+                  onChange={(e) => setCoverageSearch(e.target.value)}
+                  placeholder="ابحث بالمحافظة، المركز، أو القرية..."
+                  className="w-full pr-10 pl-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500"
+                />
+              </div>
+
+              <select
+                value={coverageGovFilter}
+                onChange={(e) => setCoverageGovFilter(e.target.value)}
+                className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500 cursor-pointer"
+              >
+                <option value="all">كل المحافظات ({coverageGovernorates.length})</option>
+                {coverageGovernorates.map((gov) => (
+                  <option key={gov} value={gov}>{gov}</option>
+                ))}
+              </select>
+
+              <select
+                value={coverageCategoryFilter}
+                onChange={(e) => setCoverageCategoryFilter(e.target.value)}
+                className="w-full px-3 py-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500 cursor-pointer"
+              >
+                <option value="all">كل التصنيفات</option>
+                <option value={BOSTA_CATEGORY_ADMIN}>{BOSTA_CATEGORY_ADMIN}</option>
+                <option value={BOSTA_CATEGORY_DESERT_ROADS}>{BOSTA_CATEGORY_DESERT_ROADS}</option>
+              </select>
+
+              <div className="flex bg-slate-100 dark:bg-slate-800 p-1 rounded-xl border border-slate-200 dark:border-slate-700">
+                {([
+                  { id: 'all', label: 'الكل' },
+                  { id: 'out', label: 'خارج التغطية' },
+                  { id: 'covered', label: 'مغطاة الآن' },
+                ] as const).map((st) => (
+                  <button
+                    key={st.id}
+                    type="button"
+                    onClick={() => setCoverageStatusFilter(st.id)}
+                    className={`flex-1 py-1.5 rounded-lg text-[11px] font-black transition cursor-pointer ${
+                      coverageStatusFilter === st.id
+                        ? 'bg-white dark:bg-slate-700 text-slate-900 dark:text-white shadow-xs'
+                        : 'text-slate-500 dark:text-slate-400 hover:text-slate-800'
+                    }`}
+                  >
+                    {st.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredCoverageAreas.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100 dark:border-slate-800 text-xs">
+                <span className="font-bold text-slate-500 dark:text-slate-400">
+                  النتائج المعروضة: <strong className="text-slate-800 dark:text-white tabular-nums">{filteredCoverageAreas.length}</strong> منطقة
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleBulkSetCoverage(true)}
+                    className="px-3 py-1.5 bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded-lg font-bold transition cursor-pointer"
+                  >
+                    تحديد المعروض كمغطاة الآن
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleBulkSetCoverage(false)}
+                    className="px-3 py-1.5 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 rounded-lg font-bold transition cursor-pointer"
+                  >
+                    إعادة المعروض لخارج التغطية
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Coverage Table */}
+          <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-2xl shadow-sm overflow-hidden">
+            {filteredCoverageAreas.length === 0 ? (
+              <div className="py-16 text-center space-y-2">
+                <MapPin size={32} className="mx-auto text-slate-300" />
+                <p className="text-sm font-bold text-slate-500">لا توجد مناطق مطابقة لخيارات البحث الحالية.</p>
+              </div>
+            ) : (
+              <div className="overflow-x-auto max-h-[600px] overflow-y-auto">
+                <table className="w-full text-right text-xs border-collapse">
+                  <thead className="bg-slate-50 dark:bg-slate-800/90 sticky top-0 z-10 border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300">
+                    <tr>
+                      <th className="py-3 px-4 font-black w-14">#</th>
+                      <th className="py-3 px-4 font-black">المحافظة</th>
+                      <th className="py-3 px-4 font-black">المركز / المدينة</th>
+                      <th className="py-3 px-4 font-black">المنطقة / القرية</th>
+                      <th className="py-3 px-4 font-black">التصنيف</th>
+                      <th className="py-3 px-4 font-black">حالة التغطية</th>
+                      <th className="py-3 px-4 font-black text-left">إجراء سريع</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
+                    {filteredCoverageAreas.map((item, idx) => (
+                      <tr
+                        key={item.id}
+                        className={`transition-colors ${
+                          item.isCovered
+                            ? 'bg-emerald-50/30 dark:bg-emerald-950/10 hover:bg-emerald-50/60'
+                            : 'hover:bg-slate-50/80 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <td className="py-3 px-4 font-mono text-slate-400 tabular-nums">{idx + 1}</td>
+                        <td className="py-3 px-4 font-black text-slate-800 dark:text-white whitespace-nowrap">{item.governorate}</td>
+                        <td className="py-3 px-4 font-bold text-slate-700 dark:text-slate-200">{item.center}</td>
+                        <td className="py-3 px-4 font-bold text-slate-700 dark:text-slate-200">
+                          {item.area === '—' ? (
+                            <span className="text-slate-400">المركز / الطريق بالكامل</span>
+                          ) : (
+                            item.area
+                          )}
+                          {item.source === 'custom' && (
+                            <span className="mr-2 px-1.5 py-0.5 text-[10px] font-black bg-indigo-50 text-indigo-600 dark:bg-indigo-950/50 dark:text-indigo-300 rounded">
+                              مضافة يدوياً
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-slate-500 dark:text-slate-400">{item.category}</td>
+                        <td className="py-3 px-4 whitespace-nowrap">
+                          {item.isCovered ? (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 font-black text-[11px]">
+                              <CheckCircle2 size={13} /> مغطاة الآن
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 font-black text-[11px]">
+                              <ShieldAlert size={13} /> خارج التغطية
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-4 text-left whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => toggleCoverageAreaStatus(item)}
+                              className={`px-3 py-1.5 rounded-lg text-[11px] font-black transition cursor-pointer ${
+                                item.isCovered
+                                  ? 'bg-slate-100 hover:bg-rose-100 text-slate-700 hover:text-rose-700 dark:bg-slate-800 dark:text-slate-300'
+                                  : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                              }`}
+                            >
+                              {item.isCovered ? 'إعادة لخارج التغطية' : 'تحديد كمغطاة الآن'}
+                            </button>
+                            {item.source === 'custom' && (
+                              <button
+                                type="button"
+                                onClick={() => handleDeleteCustomCoverageArea(item)}
+                                title="حذف المنطقة المخصصة"
+                                className="p-1.5 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/40 rounded-lg transition cursor-pointer"
+                              >
+                                <Trash2 size={14} />
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        </div>
       ) : null}
 
       {/* MODAL 1: Weekly payout Transfer Setting Modal */}
@@ -3650,6 +4157,141 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
                 className="px-4 py-2 bg-teal-600 hover:bg-teal-700 text-white rounded-xl text-xs font-black"
               >
                 حفظ المكان
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Add Custom Out-Of-Coverage Area */}
+      {showAddCoverageModal && (
+        <div className="fixed inset-0 z-[260] flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-white dark:bg-slate-900 w-full max-w-md rounded-3xl shadow-2xl p-6 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <h3 className="text-base font-black text-slate-800 dark:text-white flex items-center gap-2">
+                <ShieldAlert className="text-rose-600" size={20} /> إضافة منطقة خارج تغطية بوسطة
+              </h3>
+              <button type="button" onClick={() => setShowAddCoverageModal(false)}>
+                <X className="text-slate-400 hover:text-rose-500" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <div>
+                <label className="block font-black text-slate-700 dark:text-slate-300 mb-1">المحافظة *</label>
+                <input
+                  type="text"
+                  value={newCovGov}
+                  onChange={(e) => setNewCovGov(e.target.value)}
+                  placeholder="مثال: كفر الشيخ"
+                  className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block font-black text-slate-700 dark:text-slate-300 mb-1">المركز / المدينة *</label>
+                <input
+                  type="text"
+                  value={newCovCenter}
+                  onChange={(e) => setNewCovCenter(e.target.value)}
+                  placeholder="مثال: الحامول"
+                  className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block font-black text-slate-700 dark:text-slate-300 mb-1">المنطقة / القرية (اختياري — اتركه فارغاً للمركز بالكامل)</label>
+                <input
+                  type="text"
+                  value={newCovArea}
+                  onChange={(e) => setNewCovArea(e.target.value)}
+                  placeholder="مثال: قرية 17"
+                  className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500"
+                />
+              </div>
+              <div>
+                <label className="block font-black text-slate-700 dark:text-slate-300 mb-1">التصنيف</label>
+                <select
+                  value={newCovCategory}
+                  onChange={(e) => setNewCovCategory(e.target.value)}
+                  className="w-full p-2.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl font-bold text-slate-800 dark:text-white outline-none focus:border-indigo-500"
+                >
+                  <option value={BOSTA_CATEGORY_ADMIN}>{BOSTA_CATEGORY_ADMIN}</option>
+                  <option value={BOSTA_CATEGORY_DESERT_ROADS}>{BOSTA_CATEGORY_DESERT_ROADS}</option>
+                </select>
+              </div>
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowAddCoverageModal(false)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={handleAddCustomCoverageArea}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black cursor-pointer"
+              >
+                حفظ المنطقة
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Modal: Import Coverage CSV */}
+      {showCsvImportModal && (
+        <div className="fixed inset-0 z-[260] flex items-center justify-center p-4 bg-slate-900/70 backdrop-blur-sm animate-in fade-in duration-200">
+          <div className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-3xl shadow-2xl p-6 border border-slate-200 dark:border-slate-800 space-y-4">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-800">
+              <h3 className="text-base font-black text-slate-800 dark:text-white flex items-center gap-2">
+                <Upload className="text-indigo-600" size={20} /> استيراد قائمة مناطق بوسطة (CSV)
+              </h3>
+              <button type="button" onClick={() => setShowCsvImportModal(false)}>
+                <X className="text-slate-400 hover:text-rose-500" />
+              </button>
+            </div>
+            <div className="space-y-3 text-xs">
+              <p className="text-slate-500 dark:text-slate-400 leading-relaxed">
+                يمكنك رفع ملف CSV محدث من بوسطة أو لصق السطور مباشرة بصيغة: <strong className="text-slate-700 dark:text-slate-200">المحافظة, المركز, القرية/المنطقة</strong>. سيتم إضافة المناطق الجديدة فقط دون تكرار.
+              </p>
+              <input
+                type="file"
+                accept=".csv,text/csv"
+                onChange={(e) => {
+                  const file = e.target.files?.[0];
+                  if (!file) return;
+                  const reader = new FileReader();
+                  reader.onload = (ev) => {
+                    if (typeof ev.target?.result === 'string') {
+                      setCsvImportText(ev.target.result);
+                    }
+                  };
+                  reader.readAsText(file, 'utf-8');
+                }}
+                className="block w-full text-xs text-slate-600 dark:text-slate-300 file:ml-3 file:py-2 file:px-3 file:rounded-xl file:border-0 file:bg-indigo-50 file:text-indigo-700 file:font-bold hover:file:bg-indigo-100 cursor-pointer"
+              />
+              <textarea
+                rows={6}
+                value={csvImportText}
+                onChange={(e) => setCsvImportText(e.target.value)}
+                placeholder={'مثال:\n"كفر الشيخ","الحامول","قرية جديدة"\n"مرسي مطروح","العلمين","منطقة سيدي عبد الرحمن"'}
+                className="w-full p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-mono text-slate-800 dark:text-white outline-none focus:border-indigo-500"
+              />
+            </div>
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+              <button
+                type="button"
+                onClick={() => setShowCsvImportModal(false)}
+                className="px-4 py-2 bg-slate-100 hover:bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-xl text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={handleImportCoverageCsv}
+                className="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white rounded-xl text-xs font-black cursor-pointer"
+              >
+                استيراد المناطق الجديدة
               </button>
             </div>
           </div>

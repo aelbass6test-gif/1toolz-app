@@ -406,7 +406,9 @@ export const ensureStoreCommerceState = (
       customPlanOverride: existing.customPlanOverride || null,
       customPlanRequests: Array.isArray(existing.customPlanRequests) ? existing.customPlanRequests : [],
       verification: existing.verification,
-      quotaTransactions: Array.isArray(existing.quotaTransactions) ? existing.quotaTransactions : []
+      quotaTransactions: Array.isArray(existing.quotaTransactions) ? existing.quotaTransactions : [],
+      shippingPointsBalance: Number(existing.shippingPointsBalance || 0),
+      shippingPointsTransactions: Array.isArray(existing.shippingPointsTransactions) ? existing.shippingPointsTransactions : []
     };
   }
 
@@ -432,7 +434,9 @@ export const ensureStoreCommerceState = (
     adminPlanLock: false,
     customPlanOverride: null,
     customPlanRequests: [],
-    quotaTransactions: []
+    quotaTransactions: [],
+    shippingPointsBalance: 0,
+    shippingPointsTransactions: []
   };
 };
 

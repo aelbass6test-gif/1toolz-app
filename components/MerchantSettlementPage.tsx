@@ -16,6 +16,7 @@ import { MerchantTransparencyTab } from './MerchantTransparencyTab';
 import MerchantPortal from './MerchantPortal';
 import * as XLSX from 'xlsx';
 import { calculateCodFee, calculateOrderShippingAndFees, getStandardShippingFee, getCompanySpecificFees, calculateInsuranceFee, calculateBostaVat, getEffectiveReturnShippingFee } from '../utils/financials';
+import { getEffectivePrepaidShippingPoints } from '../utils/shippingPointsWallet';
 import { inAppAlert, inAppConfirm, inAppToast } from '../utils/inAppAlert';
 import { allocateMerchantWithdrawal, calculateMerchantBalance, calculateMerchantOpeningBalance, getMerchantOrderGroups, splitSettlementByOrder, transitionMerchantSettlement, upsertOrderSettlements } from '../utils/merchantAccounting';
 
@@ -93,6 +94,8 @@ const calculateMerchantShippingBreakdown = (
   // Additional carrier fees: insurance + vat + inspection
   const carrierAdditionalFees = Math.round((insuranceFee + vatFee + inspectionFee) * 100) / 100;
 
+  const prepaidPointsUsed = getEffectivePrepaidShippingPoints(order);
+
   if (!isDelivered) {
     const totalFees = ov?.returnFee !== undefined 
       ? ov.returnFee 
@@ -106,6 +109,10 @@ const calculateMerchantShippingBreakdown = (
     // Use total WITHOUT return fee for the 'total' field here, 
     // because computeOrderFinancials will add its own returnFee variable from the UI state.
     const cleanTotal = ov?.returnFee !== undefined ? totalFees : Math.max(0, totalFees - returnFeeInTotal);
+    const weightSizeOverage = Math.max(0, Number(order.shippingOverageDeducted || 0));
+    const remainingTotal = prepaidPointsUsed > 0
+      ? Math.max(weightSizeOverage, Math.round((cleanTotal - prepaidPointsUsed) * 100) / 100)
+      : cleanTotal;
 
     return {
       baseShippingFee,
@@ -114,7 +121,8 @@ const calculateMerchantShippingBreakdown = (
       inspectionFee,
       codFee,
       carrierAdditionalFees,
-      total: cleanTotal,
+      total: remainingTotal,
+      prepaidShippingPointsUsed: prepaidPointsUsed,
       returnFee: returnFeeInTotal,
       customerPaidShipping: 0,
       officialShippingFee: baseShippingFee,
@@ -122,16 +130,21 @@ const calculateMerchantShippingBreakdown = (
     };
   }
 
-  const total = Math.round((baseShippingFee + carrierAdditionalFees + codFee) * 100) / 100;
+  const rawTotal = Math.round((baseShippingFee + carrierAdditionalFees + codFee) * 100) / 100;
+  const weightSizeOverage = Math.max(0, Number(order.shippingOverageDeducted || 0));
+  const total = prepaidPointsUsed > 0
+    ? Math.max(weightSizeOverage, Math.round((rawTotal - prepaidPointsUsed) * 100) / 100)
+    : rawTotal;
 
   return {
     baseShippingFee,
     insuranceFee,
     vatFee,
     inspectionFee,
-    codFee,
+    codFee: prepaidPointsUsed > 0 && total === 0 ? 0 : codFee,
     carrierAdditionalFees,
     total,
+    prepaidShippingPointsUsed: prepaidPointsUsed,
     customerPaidShipping: baseShippingFee,
     officialShippingFee: baseShippingFee,
     shippingDiscountDifference: 0

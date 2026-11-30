@@ -109,7 +109,14 @@
         "serviceFeePerOrder": { "type": "number" },
         "marketingFeePerOrder": { "type": "number" },
         "settlementStatus": { "type": "string", "enum": ["pending", "settled"] },
-        "settlementId": { "type": "string" }
+        "settlementId": { "type": "string" },
+        "payWithBostaPoints": { "type": "boolean" },
+        "shippingBillingMode": { "type": "string", "enum": ["postpaid_cod", "shipping_points"] },
+        "shippingPointsDeducted": { "type": "number" },
+        "shippingPointsDeductedAt": { "type": "string" },
+        "shippingPointsRefundedAt": { "type": "string" },
+        "shippingPointsExtraDeducted": { "type": "number" },
+        "shippingOverageDeducted": { "type": "number" }
       }
     },
     "Customer": {

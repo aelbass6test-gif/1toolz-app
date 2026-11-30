@@ -8,6 +8,14 @@ import { calculateInsuranceFee, getStandardShippingFee, calculateCodFee } from '
 import { triggerCelebration } from '../utils/celebration';
 import { deductOrderStock, restoreOrderStock } from '../utils/inventoryManager';
 import { triggerWebhooks } from '../utils/webhook';
+import {
+    SHIPPING_POINTS_PRE_DISPATCH_STATUSES,
+    applyShippingPointsDeltaToSettings,
+    calculateOrderShippingPointsCost,
+    getShippingPointsBalance,
+    isShippingPointsPaidOrder
+} from '../utils/shippingPointsWallet';
+import { inAppToast } from '../utils/inAppAlert';
 
 interface EditOrderPageProps {
     orders: Order[];
@@ -222,9 +230,12 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
               return normalized;
             };
 
-            const updatedOrder: Order = {
+            let updatedOrder: Order = {
                 ...editingOrder,
                 insuranceFee,
+                codFee: calculateCodFee(editingOrder as Order, settings),
+                vatValue,
+                inspectionFee,
                 items,
                 productPrice: totalProductPrice,
                 productCost: totalProductCost,
@@ -233,6 +244,98 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
                 updatedAt: new Date().toISOString(),
                 totalPrice: Math.round(finalCollectedTotal),
             };
+
+            // Pre-dispatch Shipping Points Wallet billing adjustment
+            let updatedCommerceState = settings.commerceState;
+            const canAdjustBillingPreDispatch =
+                !originalOrder.waybillNumber &&
+                SHIPPING_POINTS_PRE_DISPATCH_STATUSES.includes(String(originalOrder.status || '')) &&
+                !originalOrder.shippingPointsRefundedAt;
+
+            if (canAdjustBillingPreDispatch) {
+                const wasPoints = isShippingPointsPaidOrder(originalOrder);
+                const nowPoints = isShippingPointsPaidOrder(updatedOrder);
+                const oldDeducted = wasPoints ? Math.max(0, Number(originalOrder.shippingPointsDeducted || 0)) : 0;
+
+                if (!wasPoints && nowPoints) {
+                    const cost = calculateOrderShippingPointsCost(updatedOrder, settings);
+                    const bal = getShippingPointsBalance(settings, activeStore?.id);
+                    if (cost.totalPoints > bal) {
+                        inAppToast(`رصيد محفظة الشحن المقدم (${bal.toLocaleString()} ج.م) غير كافٍ لسداد (${cost.totalPoints.toLocaleString()} ج.م).`, 'error');
+                        return;
+                    }
+                    const { nextSettings } = applyShippingPointsDeltaToSettings({
+                        settings,
+                        storeId: activeStore?.id,
+                        deltaPoints: -cost.totalPoints,
+                        type: 'order_deduction',
+                        orderId: updatedOrder.id,
+                        orderNumber: updatedOrder.orderNumber,
+                        titleAr: `خصم شحن مقدم للأوردر #${updatedOrder.orderNumber} (تحويل من تعديل الطلب)`,
+                        performedBy: currentUser?.fullName || 'النظام',
+                        breakdown: cost
+                    });
+                    updatedCommerceState = nextSettings.commerceState;
+                    updatedOrder = {
+                        ...updatedOrder,
+                        shippingBillingMode: 'shipping_points',
+                        payWithBostaPoints: true,
+                        shippingPointsDeducted: cost.totalPoints,
+                        shippingPointsDeductedAt: new Date().toISOString(),
+                        shippingAndInsuranceDeducted: true,
+                        inspectionFeeDeducted: cost.inspectionFee > 0
+                    };
+                } else if (wasPoints && !nowPoints && oldDeducted > 0) {
+                    const { nextSettings } = applyShippingPointsDeltaToSettings({
+                        settings,
+                        storeId: activeStore?.id,
+                        deltaPoints: oldDeducted,
+                        type: 'order_refund',
+                        orderId: updatedOrder.id,
+                        orderNumber: updatedOrder.orderNumber,
+                        titleAr: `استرداد مصاريف شحن مقدم للأوردر #${updatedOrder.orderNumber} (تحويل للدفع بعد التحصيل)`,
+                        performedBy: currentUser?.fullName || 'النظام'
+                    });
+                    updatedCommerceState = nextSettings.commerceState;
+                    updatedOrder = {
+                        ...updatedOrder,
+                        shippingBillingMode: 'postpaid_cod',
+                        payWithBostaPoints: false,
+                        shippingPointsDeducted: 0,
+                        shippingPointsRefundedAt: undefined,
+                        shippingAndInsuranceDeducted: false,
+                        inspectionFeeDeducted: false
+                    };
+                } else if (wasPoints && nowPoints) {
+                    const newCost = calculateOrderShippingPointsCost(updatedOrder, settings);
+                    const deltaNeeded = Math.round((newCost.totalPoints - oldDeducted) * 100) / 100;
+                    if (Math.abs(deltaNeeded) >= 0.01) {
+                        const bal = getShippingPointsBalance(settings, activeStore?.id);
+                        if (deltaNeeded > 0 && deltaNeeded > bal) {
+                            inAppToast(`رصيد محفظة الشحن المقدم (${bal.toLocaleString()} ج.م) غير كافٍ للفرق الإضافي (${deltaNeeded.toLocaleString()} ج.م).`, 'error');
+                            return;
+                        }
+                        const { nextSettings } = applyShippingPointsDeltaToSettings({
+                            settings,
+                            storeId: activeStore?.id,
+                            deltaPoints: -deltaNeeded,
+                            type: deltaNeeded > 0 ? 'extra_carrier_adjustment' : 'order_refund',
+                            orderId: updatedOrder.id,
+                            orderNumber: updatedOrder.orderNumber,
+                            titleAr: deltaNeeded > 0
+                                ? `تعديل خصم شحن مقدم إضافي للأوردر #${updatedOrder.orderNumber}`
+                                : `استرداد فرق شحن مقدم للأوردر #${updatedOrder.orderNumber}`,
+                            performedBy: currentUser?.fullName || 'النظام',
+                            breakdown: newCost
+                        });
+                        updatedCommerceState = nextSettings.commerceState;
+                        updatedOrder = {
+                            ...updatedOrder,
+                            shippingPointsDeducted: newCost.totalPoints
+                        };
+                    }
+                }
+            }
 
             // Track history changes
             const oldAdvance = originalOrder.advancePayment || 0;
@@ -437,6 +540,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             // Apply to settings
             setSettings(prev => ({
                 ...prev,
+                ...(updatedCommerceState ? { commerceState: updatedCommerceState } : {}),
                 partners: updatedPartners,
                 partnerTransactions: updatedPartnerTxs,
                 cashHolders: updatedHolders,
@@ -497,6 +601,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
                     orders: (storeData.orders || []).map(o => o.id === orderIdVal ? updatedOrder : o),
                     settings: {
                         ...(storeData.settings || settings),
+                        ...(updatedCommerceState ? { commerceState: updatedCommerceState } : {}),
                         partners: updatedPartners,
                         partnerTransactions: updatedPartnerTxs,
                         cashHolders: updatedHolders,
@@ -546,6 +651,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             orderData={editingOrder}
             setOrderData={setEditingOrder as any}
             settings={settings}
+            setSettings={setSettings}
             isEditing={true}
             customers={uniqueCustomers}
             orders={orders}

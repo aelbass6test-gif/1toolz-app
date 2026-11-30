@@ -3,18 +3,23 @@ import { Link } from 'react-router-dom';
 import * as XLSX from 'xlsx';
 import {
   AlertTriangle,
+  Bell,
   Building2,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Download,
   ExternalLink,
   Eye,
   Link2,
+  Play,
   RotateCcw,
   Search,
+  Send,
   ShieldAlert,
-  ShieldCheck
+  ShieldCheck,
+  Sparkles
 } from 'lucide-react';
 import {
   SheetAuditRow,
@@ -54,14 +59,34 @@ export interface UnifiedErrorRecord {
   targetAuditTab: string;
 }
 
+export interface DailyAutomatedAuditSummary {
+  dateKey: string;
+  scannedWaybillsCount: number;
+  scannedCashoutsCount: number;
+  priceDiscrepancyCount: number;
+  priceDiscrepancyAmount: number;
+  commissionOverchargeCount: number;
+  commissionOverchargeAmount: number;
+  formulaMismatchCount: number;
+  formulaMismatchAmount: number;
+  totalActionableIssuesCount: number;
+  totalLeakageAmount: number;
+}
+
 export interface ErrorsCenterPanelProps {
   storeName: string;
   auditResult: TwoWayCodAuditResult;
   orderBasePath: string;
+  dailyAutoAuditEnabled?: boolean;
+  lastDailyAuditAt?: string | null;
+  isSendingDailyAlert?: boolean;
+  onToggleDailyAutoAudit?: (enabled: boolean) => void;
+  onRunDailyAutomatedAuditNow?: (dispatchToAdmin?: boolean) => void;
   onInspectWaybill: (trackingCode: string, cashoutId?: string) => void;
   onInspectCashout: (tx: TransactionCashoutEntry) => void;
   onOpenLinkOrImportModal: (row: SheetAuditRow) => void;
   onJumpToAuditTab: (tab: string, search?: string) => void;
+  onOpenClaimTicket?: (err: UnifiedErrorRecord) => void;
   onNotify?: (msg: string, type?: 'success' | 'error') => void;
 }
 
@@ -366,6 +391,47 @@ export function collectUnifiedErrors(
     });
   }
 
+  // 11. Carrier Invoice Formula Discrepancies (Row-level Net != COD - Shipping Fees)
+  const seenFormulaTrackings = new Set<string>();
+  for (const row of auditResult.sheetRows) {
+    if (row.category === 'duplicate' || !row.trackingKey) continue;
+    const tk = row.trackingKey.trim().toUpperCase();
+    if (seenFormulaTrackings.has(tk)) continue;
+    const formulaDelta =
+      Math.round((row.sheetNetPayout - (row.sheetGrossAmount - row.sheetFeesAmount)) * 100) / 100;
+    if (Math.abs(formulaDelta) < 0.5) continue;
+    seenFormulaTrackings.add(tk);
+    const isShortfall = formulaDelta < 0;
+    items.push({
+      id: `err_formula_${row.id}`,
+      category: isShortfall ? 'fee_anomaly' : 'amount_or_bank_variance',
+      categoryLabel: isShortfall ? 'عجز معادلة فاتورة الشحن' : 'فرق معادلة فاتورة الشحن',
+      severity: isShortfall ? 'critical' : 'high',
+      trackingKey: row.trackingKey,
+      orderNumber: row.matchedOrder?.orderNumber || row.businessRefKey,
+      orderId: row.matchedOrder?.id,
+      cashoutId: row.sheetCashoutId || undefined,
+      cashoutEntry: row.sheetCashoutId
+        ? cashoutById.get(row.sheetCashoutId.trim().toUpperCase())
+        : undefined,
+      brandName: normalizeBrand(row.brandName || row.matchedOrder?.merchantBrandName, storeName),
+      customerName: row.matchedOrder?.customerName || row.customerName || 'عميل',
+      customerPhone: row.matchedOrder?.customerPhone || row.phoneRaw,
+      dateStr: row.sheetDeliveredAt || row.sheetDate,
+      financialImpact: Math.abs(formulaDelta),
+      title: isShortfall
+        ? `خصم إضافي غير مبرر في صافي البوليصة (${formatEgp(formulaDelta)})`
+        : `فرق بين صافي البوليصة ومعادلة (COD − المصاريف) بمقدار +${formatEgp(formulaDelta)}`,
+      description: `في فاتورة شركة الشحن: تحصيل COD (${formatEgp(row.sheetGrossAmount)}) − مصاريف (${formatEgp(
+        row.sheetFeesAmount
+      )}) = ${formatEgp(
+        Math.round((row.sheetGrossAmount - row.sheetFeesAmount) * 100) / 100
+      )}، بينما الصافي المحتسب بالفاتورة ${formatEgp(row.sheetNetPayout)}.`,
+      sheetRow: row,
+      targetAuditTab: 'discrepancy'
+    });
+  }
+
   // Sort: critical -> high -> medium, then highest financial impact
   const sevWeight: Record<ErrorSeverity, number> = { critical: 3, high: 2, medium: 1 };
   items.sort((a, b) => {
@@ -377,14 +443,91 @@ export function collectUnifiedErrors(
   return items;
 }
 
+export function computeDailyAutomatedAuditSummary(
+  auditResult: TwoWayCodAuditResult
+): DailyAutomatedAuditSummary {
+  const r2 = (n: number) => Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+  const uniqueRows = auditResult.sheetRows.filter(r => r.category !== 'duplicate');
+
+  // 1. Price & COD discrepancies (Store record vs Carrier COD invoice + product price anomalies)
+  const priceFraudAlerts = auditResult.internalFraudAlerts.filter(
+    f =>
+      f.fraudType === 'product_price_anomaly' ||
+      f.fraudType === 'cod_downgraded_or_zero' ||
+      f.fraudType === 'cancelled_in_store_delivered_in_bosta'
+  );
+  const shortPaidRows = auditResult.shortPaid;
+  const priceDiscrepancyCount = shortPaidRows.length + priceFraudAlerts.length;
+  const priceDiscrepancyAmount = r2(
+    shortPaidRows.reduce((s, r) => s + Math.abs(r.netVariance || 0), 0) +
+      priceFraudAlerts.reduce((s, f) => s + Math.abs(f.financialRiskAmount || 0), 0)
+  );
+
+  // 2. Wrongly calculated commissions, shipping tariffs, & pickup fee deductions
+  const activeFeeAnomalies = auditResult.feeAnomalies.filter(
+    f => !f.compensatedInCredits || f.netUncompensatedOvercharge > 0.05
+  );
+  const wrongfulPickups = auditResult.pickupFeeAudits.filter(
+    p => p.verdict === 'wrongful_deduction'
+  );
+  const commissionOverchargeCount = activeFeeAnomalies.length + wrongfulPickups.length;
+  const commissionOverchargeAmount = r2(
+    activeFeeAnomalies.reduce(
+      (s, f) => s + Math.max(0, f.netUncompensatedOvercharge || f.overchargeEstimate || 0),
+      0
+    ) + wrongfulPickups.reduce((s, p) => s + Math.abs(p.overchargeAmount || p.feeAmount || 0), 0)
+  );
+
+  // 3. Carrier Invoice internal formula mismatches (Net != COD - Fees)
+  let formulaMismatchCount = 0;
+  let formulaMismatchAmount = 0;
+  const seenTk = new Set<string>();
+  for (const row of uniqueRows) {
+    const tk = (row.trackingKey || '').trim().toUpperCase();
+    if (!tk || seenTk.has(tk)) continue;
+    const delta = r2(row.sheetNetPayout - (row.sheetGrossAmount - row.sheetFeesAmount));
+    if (Math.abs(delta) >= 0.5) {
+      seenTk.add(tk);
+      formulaMismatchCount += 1;
+      formulaMismatchAmount = r2(formulaMismatchAmount + Math.abs(delta));
+    }
+  }
+
+  const totalActionableIssuesCount =
+    priceDiscrepancyCount + commissionOverchargeCount + formulaMismatchCount;
+  const totalLeakageAmount = r2(
+    priceDiscrepancyAmount + commissionOverchargeAmount + formulaMismatchAmount
+  );
+
+  return {
+    dateKey: new Date().toISOString().slice(0, 10),
+    scannedWaybillsCount: uniqueRows.length,
+    scannedCashoutsCount: auditResult.transactionsSummary.entries.length,
+    priceDiscrepancyCount,
+    priceDiscrepancyAmount,
+    commissionOverchargeCount,
+    commissionOverchargeAmount,
+    formulaMismatchCount,
+    formulaMismatchAmount,
+    totalActionableIssuesCount,
+    totalLeakageAmount
+  };
+}
+
 export default function ErrorsCenterPanel({
   storeName,
   auditResult,
   orderBasePath,
+  dailyAutoAuditEnabled = true,
+  lastDailyAuditAt,
+  isSendingDailyAlert = false,
+  onToggleDailyAutoAudit,
+  onRunDailyAutomatedAuditNow,
   onInspectWaybill,
   onInspectCashout,
   onOpenLinkOrImportModal,
   onJumpToAuditTab,
+  onOpenClaimTicket,
   onNotify
 }: ErrorsCenterPanelProps) {
   const [selectedBrand, setSelectedBrand] = useState<string>('all');
@@ -392,6 +535,11 @@ export default function ErrorsCenterPanel({
   const [severityFilter, setSeverityFilter] = useState<'all' | ErrorSeverity>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [page, setPage] = useState(1);
+
+  const dailyAuditSummary = useMemo(
+    () => computeDailyAutomatedAuditSummary(auditResult),
+    [auditResult]
+  );
 
   const allErrors = useMemo(
     () => collectUnifiedErrors(auditResult, storeName),
@@ -505,132 +653,323 @@ export default function ErrorsCenterPanel({
   };
 
   return (
-    <div className="space-y-5">
-      {/* Header + Brand Selector */}
-      <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4 sm:p-5">
-        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 mb-3.5">
-          <div>
-            <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white tracking-tight">
-              مركز الأخطاء والتنبيهات الموحّد
-            </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              كل الأخطاء المحاسبية والتشغيلية (بوالص غير مربوطة، تحصيل بلا تحويل، فروقات بنك وتسعير، تعويضات ناقصة، ومرتجعات عالقة) في شاشة واحدة
-            </p>
+    <div className="space-y-4">
+      {/* Automated Daily COD & Commission Comparison Engine Banner */}
+      <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4 sm:p-5 shadow-xs space-y-3.5">
+        <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <div className="w-10 h-10 rounded-xl bg-rose-600/10 dark:bg-rose-500/15 border border-rose-600/20 flex items-center justify-center shrink-0">
+              <Sparkles className="w-5 h-5 text-rose-600 dark:text-rose-400" />
+            </div>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm sm:text-base font-black text-slate-900 dark:text-white">
+                  نظام المقارنة الآلي اليومي لفواتير شركات الشحن (COD) مع سجلات المتجر
+                </h2>
+                <span
+                  className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10.5px] font-bold border ${
+                    dailyAutoAuditEnabled
+                      ? 'bg-emerald-50 dark:bg-emerald-950/50 border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                      : 'bg-slate-100 dark:bg-slate-800 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  <Bell className="w-3 h-3" />
+                  <span>{dailyAutoAuditEnabled ? 'الفحص والتنبيه اليومي: مفعّل تلقائياً' : 'التنبيه اليومي: متوقف'}</span>
+                </span>
+              </div>
+              <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 leading-relaxed">
+                يقارن تلقائياً كل بوليصة وفاتورة تحصيل من شركة الشحن مع أسعار الأوردرات وتعريفة الشحن والعمولات في سجلاتنا لاكتشاف أي خصم خاطئ أو فرق سعر وتنبيه المسؤول يومياً.
+                {lastDailyAuditAt && (
+                  <span className="inline-flex items-center gap-1 font-mono tabular-nums text-[11px] text-slate-400 mr-2">
+                    <Clock className="w-3 h-3" />
+                    <span>آخر فحص آلي: {new Date(lastDailyAuditAt).toLocaleString('ar-EG')}</span>
+                  </span>
+                )}
+              </p>
+            </div>
           </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {onToggleDailyAutoAudit && (
+              <button
+                type="button"
+                onClick={() => onToggleDailyAutoAudit(!dailyAutoAuditEnabled)}
+                className={`inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-bold transition-colors cursor-pointer ${
+                  dailyAutoAuditEnabled
+                    ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-700 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100/70'
+                    : 'bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100'
+                }`}
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                <span>{dailyAutoAuditEnabled ? 'تنبيه يومي تلقائي' : 'تفعيل التنبيه اليومي'}</span>
+              </button>
+            )}
+            {onRunDailyAutomatedAuditNow && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onRunDailyAutomatedAuditNow(false)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-xs font-bold transition-colors cursor-pointer"
+                >
+                  <Play className="w-3.5 h-3.5 text-emerald-600" />
+                  <span>فحص الفواتير وتنبيه المسؤول الآن</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={isSendingDailyAlert}
+                  onClick={() => onRunDailyAutomatedAuditNow(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-xs font-bold transition-colors cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>
+                    {isSendingDailyAlert ? 'جاري الإرسال...' : 'إرسال تقرير الفروقات اليومي للإدارة'}
+                  </span>
+                </button>
+              </>
+            )}
+          </div>
+        </div>
+
+        {/* 3 Diagnostic Comparison Pills: Store COD vs Invoice, Shipping/Commission Overcharges, Formula Mismatches */}
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
+          <button
+            type="button"
+            onClick={() => {
+              setCategoryFilter(prev =>
+                prev === 'amount_or_bank_variance' ? 'all' : 'amount_or_bank_variance'
+              );
+              setPage(1);
+            }}
+            className="text-right p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50 hover:border-rose-300 dark:hover:border-rose-700 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span className="font-bold">1. فروق أسعار الـ COD مع سجلات المتجر</span>
+              <span className="font-mono tabular-nums font-bold text-rose-600 dark:text-rose-400">
+                {dailyAuditSummary.priceDiscrepancyCount} بوليصة
+              </span>
+            </div>
+            <div className="mt-1 font-mono tabular-nums text-sm font-black text-slate-900 dark:text-white">
+              {formatEgp(dailyAuditSummary.priceDiscrepancyAmount)}
+            </div>
+            <div className="mt-0.5 text-[10.5px] text-slate-500">
+              اختلاف قيمة التحصيل في فاتورة الشحن عن سعر الأوردر المسجل بالمتجر
+            </div>
+          </button>
 
           <button
             type="button"
-            onClick={handleExportErrorsXlsx}
-            disabled={filteredErrors.length === 0}
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-bold hover:opacity-90 disabled:opacity-40 transition-opacity whitespace-nowrap shrink-0 cursor-pointer"
+            onClick={() => {
+              setCategoryFilter(prev => (prev === 'fee_anomaly' ? 'all' : 'fee_anomaly'));
+              setPage(1);
+            }}
+            className="text-right p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50 hover:border-amber-300 dark:hover:border-amber-700 transition-colors cursor-pointer"
           >
-            <Download className="w-3.5 h-3.5" />
-            <span>تصدير الأخطاء Excel ({filteredErrors.length})</span>
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span className="font-bold">2. عمولات ومصاريف شحن محتسبة بالخطأ</span>
+              <span className="font-mono tabular-nums font-bold text-amber-600 dark:text-amber-400">
+                {dailyAuditSummary.commissionOverchargeCount} مخالفة
+              </span>
+            </div>
+            <div className="mt-1 font-mono tabular-nums text-sm font-black text-slate-900 dark:text-white">
+              {formatEgp(dailyAuditSummary.commissionOverchargeAmount)}
+            </div>
+            <div className="mt-0.5 text-[10.5px] text-slate-500">
+              تجاوز تعريفة منطقة الشحن أو خصم وزن/حجم زائد أو رسوم بيك أب غير مستحقة
+            </div>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setSearchQuery('في فاتورة شركة الشحن: تحصيل COD');
+              setCategoryFilter('all');
+              setPage(1);
+            }}
+            className="text-right p-3 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-900/50 hover:border-indigo-300 dark:hover:border-indigo-700 transition-colors cursor-pointer"
+          >
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span className="font-bold">3. فروق معادلة فاتورة الشحن (COD − المصاريف)</span>
+              <span className="font-mono tabular-nums font-bold text-indigo-600 dark:text-indigo-400">
+                {dailyAuditSummary.formulaMismatchCount} بوليصة
+              </span>
+            </div>
+            <div className="mt-1 font-mono tabular-nums text-sm font-black text-slate-900 dark:text-white">
+              {formatEgp(dailyAuditSummary.formulaMismatchAmount)}
+            </div>
+            <div className="mt-0.5 text-[10.5px] text-slate-500">
+              فحص صافي كل بوليصة داخل شيت الشركة مقابل (إجمالي التحصيل − عمولة الشحن)
+            </div>
           </button>
         </div>
+      </section>
 
-        {/* Brand Filter Bar */}
-        {brandCounts.length > 0 && (
-          <div className="flex flex-wrap items-center gap-1.5 pt-3 border-t border-slate-100 dark:border-slate-800/80">
-            <span className="inline-flex items-center gap-1 text-xs font-bold text-slate-500 ml-1 shrink-0">
-              <Building2 className="w-3.5 h-3.5" />
-              <span>البراند:</span>
-            </span>
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedBrand('all');
-                setPage(1);
-              }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                selectedBrand === 'all'
-                  ? 'bg-rose-600 text-white'
-                  : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
-              }`}
-            >
-              <span>كل البراندات</span>
-              <span className="font-mono tabular-nums opacity-85 mr-1.5">({allErrors.length})</span>
-            </button>
-            {brandCounts.slice(0, 6).map(b => (
+      {/* Streamlined Brand Filter & Export Strip */}
+      <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {brandCounts.length > 0 ? (
+            <>
+              <span className="inline-flex items-center gap-1.5 text-xs font-bold text-slate-500 ml-1 shrink-0">
+                <Building2 className="w-3.5 h-3.5" />
+                <span>البراند:</span>
+              </span>
               <button
-                key={b.name}
                 type="button"
                 onClick={() => {
-                  setSelectedBrand(b.name);
+                  setSelectedBrand('all');
                   setPage(1);
                 }}
                 className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  selectedBrand === b.name
-                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
-                    : 'bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  selectedBrand === 'all'
+                    ? 'bg-rose-600 text-white shadow-xs'
+                    : 'bg-slate-100/90 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
                 }`}
               >
-                <span>{b.name}</span>
-                <span className="font-mono tabular-nums opacity-75 mr-1.5">({b.count})</span>
+                <span>الكل</span>
+                <span className="font-mono tabular-nums opacity-85 mr-1.5">({allErrors.length})</span>
               </button>
-            ))}
-          </div>
-        )}
+              {brandCounts.slice(0, 6).map(b => (
+                <button
+                  key={b.name}
+                  type="button"
+                  onClick={() => {
+                    setSelectedBrand(b.name);
+                    setPage(1);
+                  }}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    selectedBrand === b.name
+                      ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-xs'
+                      : 'bg-slate-100/90 dark:bg-slate-800 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                  }`}
+                >
+                  <span>{b.name}</span>
+                  <span className="font-mono tabular-nums opacity-75 mr-1.5">({b.count})</span>
+                </button>
+              ))}
+            </>
+          ) : (
+            <div className="text-xs font-bold text-slate-700 dark:text-slate-200">
+              مركز الأخطاء والتنبيهات الموحّد — مراجعة الفروقات والبوالص غير المربوطة
+            </div>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={handleExportErrorsXlsx}
+          disabled={filteredErrors.length === 0}
+          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-xs font-bold text-slate-700 dark:text-slate-200 disabled:opacity-40 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+        >
+          <Download className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
+          <span>تصدير الأخطاء ({filteredErrors.length.toLocaleString('en-US')})</span>
+        </button>
       </section>
 
-      {/* 4 Flat Executive Summary KPI Cards */}
+      {/* 4 Clickable Executive Summary KPI Cards */}
       <section className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3.5">
-        <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4">
+        <button
+          type="button"
+          onClick={() => {
+            setCategoryFilter('all');
+            setSeverityFilter('all');
+            setPage(1);
+          }}
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
+            categoryFilter === 'all' && severityFilter === 'all'
+              ? 'border-slate-400 dark:border-slate-600 ring-2 ring-slate-900/5 dark:ring-white/5'
+              : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+          }`}
+        >
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span className="font-bold">إجمالي الأخطاء المكتشفة</span>
             <ShieldAlert className="w-4 h-4 text-rose-500" />
           </div>
-          <div className="mt-2 font-mono tabular-nums text-2xl font-black text-slate-900 dark:text-white">
+          <div className="mt-2.5 font-mono tabular-nums text-2xl font-extrabold text-slate-900 dark:text-white leading-none">
             {summary.total.toLocaleString('en-US')}
           </div>
-          <div className="mt-1.5 text-[11px] font-mono tabular-nums text-rose-600 dark:text-rose-400 font-bold">
-            منها {summary.criticalCount} خطأ حرج يتطلب تدخل فوري
+          <div className="mt-2.5 text-[11px] font-mono tabular-nums text-rose-600 dark:text-rose-400 font-bold">
+            منها {summary.criticalCount} حرج يتطلب تدخلاً فورياً
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4">
+        <button
+          type="button"
+          onClick={() => {
+            setSeverityFilter(prev => (prev === 'critical' ? 'all' : 'critical'));
+            setCategoryFilter('all');
+            setPage(1);
+          }}
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
+            severityFilter === 'critical'
+              ? 'border-rose-400 dark:border-rose-500/80 ring-2 ring-rose-500/10'
+              : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+          }`}
+        >
           <div className="flex items-center justify-between text-xs text-slate-500">
-            <span className="font-bold">إجمالي المبالغ والفروقات المعرّضة</span>
+            <span className="font-bold">المبالغ والفروقات المعرّضة</span>
             <AlertTriangle className="w-4 h-4 text-amber-500" />
           </div>
-          <div className="mt-2 font-mono tabular-nums text-2xl font-black text-rose-600 dark:text-rose-400">
+          <div className="mt-2.5 font-mono tabular-nums text-2xl font-extrabold text-rose-600 dark:text-rose-400 leading-none">
             {formatEgp(summary.totalImpact)}
           </div>
-          <div className="mt-1.5 text-[11px] text-slate-500">
+          <div className="mt-2.5 text-[11px] text-slate-500">
             مجموع المستحقات والفروقات والمطالبات المفتوحة
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4">
+        <button
+          type="button"
+          onClick={() => {
+            setCategoryFilter(prev => (prev === 'untransferred_cod' ? 'all' : 'untransferred_cod'));
+            setSeverityFilter('all');
+            setPage(1);
+          }}
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
+            categoryFilter === 'untransferred_cod'
+              ? 'border-amber-400 dark:border-amber-500/80 ring-2 ring-amber-500/10'
+              : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+          }`}
+        >
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span className="font-bold">أخطاء مالية ومحاسبية</span>
             <AlertTriangle className="w-4 h-4 text-slate-400" />
           </div>
-          <div className="mt-2 font-mono tabular-nums text-2xl font-black text-slate-900 dark:text-white">
+          <div className="mt-2.5 font-mono tabular-nums text-2xl font-extrabold text-slate-900 dark:text-white leading-none">
             {summary.financialErrorsCount.toLocaleString('en-US')}
           </div>
-          <div className="mt-1.5 text-[11px] font-mono tabular-nums text-slate-500">
+          <div className="mt-2.5 text-[11px] font-mono tabular-nums text-slate-500">
             بلا تحويل ({summary.byCat.untransferred_cod}) · فروقات ({summary.byCat.amount_or_bank_variance}) · شحن ({summary.byCat.fee_anomaly})
           </div>
-        </div>
+        </button>
 
-        <div className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 p-4">
+        <button
+          type="button"
+          onClick={() => {
+            setCategoryFilter(prev => (prev === 'unlinked_order' ? 'all' : 'unlinked_order'));
+            setSeverityFilter('all');
+            setPage(1);
+          }}
+          className={`text-right bg-white dark:bg-[#0b1120] rounded-2xl border p-4 sm:p-5 transition-all duration-150 cursor-pointer ${
+            categoryFilter === 'unlinked_order'
+              ? 'border-indigo-400 dark:border-indigo-500/80 ring-2 ring-indigo-500/10'
+              : 'border-slate-200/90 dark:border-slate-800/90 hover:border-slate-300 dark:hover:border-slate-700'
+          }`}
+        >
           <div className="flex items-center justify-between text-xs text-slate-500">
             <span className="font-bold">بوالص غير مربوطة وتشغيلية</span>
             <Link2 className="w-4 h-4 text-indigo-500" />
           </div>
-          <div className="mt-2 font-mono tabular-nums text-2xl font-black text-slate-900 dark:text-white">
+          <div className="mt-2.5 font-mono tabular-nums text-2xl font-extrabold text-slate-900 dark:text-white leading-none">
             {summary.operationalErrorsCount.toLocaleString('en-US')}
           </div>
-          <div className="mt-1.5 text-[11px] font-mono tabular-nums text-slate-500">
-            غير مربوط بالمتجر ({summary.byCat.unlinked_order}) · مرتجعات/بيك أب ({summary.byCat.logistics_or_pickup})
+          <div className="mt-2.5 text-[11px] font-mono tabular-nums text-slate-500">
+            غير مربوط بالمتجر ({summary.byCat.unlinked_order}) · مرتجعات ({summary.byCat.logistics_or_pickup})
           </div>
-        </div>
+        </button>
       </section>
 
       {/* Unified Filterable Errors Table */}
-      <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 overflow-hidden">
-        <div className="p-4 border-b border-slate-100 dark:border-slate-800/80 space-y-3">
+      <section className="bg-white dark:bg-[#0b1120] rounded-2xl border border-slate-200/90 dark:border-slate-800/90 overflow-hidden shadow-xs">
+        <div className="p-4 sm:px-5 border-b border-slate-100 dark:border-slate-800/80 space-y-3">
           <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
             <div className="relative flex-1 max-w-md">
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -642,12 +981,12 @@ export default function ErrorsCenterPanel({
                   setPage(1);
                 }}
                 placeholder="بحث برقم البوليصة، الأوردر، كود الدفعة، العميل، أو وصف الخطأ..."
-                className="w-full pr-9 pl-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-800/60 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500/25"
+                className="w-full pr-9 pl-3 py-2 rounded-xl border border-slate-200 dark:border-slate-700/80 bg-slate-50/70 dark:bg-slate-800/50 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-rose-500/20 focus:bg-white dark:focus:bg-slate-900 transition-colors"
               />
             </div>
 
             <div className="flex flex-wrap items-center gap-2">
-              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100 dark:bg-slate-800/70 text-[11px]">
+              <div className="inline-flex items-center gap-1 p-1 rounded-xl bg-slate-100/80 dark:bg-slate-800/70 text-[11px]">
                 {(
                   [
                     { id: 'all', label: 'كل المستويات' },
@@ -683,16 +1022,16 @@ export default function ErrorsCenterPanel({
                     setSearchQuery('');
                     setPage(1);
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
                 >
                   <RotateCcw className="w-3.5 h-3.5" />
-                  <span>مسح</span>
+                  <span>إعادة ضبط</span>
                 </button>
               )}
             </div>
           </div>
 
-          {/* Category Filter Strip */}
+          {/* Category Filter Strip (Dims zero-count categories so real issues pop) */}
           <div className="flex flex-wrap items-center gap-1.5">
             {(
               [
@@ -719,8 +1058,10 @@ export default function ErrorsCenterPanel({
                 }}
                 className={`px-3 py-1.5 rounded-xl text-[11px] font-bold transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   categoryFilter === cat.id
-                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900'
-                    : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+                    ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-xs'
+                    : cat.count === 0
+                    ? 'bg-slate-50 dark:bg-slate-900 text-slate-400 dark:text-slate-600 hover:text-slate-600'
+                    : 'bg-slate-100/90 dark:bg-slate-800/80 text-slate-700 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
                 }`}
               >
                 <span>{cat.label}</span>
@@ -732,7 +1073,7 @@ export default function ErrorsCenterPanel({
 
         {/* Empty / Healthy State or Table */}
         {filteredErrors.length === 0 ? (
-          <div className="py-16 px-6 text-center space-y-2.5">
+          <div className="py-14 px-6 text-center space-y-2.5">
             <div className="w-12 h-12 rounded-2xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mx-auto">
               {allErrors.length === 0 ? (
                 <ShieldCheck className="w-6 h-6" />
@@ -740,7 +1081,7 @@ export default function ErrorsCenterPanel({
                 <CheckCircle2 className="w-6 h-6" />
               )}
             </div>
-            <h3 className="text-sm font-black text-slate-900 dark:text-white">
+            <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
               {allErrors.length === 0
                 ? 'حساباتك نظيفة 100% — لا توجد أخطاء مكتشفة حالياً'
                 : 'لا توجد أخطاء تطابق الفلتر أو البحث المحدد'}
@@ -750,6 +1091,23 @@ export default function ErrorsCenterPanel({
                 ? 'كل البوالص والدفعات المرفوعة متطابقة ولا توجد فروقات أو تعويضات ناقصة.'
                 : 'جرّب اختيار تصنيف آخر أو عرض كل البراندات.'}
             </p>
+            {allErrors.length > 0 && (
+              <div className="pt-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCategoryFilter('all');
+                    setSeverityFilter('all');
+                    setSearchQuery('');
+                    setPage(1);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 text-xs font-bold text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  <span>عرض جميع الأخطاء</span>
+                </button>
+              </div>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto">
@@ -887,6 +1245,16 @@ export default function ErrorsCenterPanel({
                           >
                             <ExternalLink className="w-3 h-3" />
                             <span>عرض بالتدقيق</span>
+                          </button>
+                        )}
+                        {onOpenClaimTicket && err.financialImpact > 0 && (
+                          <button
+                            type="button"
+                            onClick={() => onOpenClaimTicket(err)}
+                            className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-rose-200 dark:border-rose-800 bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 hover:bg-rose-100 text-[11px] font-bold cursor-pointer"
+                            title="فتح تذكرة مطالبة في سجل المطالبات"
+                          >
+                            <span>+ مطالبة</span>
                           </button>
                         )}
                       </div>

@@ -2,6 +2,7 @@ import { handleOtpRequest } from "./otp";
 import { handleAuthRequest, verifyBearerToken } from "./auth";
 import { handleDbRequest } from "./dbApi";
 import { handleNativeWhatsAppWebhook } from "./whatsappWebhook";
+import { handleOmnichannelAutoApi, handleOmnichannelMetaWebhook, runOmnichannelCron } from "./omnichannelAuto";
 import type { D1LikeDatabase } from "./d1Types";
 
 type Fetcher = {
@@ -450,6 +451,39 @@ async function bosta(request: Request, env: Env): Promise<Response> {
     return json(request, env, { success: true, data: [] });
   }
 
+  if (path === "/api/bosta/deliveries/search") {
+    const page = Math.max(1, Number(body?.page || 1));
+    const perPage = Math.min(200, Math.max(10, Number(body?.perPage || 100)));
+    const searchPayload: Record<string, any> = { page, perPage };
+    if (body?.createdFrom) searchPayload.createdFrom = body.createdFrom;
+    if (body?.createdTo) searchPayload.createdTo = body.createdTo;
+    if (body?.state) searchPayload.state = body.state;
+    if (body?.searchTerm) searchPayload.searchText = body.searchTerm;
+
+    const v2Res = await fetch(`${base}/api/v2/deliveries/search`, {
+      method: "POST",
+      headers: bostaHeaders(key, true),
+      body: JSON.stringify(searchPayload)
+    });
+    if (v2Res.ok) {
+      const data: any = await v2Res.json().catch(() => null);
+      const deliveries = data?.data?.deliveries || data?.deliveries || data?.data?.list || (Array.isArray(data?.data) ? data.data : null);
+      if (Array.isArray(deliveries)) {
+        return json(request, env, { success: true, deliveries, count: Number(data?.data?.count ?? data?.count ?? deliveries.length), page, perPage });
+      }
+    }
+
+    const qs = new URLSearchParams({ pageId: String(page), perPage: String(perPage) });
+    if (body?.searchTerm) qs.set("searchTerm", String(body.searchTerm));
+    const v0Res = await fetch(`${base}/api/v0/deliveries?${qs.toString()}`, { headers: bostaHeaders(key) });
+    const v0Data: any = await v0Res.json().catch(() => null);
+    const v0List = v0Data?.data?.deliveries || v0Data?.deliveries || v0Data?.data?.list || (Array.isArray(v0Data?.data) ? v0Data.data : null);
+    if (v0Res.ok && Array.isArray(v0List)) {
+      return json(request, env, { success: true, deliveries: v0List, count: Number(v0Data?.data?.count ?? v0Data?.count ?? v0List.length), page, perPage });
+    }
+    return json(request, env, { success: false, error: v0Data?.message || "تعذر جلب الشحنات من بوسطة" }, 200);
+  }
+
   let target = ""; 
   let method = request.method; 
   let payload: any = body;
@@ -646,6 +680,21 @@ export default {
         return await handleWhatsAppWebhook(request, env, ctx);
       }
 
+      // Meta Instagram & Facebook Real-Time Webhooks
+      if (
+        url.pathname === "/api/webhook/instagram" ||
+        url.pathname === "/api/webhook/facebook" ||
+        url.pathname === "/api/webhook/meta"
+      ) {
+        return await handleOmnichannelMetaWebhook(request, env, db || null, json);
+      }
+
+      // Authenticated Omnichannel Auto-Reply Management APIs
+      if (url.pathname.startsWith("/api/omnichannel-auto/")) {
+        if (!db) return json(request, env, { success: false, error: "قاعدة بيانات Cloudflare D1 غير مهيأة" }, 503);
+        return await handleOmnichannelAutoApi(request, env, db, json);
+      }
+
       if (url.pathname.startsWith('/images/') || url.pathname === '/api/media/product-images' || url.pathname === '/api/media/delete') {
         if (request.method !== 'GET' && request.method !== 'HEAD' && env.MEDIA_REQUIRE_AUTH === 'true') {
           const authHeader = request.headers.get('authorization') || '';
@@ -679,5 +728,9 @@ export default {
     } catch (error: any) { 
       return json(request, env, { success: false, error: error?.message || "خطأ داخلي في Worker" }, 500); 
     }
-  } 
+  },
+  async scheduled(_controller: any, env: Env, ctx: ExecutionContext): Promise<void> {
+    const db = env.APP_DB || env.OTP_DB || null;
+    ctx.waitUntil(runOmnichannelCron(env, db).catch((err) => console.error("[CRON-OMNI]", err)));
+  }
 };

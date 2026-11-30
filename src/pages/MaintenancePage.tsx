@@ -99,7 +99,7 @@ const MaintenancePage: React.FC<MaintenancePageProps> = ({
         setRequests(data);
         setLoading(false);
       },
-      15000,
+      30000,
       (error) => {
         console.warn('[Maintenance] Polling notice:', error?.message || error);
         setLoading(false);

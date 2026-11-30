@@ -28,6 +28,7 @@ import {
 
 export interface SheetOrderImportPayload {
   sheetRow: SheetAuditRow;
+  shippingCompany?: string;
   orderNumber: string;
   customerName: string;
   customerPhone: string;
@@ -826,7 +827,7 @@ export default function SheetOrderLinkAndImportModal({
       id: resolvedMatchedOrder?.id || 'preview_sheet_order',
       orderNumber: orderNumber.trim() || 'PREVIEW',
       date: '',
-      shippingCompany: 'بوسطة',
+      shippingCompany: sheetRow.carrierName || 'بوسطة',
       shippingArea: city.trim() || 'غير محدد',
       customerName: customerName.trim() || 'عميل بوسطة',
       customerPhone: customerPhone.trim(),
@@ -1074,8 +1075,9 @@ export default function SheetOrderLinkAndImportModal({
 
     onCreateOrderFromSheet({
       sheetRow,
+      shippingCompany: sheetRow.carrierName || 'بوسطة',
       orderNumber: orderNumber.trim() || `BST-${sheetRow.trackingKey.slice(-6)}`,
-      customerName: customerName.trim() || 'عميل بوسطة',
+      customerName: customerName.trim() || `عميل ${sheetRow.carrierName || 'بوسطة'}`,
       customerPhone: customerPhone.trim(),
       customerAddress: customerAddress.trim() || city.trim() || '-',
       city: city.trim(),

@@ -6,6 +6,7 @@ import {
   calculateInsuranceFee, 
   calculateBostaVat 
 } from './financials';
+import { getEffectivePrepaidShippingPoints } from './shippingPointsWallet';
 import * as XLSX from 'xlsx';
 import { printHTMLDirectly } from './printHelper';
 
@@ -234,7 +235,12 @@ export function computeOrderCarrierBreakdown(order: Order, settings: Settings) {
   ).toFixed(2));
 
   const carrierAdditionalFees = Number((insuranceFee + vatFee + inspectionFee).toFixed(2));
-  const totalShippingAndCarrier = Number((baseShippingFee + carrierAdditionalFees + codFee).toFixed(2));
+  const rawTotalShippingAndCarrier = Number((baseShippingFee + carrierAdditionalFees + codFee).toFixed(2));
+  const prepaidShippingPointsUsed = getEffectivePrepaidShippingPoints(order);
+  const weightSizeOverage = Math.max(0, Number(order.shippingOverageDeducted || 0));
+  const totalShippingAndCarrier = prepaidShippingPointsUsed > 0
+    ? Math.max(weightSizeOverage, Number((rawTotalShippingAndCarrier - prepaidShippingPointsUsed).toFixed(2)))
+    : rawTotalShippingAndCarrier;
 
   return {
     baseShippingFee: Number(baseShippingFee.toFixed(2)),
@@ -243,7 +249,8 @@ export function computeOrderCarrierBreakdown(order: Order, settings: Settings) {
     vatFee,
     codFee,
     carrierAdditionalFees,
-    totalShippingAndCarrier
+    totalShippingAndCarrier,
+    prepaidShippingPointsUsed
   };
 }
 

@@ -5,7 +5,7 @@ import {
     Archive, Package, ClipboardList, ListOrdered, Star, Grid3x3, Users, Truck, Percent, 
     Wallet as WalletIcon, ArrowRightLeft, LayoutGrid, Brush, FileText, Globe, BarChart2, Shield, ShieldAlert,
     AppWindow, Settings2, CreditCard, Landmark, Users2, Code, Receipt, ChevronRight, ChevronLeft, ChevronsRight, ChevronsLeft, X, UserCog, History, Megaphone, MessageSquare, Wand2, DollarSign, RotateCcw, RotateCw, Monitor, Handshake,
-    Search, ChevronDown, Minimize2, Maximize2, Wrench, FileSpreadsheet, Activity, PanelLeftClose, PanelLeftOpen, Building2, Lock, Sparkles
+    Search, ChevronDown, Minimize2, Maximize2, Wrench, FileSpreadsheet, Activity, PanelLeftClose, PanelLeftOpen, Building2, Lock, Sparkles, Bot
 } from 'lucide-react';
 import { Store as StoreType, Settings } from '../types';
 import { evaluateStoreModuleAccess, getRouteModuleId, getStoreVerificationTier, isStoreVerified, usePlatformCommercialCatalog } from '../utils/commerceEcosystem';
@@ -114,6 +114,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             links: [
                 { to: `${storePrefix}/customers`, label: 'قاعدة بيانات العملاء', icon: <Users size={17} /> },
                 { to: `${storePrefix}/whatsapp`, label: 'شات ورسائل واتساب للعملاء', icon: <MessageSquare size={17} /> },
+                { to: `${storePrefix}/omnichannel-auto`, label: 'أتمتة الردود (IG · FB · WA)', icon: <Bot size={17} /> },
                 { to: `${storePrefix}/ai-assistant`, label: 'مستشار الذكاء الاصطناعي (AI)', icon: <Wand2 size={17} /> },
                 { to: `${storePrefix}/marketing`, label: 'الحملات التسويقية والترويج', icon: <Megaphone size={17} /> },
                 { to: `${storePrefix}/discounts`, label: 'قسائم التخفيض وكوبونات الترويج', icon: <Percent size={17} /> },
@@ -149,6 +150,7 @@ const Sidebar: React.FC<SidebarProps> = ({
             title: 'نظام الإدارة المالية الشاملة',
             links: [
                 { to: `${storePrefix}/wallet`, label: 'المحفظة الماليّة المركزيّة', icon: <WalletIcon size={17} /> },
+                { to: `${storePrefix}/shipping-wallet`, label: 'محفظة مصاريف الشحن المقدم', icon: <Truck size={17} /> },
                 { to: `${storePrefix}/subscription`, label: 'الاشتراك ومحفظة الكوتا والموديولات', icon: <Sparkles size={17} /> },
                 { to: `${storePrefix}/treasury`, label: 'الخزائن وصناديق السيولة المالية', icon: <Landmark size={17} /> },
                 { to: `${storePrefix}/expenses`, label: 'المصروفات والتكاليف العامة', icon: <DollarSign size={17} /> },

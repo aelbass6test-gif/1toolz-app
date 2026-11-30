@@ -96,6 +96,16 @@ export interface BostaPickupAddress {
   contactPersonPhone?: string;
 }
 
+export interface BostaOutOfCoverageArea {
+  id: string;
+  governorate: string;
+  center: string;
+  area: string;
+  fullName: string;
+  category: string;
+  source?: 'default' | 'custom';
+}
+
 export interface BostaConfig {
   apiKey: string;
   businessId?: string;
@@ -120,6 +130,8 @@ export interface BostaConfig {
   connectedUserName?: string;
   connectedUserEmail?: string;
   connectedUserPhone?: string;
+  coveredDefaultAreaIds?: string[];
+  customOutOfCoverageAreas?: BostaOutOfCoverageArea[];
 }
 
 export interface TurboConfig {
@@ -1007,6 +1019,87 @@ export interface WhatsAppConfig {
   deliveryTemplateId?: string;
 }
 
+export type OmnichannelChannel = 'instagram' | 'facebook' | 'whatsapp';
+
+export interface OmnichannelAutoReplyRule {
+  id: string;
+  channels: OmnichannelChannel[];
+  keywords: string[];
+  dmMessage: string;
+  productId?: string;
+  productName?: string;
+  imageUrl?: string;
+  buttonTitle?: string;
+  mediaId?: string;
+  active: boolean;
+  source?: 'dashboard' | 'sheet';
+  updatedAt?: string;
+}
+
+export interface OmnichannelAutoReplyConfig {
+  enabled: boolean;
+  rules: OmnichannelAutoReplyRule[];
+  sheetCsvUrl?: string;
+  ruleSource: 'dashboard' | 'sheet' | 'both';
+  publicReplies: string[];
+  maxSendsPerRun: number;
+  maxDmsPerHour: number;
+  defaultButtonTitle: string;
+  utmEnabled?: boolean;
+  verifyToken?: string;
+  metaAppSecret?: string;
+  instagram: {
+    enabled: boolean;
+    mode: 'hybrid' | 'polling' | 'webhook';
+    igUserId: string;
+    ownUsername: string;
+    accessToken: string;
+    useButtonCard: boolean;
+    maxReelsToScan: number;
+    maxCommentPagesPerReel: number;
+    publicReplyEnabled: boolean;
+    replyToDirectMessages?: boolean;
+  };
+  facebook: {
+    enabled: boolean;
+    mode: 'hybrid' | 'polling' | 'webhook';
+    pageId: string;
+    pageName: string;
+    accessToken: string;
+    useButtonCard: boolean;
+    maxPostsToScan: number;
+    maxCommentPagesPerPost: number;
+    publicReplyEnabled: boolean;
+    replyToDirectMessages?: boolean;
+  };
+  whatsapp: {
+    enabled: boolean;
+    useExistingStoreConnection: boolean;
+    cooldownHoursPerCustomer: number;
+    humanHandoffPauseHours: number;
+    useInteractiveCta: boolean;
+    ignoreOrderKeywords: boolean;
+    fallbackEnabled: boolean;
+    fallbackMessage: string;
+  };
+}
+
+export interface OmnichannelAutoLogEntry {
+  id: string;
+  store_id: string;
+  channel: OmnichannelChannel;
+  media_id?: string | null;
+  external_id?: string | null;
+  sender_id?: string | null;
+  sender_name?: string | null;
+  inbound_text?: string | null;
+  matched_keyword?: string | null;
+  rule_id?: string | null;
+  status: 'sent' | 'dry_run' | 'skipped' | 'error';
+  action_detail?: string | null;
+  created_at: string;
+}
+
 export interface CallScript {
   id: string;
   title: string;
@@ -1276,6 +1369,7 @@ export interface Settings {
   storeSnapshots?: any[];
   whatsappTemplates?: WhatsAppTemplate[];
   whatsappConfig?: WhatsAppConfig;
+  omnichannelAutoReplyConfig?: OmnichannelAutoReplyConfig;
   bostaConfig?: BostaConfig;
   bostaPickups?: BostaPickupRequest[];
   turboConfig?: TurboConfig;
@@ -1351,6 +1445,14 @@ export interface Settings {
   codReconciliationBatches?: CodSettlementBatch[];
   codCarrierColumnProfiles?: Record<string, CodSheetColumnProfile>;
   codExpectedPayoutGraceDays?: number;
+  codCloudState?: CodCloudState;
+  adminAlerts?: {
+    telegramEnabled?: boolean;
+    telegramBotToken?: string;
+    telegramChatId?: string;
+    whatsappEnabled?: boolean;
+    whatsappAdminNumbers?: string[];
+  };
   sheetProductMappings?: Record<
     string,
     Array<{
@@ -1963,6 +2065,12 @@ export interface Order {
   returnProductValue?: number;
   returnTrackingNumber?: string;
   payWithBostaPoints?: boolean;
+  shippingBillingMode?: ShippingBillingMode;
+  shippingPointsDeducted?: number;
+  shippingPointsDeductedAt?: string;
+  shippingPointsRefundedAt?: string;
+  shippingPointsExtraDeducted?: number;
+  shippingOverageDeducted?: number;
   originalOrderId?: string;
   confirmationLogs?: ConfirmationLog[];
   cancellationReason?: string;
@@ -2084,6 +2192,64 @@ export interface Order {
     confirmItOrderId?: number;
     helpRequested?: boolean;
   };
+  codOperations?: OrderCodOperationsSnapshot;
+}
+
+export type OrderCodLifecycleStage =
+  | 'in_carrier_custody'
+  | 'in_cashout_batch'
+  | 'bank_confirmed'
+  | 'in_treasury'
+  | 'issue_or_claim'
+  | 'returned_settled';
+
+export interface OrderCodAdjustmentRef {
+  id: string;
+  type: 'compensation' | 'packing' | 'pickup' | 'balance_adjustment' | 'credit';
+  label: string;
+  amount: number;
+  date?: string;
+  cashoutId?: string;
+  reference?: string;
+}
+
+export interface OrderCodOperationsSnapshot {
+  lifecycleStage: OrderCodLifecycleStage;
+  waybillNumber?: string;
+  carrierName?: string;
+  sheetStatus?: string;
+  sheetPaymentStatus?: string;
+  deliveredAt?: string;
+  matchedBy?: 'waybill' | 'order_number' | 'phone_amount' | 'phone_date' | 'cross_sheet';
+  sheetGrossCod: number;
+  sheetCarrierFees: number;
+  sheetNetPayout: number;
+  netVariance: number;
+  category?: string;
+  cashoutId?: string;
+  cashoutDate?: string;
+  cashoutAmount?: number;
+  bankVerified?: boolean;
+  bankStatus?: string;
+  bankSourceType?: string;
+  bankMatchedDate?: string;
+  bankMatchedRef?: string;
+  bankCreditorBank?: string;
+  bankMatchedFileId?: string;
+  bankMatchedFileName?: string;
+  bankMatchedPageNumber?: number;
+  treasuryDeposited?: boolean;
+  treasuryTxId?: string;
+  treasuryAccountId?: string;
+  treasuryAccountName?: string;
+  treasuryDepositedAt?: string;
+  adjustments?: OrderCodAdjustmentRef[];
+  adjustmentsTotal?: number;
+  activeClaimId?: string;
+  activeClaimStatus?: string;
+  activeClaimAmount?: number;
+  trueNetProfit?: number;
+  lastSyncedAt?: string;
 }
 
 export interface MerchantSettlement {
@@ -2661,6 +2827,37 @@ export interface StoreCommerceState {
   customPlanRequests?: CustomPlanRequest[];
   verification?: StoreVerificationProfile;
   quotaTransactions: QuotaWalletTransaction[];
+  shippingPointsBalance?: number; // Dedicated Shipping Points Wallet (1 point = 1 EGP), isolated from COD sales & quota
+  shippingPointsTransactions?: ShippingPointsTransaction[];
+}
+
+export type ShippingBillingMode = 'postpaid_cod' | 'shipping_points';
+
+export interface ShippingPointsTransaction {
+  id: string;
+  date: string;
+  type:
+    | 'topup_from_wallet'
+    | 'admin_grant'
+    | 'order_deduction'
+    | 'order_refund'
+    | 'extra_carrier_adjustment'
+    | 'manual_adjustment';
+  pointsDelta: number; // + credit, - debit (1 point = 1 EGP)
+  balanceAfter: number;
+  orderId?: string;
+  orderNumber?: string;
+  titleAr: string;
+  notes?: string;
+  performedBy?: string;
+  breakdown?: {
+    baseShipping: number;
+    insuranceFee: number;
+    inspectionFee: number;
+    vatValue: number;
+    codFee: number;
+    flexShipCompanyFee: number;
+  };
 }
 
 export interface GovernanceCorrectionRequest {
@@ -2719,5 +2916,199 @@ export interface CodSettlementBatch {
   walletTxIds?: string[];
   notes?: string;
 }
+
+export type CodCarrierPresetId = 'auto' | 'bosta' | 'turbo' | 'aramex' | 'mylers' | 'jt' | 'r2s';
+
+export type CodClaimCategory =
+  | 'untransferred_cod'
+  | 'cashout_shortfall'
+  | 'missing_compensation'
+  | 'fee_overcharge'
+  | 'stuck_return'
+  | 'wrongful_pickup'
+  | 'bank_missing_deposit'
+  | 'other';
+
+export type CodClaimStatus = 'new' | 'sent' | 'under_review' | 'compensated' | 'rejected';
+
+export interface CodClaimTicket {
+  id: string;
+  ticketNumber: string;
+  category: CodClaimCategory;
+  status: CodClaimStatus;
+  carrierName: string;
+  trackingKey?: string;
+  cashoutId?: string;
+  amount: number;
+  title: string;
+  notes?: string;
+  openedAt: string;
+  openedBy?: string;
+  updatedAt: string;
+  updatedBy?: string;
+  autoClosedAt?: string;
+  autoClosedReason?: string;
+}
+
+export interface CodBankConfirmationRecord {
+  cashoutId: string;
+  confirmedAt: string;
+  confirmedBy?: string;
+  amount: number;
+  note?: string;
+  transactionId?: string;
+  treasuryAccountId?: string;
+  treasuryTxId?: string;
+  creditorIban?: string;
+  sourceType?: 'manual' | 'pdf_ach' | 'bank_csv' | 'csv_xlsx' | 'receipt_ocr' | 'bank_sms';
+  autoConfirmed?: boolean;
+}
+
+export type CodWalletEntryKind =
+  | 'goods_cost'
+  | 'ads'
+  | 'operating_expense'
+  | 'supplier_payment'
+  | 'partner_withdrawal'
+  | 'personal_withdrawal'
+  | 'extra_income'
+  | 'opening_balance';
+
+export interface CodWalletLedgerEntry {
+  id: string;
+  date: string;
+  kind: CodWalletEntryKind;
+  direction: 'in' | 'out';
+  amount: number;
+  brandName?: string;
+  note: string;
+  createdAt: string;
+  createdBy?: string;
+}
+
+export interface CodWalletCostConfig {
+  calculationMode?: 'verified_only' | 'full_sheets';
+  dataScope?: 'orders_period' | 'full_transactions';
+  useAutoCogsFromOrders: boolean;
+  includeStoreExpensesFromWallet: boolean;
+  includeTreasuryBalances: boolean;
+  deductEstimatedShippingOnDeliveriesOnly?: boolean;
+}
+
+export interface CodZoneRatesSnapshot {
+  cairo_giza: number;
+  delta_alex: number;
+  upper_egypt: number;
+  remote_canal: number;
+  return_multiplier?: number;
+  rateMatrix?: Record<string, Record<string, Record<string, number>>>;
+}
+
+export interface CodPeriodSnapshot {
+  id: string;
+  label: string;
+  createdAt: string;
+  createdBy?: string;
+  totalOrders: number;
+  untransferredCount: number;
+  untransferredAmount: number;
+  matchedCount: number;
+  feeAnomaliesCount: number;
+  missingCompAmount: number;
+  bankConfirmedCount: number;
+  bankConfirmedAmount: number;
+  rowMap: Record<
+    string,
+    {
+      fees: number;
+      cod: number;
+      category: string;
+      status: string;
+      cashoutId?: string;
+    }
+  >;
+}
+
+export interface CodLockedPeriod {
+  id: string;
+  label: string;
+  fromDate: string;
+  toDate: string;
+  lockedAt: string;
+  lockedBy?: string;
+  totalConfirmedEgp: number;
+  notes?: string;
+}
+
+export interface CodAuditActivityEntry {
+  id: string;
+  timestamp: string;
+  actor: string;
+  action: string;
+  detail: string;
+  targetId?: string;
+}
+
+export interface CodScannedReturnRecord {
+  trackingKey: string;
+  scannedAt: string;
+  scannedBy?: string;
+  status: 'matched' | 'healed' | 'unknown';
+  orderNumber?: string;
+}
+
+export interface CodPlatformTreasuryAccount {
+  id: string;
+  name: string;
+  bankName?: string;
+  beneficiaryName?: string;
+  iban?: string;
+  balance: number;
+  totalDeposited: number;
+  totalPaidOutToMerchants: number;
+  currency: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CodPlatformTreasuryTransaction {
+  id: string;
+  accountId: string;
+  accountName: string;
+  date: string;
+  type: 'carrier_deposit' | 'merchant_payout';
+  amount: number;
+  cashoutId?: string;
+  reference?: string;
+  description: string;
+  operatorName?: string;
+  storeId?: string;
+  storeName?: string;
+}
+
+export interface CodCloudState {
+  bankConfirmedCashouts: Record<string, CodBankConfirmationRecord>;
+  manualMatches: Record<string, string>;
+  manualCreditTrackingMap: Record<string, string>;
+  manualBankMatches?: Record<string, string>;
+  walletLedgerEntries: CodWalletLedgerEntry[];
+  walletCostConfig?: CodWalletCostConfig;
+  zoneRates?: CodZoneRatesSnapshot;
+  maxExpectedShippingFee?: number;
+  activeCarrierPreset?: CodCarrierPresetId;
+  expectedCreditorIban?: string;
+  autoDepositOnBankMatch?: boolean;
+  autoDepositTreasuryId?: string;
+  claimTickets: CodClaimTicket[];
+  periodSnapshots?: CodPeriodSnapshot[];
+  lockedPeriods?: CodLockedPeriod[];
+  auditLog?: CodAuditActivityEntry[];
+  scannedReturnAwbs?: Record<string, CodScannedReturnRecord>;
+  platformTreasuryAccounts?: CodPlatformTreasuryAccount[];
+  platformTreasuryTransactions?: CodPlatformTreasuryTransaction[];
+  updatedAt: string;
+  updatedBy?: string;
+}
+
 
 

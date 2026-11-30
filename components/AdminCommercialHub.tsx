@@ -51,6 +51,7 @@ import {
   usePlatformCommercialCatalog
 } from '../utils/commerceEcosystem';
 import { VerifiedStoreBadge } from './VerifiedStoreBadge';
+import { applyShippingPointsDeltaToSettings } from '../utils/shippingPointsWallet';
 import * as db from '../services/databaseService';
 import { inAppToast } from '../utils/inAppAlert';
 
@@ -86,6 +87,8 @@ export const AdminCommercialHub: React.FC<AdminCommercialHubProps> = ({
   const [grantEgp, setGrantEgp] = useState<string>('200');
   const [grantOrders, setGrantOrders] = useState<string>('50');
   const [grantNote, setGrantNote] = useState<string>('منحة تشجيعية من إدارة المنصة');
+  const [grantShippingPoints, setGrantShippingPoints] = useState<string>('200');
+  const [grantShippingPointsNote, setGrantShippingPointsNote] = useState<string>('شحن محفظة الشحن المقدم من إدارة المنصة');
   const [overridePlanId, setOverridePlanId] = useState<CommercePlanId>('free');
 
   // Custom Plan Builder Modal states
@@ -357,6 +360,34 @@ export const AdminCommercialHub: React.FC<AdminCommercialHubProps> = ({
     });
 
     inAppToast(`تم شحن محفظة الكوتا للمتجر [${selectedStoreRow.storeMeta.name}] بنجاح.`, 'success');
+  };
+
+  const handleGrantShippingPoints = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!selectedStoreRow) return;
+    const pts = Math.round((Number(grantShippingPoints) || 0) * 100) / 100;
+    if (pts <= 0) {
+      inAppToast('أدخل مبلغ شحن صحيح أكبر من الصفر.', 'warning');
+      return;
+    }
+
+    await persistStoreUpdate(selectedStoreRow.storeId, prevData => {
+      const { nextSettings } = applyShippingPointsDeltaToSettings({
+        settings: prevData.settings,
+        storeId: selectedStoreRow.storeId,
+        deltaPoints: pts,
+        type: 'admin_grant',
+        titleAr: grantShippingPointsNote.trim() || 'شحن محفظة الشحن المقدم من إدارة المنصة',
+        notes: `بواسطة المشرف العام (${currentUser?.fullName || 'Admin'})`,
+        performedBy: currentUser?.fullName || 'Admin'
+      });
+      return {
+        ...prevData,
+        settings: nextSettings
+      };
+    });
+
+    inAppToast(`تم شحن ${pts.toLocaleString()} ج.م في محفظة الشحن المقدم لمتجر [${selectedStoreRow.storeMeta.name}] بنجاح.`, 'success');
   };
 
   const handleAdminSwitchStorePlan = async (targetStoreId: string, nextPlanId: CommercePlanId) => {
@@ -2047,6 +2078,50 @@ export const AdminCommercialHub: React.FC<AdminCommercialHubProps> = ({
                 className="px-4 py-2 rounded-lg bg-[#008060] hover:bg-[#006e52] text-white text-xs font-black cursor-pointer"
               >
                 إضافة المنحة فوراً
+              </button>
+            </form>
+
+            {/* 1B. Grant / Recharge Shipping Points Wallet */}
+            <form
+              onSubmit={handleGrantShippingPoints}
+              className="p-4 rounded-xl bg-indigo-50/60 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-900/50 space-y-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                  <Wallet size={15} className="text-indigo-600 dark:text-indigo-400" />
+                  <span>محفظة مصاريف الشحن المقدم (سداد الشحن حسب إعدادات الشركة)</span>
+                </div>
+                <span className="font-mono tabular-nums text-xs font-black text-indigo-700 dark:text-indigo-300 bg-white dark:bg-slate-900 px-2.5 py-1 rounded-lg border border-indigo-200 dark:border-indigo-800">
+                  الرصيد الحالي: {Number(selectedStoreRow.commerce.shippingPointsBalance || 0).toLocaleString()} ج.م
+                </span>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">المبلغ المضاف للشحن المقدم (ج.م)</label>
+                  <input
+                    type="number"
+                    min={1}
+                    step="any"
+                    value={grantShippingPoints}
+                    onChange={e => setGrantShippingPoints(e.target.value)}
+                    className="w-full bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 font-mono font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-500 mb-1">بيان / ملاحظة الحركة</label>
+                  <input
+                    type="text"
+                    value={grantShippingPointsNote}
+                    onChange={e => setGrantShippingPointsNote(e.target.value)}
+                    className="w-full bg-white dark:bg-slate-800 border border-slate-300 dark:border-slate-700 rounded-lg px-2.5 py-2 font-bold"
+                  />
+                </div>
+              </div>
+              <button
+                type="submit"
+                className="px-4 py-2 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer"
+              >
+                شحن محفظة الشحن المقدم للمتجر
               </button>
             </form>
 

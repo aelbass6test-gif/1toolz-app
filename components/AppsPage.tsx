@@ -81,6 +81,17 @@ const AVAILABLE_APPS = [
     needsApi: true,
     supportedFeatures: ['notifications', 'confirmations']
   },
+  {
+    id: 'meta_auto_dm',
+    name: 'أتمتة ردود إنستجرام وفيسبوك وواتساب',
+    description: 'رد تلقائي لحظي على تعليقات إنستجرام وفيسبوك ورسائل واتساب ببطاقات المنتجات وروابط الشراء مع مزامنة Google Sheets.',
+    logo: 'https://upload.wikimedia.org/wikipedia/commons/a/a5/Instagram_icon.png',
+    type: 'messaging',
+    category: 'messaging',
+    tags: ['Instagram', 'Facebook', 'WhatsApp', 'Auto-DM'],
+    needsApi: false,
+    supportedFeatures: ['comments', 'dm', 'automation']
+  },
   // 3. Automated Order Confirmation
   {
     id: 'akked',
@@ -274,6 +285,10 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
     }
     if (appId === 'whatsapp') {
       return Boolean((storeData?.settings as any)?.metaWhatsAppConfig?.accessToken || (storeData?.settings as any)?.whatsappConfig?.token || connectedPlatforms.includes('whatsapp'));
+    }
+    if (appId === 'meta_auto_dm') {
+      const omni = storeData?.settings?.omnichannelAutoReplyConfig;
+      return Boolean(omni?.enabled && (omni?.instagram?.enabled || omni?.facebook?.enabled || omni?.whatsapp?.enabled));
     }
     if (appId === 'akked') {
       return Boolean(platformConfigs['akked']?.apiKey || connectedPlatforms.includes('akked'));
@@ -799,6 +814,9 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
       if (appToUninstall === 'confirmit' && updatedSettings.confirmItConfig) {
         updatedSettings.confirmItConfig = { ...updatedSettings.confirmItConfig, isActive: false };
       }
+      if (appToUninstall === 'meta_auto_dm' && updatedSettings.omnichannelAutoReplyConfig) {
+        updatedSettings.omnichannelAutoReplyConfig = { ...updatedSettings.omnichannelAutoReplyConfig, enabled: false };
+      }
 
       onUpdateSettings(updatedSettings);
       setAppToUninstall(null);
@@ -1323,6 +1341,14 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
                                       إعدادات الربط
                                   </button>
                                 </div>
+                              ) : app.id === 'meta_auto_dm' ? (
+                                <button
+                                  onClick={() => navigate(`/store/${storeId}/omnichannel-auto`)}
+                                  className="w-full py-2 text-[11px] font-bold rounded-lg transition-all flex items-center justify-center gap-1.5 bg-indigo-600 text-white hover:bg-indigo-700 shadow-sm"
+                                >
+                                  <Sliders className="w-3.5 h-3.5" />
+                                  فتح لوحة التحكم والقواعد
+                                </button>
                               ) : app.id === 'whatsapp' ? (
                                 <div className="grid grid-cols-2 gap-2">
                                   <button 
@@ -1408,7 +1434,7 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
 
                               <div className="grid grid-cols-2 gap-2">
                                  <button 
-                                    onClick={() => openSettings(app)}
+                                    onClick={() => app.id === 'meta_auto_dm' ? navigate(`/store/${storeId}/omnichannel-auto`) : openSettings(app)}
                                     className="py-1.5 text-xs font-bold text-slate-700 bg-white border border-slate-200 hover:bg-slate-50 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 dark:hover:bg-slate-700 rounded-lg transition-colors"
                                   >
                                      فحص وتعديل
@@ -1423,10 +1449,10 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
                            </div>
                        ) : (
                            <button 
-                              onClick={() => openSettings(app)}
+                              onClick={() => app.id === 'meta_auto_dm' ? navigate(`/store/${storeId}/omnichannel-auto`) : openSettings(app)}
                               className="w-full py-2.5 text-sm font-bold text-slate-800 bg-white border border-slate-300 hover:bg-indigo-50 hover:border-indigo-300 hover:text-indigo-600 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 dark:hover:bg-slate-700 rounded-xl transition-all flex items-center justify-center gap-2 shadow-sm"
                             >
-                              بدء الربط وتفعيل (API) <ChevronLeft className="w-4 h-4" />
+                              {app.id === 'meta_auto_dm' ? 'فتح شاشة الإعداد والربط' : 'بدء الربط وتفعيل (API)'} <ChevronLeft className="w-4 h-4" />
                            </button>
                        )}
                     </div>
