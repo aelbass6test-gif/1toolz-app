@@ -200,6 +200,12 @@ const PAYMENT_STATUSES: PaymentStatus[] = [
   "مرتجع",
 ];
 
+// Some legacy/imported orders contain a trailing separator in the stored name
+// (for example: "أحمد محمود -"). Clean it only for display; never mutate the
+// stored order/customer data or the payload sent to external integrations.
+const getCustomerDisplayName = (name?: string | null): string =>
+  String(name || "").replace(/\s*[-–—]+\s*$/u, "").trim();
+
 interface OrdersListProps {
   orders: Order[];
   setOrders: React.Dispatch<React.SetStateAction<Order[]>>;
@@ -6877,7 +6883,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                         <div>
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-base font-black text-slate-900 dark:text-white">
-                              {group.customerName || "عميل غير مسمى"}
+                              {getCustomerDisplayName(group.customerName) || "عميل غير مسمى"}
                             </span>
                             {group.hasSuspectedDuplicate && (
                               <span className="px-2 py-0.5 bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-400 rounded-lg text-[10px] font-black border border-rose-200/40 dark:border-rose-900/40 animate-pulse">
@@ -7886,7 +7892,7 @@ const OrderCard = ({
               العميل
             </p>
             <h4 className="text-sm font-black text-slate-800 dark:text-white flex items-center justify-end gap-1.5 flex-wrap">
-              {order.customerName}
+              {getCustomerDisplayName(order.customerName)}
             </h4>
             {customerHistory?.isDuplicate && (
               <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black bg-rose-50 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-100 dark:border-rose-900/30 animate-pulse">
@@ -9792,7 +9798,7 @@ const OrderRow = ({
                     </div>
                   )}
                   <div className="text-[11px] font-bold text-slate-700 dark:text-slate-300 cursor-help transition-colors group-hover/customer:text-indigo-600 flex items-center gap-1.5 flex-wrap">
-                    <span>{order.customerName}</span>
+                    <span>{getCustomerDisplayName(order.customerName)}</span>
                     <CustomerDeliveryRateBadge
                       phone={order.customerPhone}
                       orders={allOrders}
@@ -11095,7 +11101,7 @@ const KanbanView: React.FC<{
 
                   {/* Customer & Product */}
                   <h4 className="font-black text-slate-900 dark:text-white text-sm mb-1 line-clamp-1">
-                    {order.customerName}
+                    {getCustomerDisplayName(order.customerName)}
                   </h4>
                   <p className="text-xs font-bold text-slate-500 dark:text-slate-400 mb-3 line-clamp-1 bg-slate-50 dark:bg-slate-800/40 px-2.5 py-1 rounded-xl">
                     📦 {order.productName || "منتج عام"} <span className="opacity-60 font-normal">({order.items?.length || 1} أصناف)</span>
