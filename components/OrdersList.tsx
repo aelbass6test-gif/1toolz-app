@@ -7932,16 +7932,18 @@ const OrderCard = ({
               اتصال
             </p>
             <div className="flex items-center gap-2 justify-end">
-              <button
-                onClick={(e) => {
-                  e.stopPropagation();
-                  onSendWhatsAppAPI('confirm');
-                }}
-                className="p-2 bg-emerald-600 text-white rounded-xl hover:scale-110 transition-transform shadow-md shadow-emerald-600/20"
-                title="تأكيد الطلب آلياً (WhatsApp API)"
-              >
-                <CheckCircle2 size={16} />
-              </button>
+              {!isConfirmItEnabled(settings) && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSendWhatsAppAPI('confirm');
+                  }}
+                  className="p-2 bg-emerald-600 text-white rounded-xl hover:scale-110 transition-transform shadow-md shadow-emerald-600/20"
+                  title="تأكيد الطلب آلياً (WhatsApp API)"
+                >
+                  <CheckCircle2 size={16} />
+                </button>
+              )}
               <a
                 href={whatsappLink}
                 target="_blank"
@@ -9810,7 +9812,7 @@ const OrderRow = ({
                 <div className="flex items-center justify-end gap-3 mt-1.5 flex-wrap">
                   {/* Hover Quick Actions */}
                   <div className="flex items-center gap-1.5 transition-all duration-300">
-                    {!isConfirmed && !isCancelled && (
+                    {!isConfirmItEnabled(settings) && !isConfirmed && !isCancelled && (
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
@@ -10555,7 +10557,7 @@ const OrderRow = ({
                     </div>
 
                     {/* SECTION 3: WHATSAPP API ACTIONS */}
-                    {Boolean(settings.whatsappConfig?.isActive || settings.whatsappConfig?.accessToken || settings.whatsappConfig?.token || settings.whatsappConfig?.isConnected || settings.whatsappConfig?.phoneNumberId) && (
+                    {!isConfirmItEnabled(settings) && Boolean(settings.whatsappConfig?.isActive || settings.whatsappConfig?.accessToken || settings.whatsappConfig?.token || settings.whatsappConfig?.isConnected || settings.whatsappConfig?.phoneNumberId) && (
                       <div className="py-2 space-y-0.5 border-t border-slate-200 dark:border-white/5">
                         <div className="px-3 py-1.5">
                           <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400 uppercase tracking-widest block text-right">
