@@ -716,6 +716,16 @@ export default {
         return await turbo(request, env);
       }
 
+      // Confirm It routes are implemented by the application backend. Keep
+      // them on the same public app origin so dashboard tests, order
+      // dispatch, status sync, and inbound callbacks reach server.ts.
+      if (
+        url.pathname.startsWith("/api/v1/confirmit/") ||
+        url.pathname === "/api/v1/webhooks/confirmit"
+      ) {
+        return await proxyBackendRequest(request, env);
+      }
+
       // Unknown API routes stay protected behind the API gateway and return
       // JSON instead of being mistaken for a client-side SPA route.
       if (url.pathname.startsWith("/api/")) {
