@@ -33,6 +33,7 @@ interface AppsPageProps {
   storeId: string;
   storeData: StoreData | null;
   onUpdateSettings: (settings: any) => void;
+  onPersistStoreData?: (storeData: StoreData) => Promise<any> | void;
   onUpdateOrders?: (orders: any) => void;
   onRefresh?: () => Promise<void>;
   hostUrl: string;
@@ -201,7 +202,7 @@ const AVAILABLE_APPS = [
   }
 ];
 
-export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdateOrders, onRefresh, hostUrl }: AppsPageProps) {
+export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersistStoreData, onUpdateOrders, onRefresh, hostUrl }: AppsPageProps) {
   const navigate = useNavigate();
   const [activeTab, setActiveTab] = useState<'platforms' | 'libraries' | 'apikeys' | 'webhooks'>('platforms');
   const [filterCategory, setFilterCategory] = useState<string>('all');
@@ -816,14 +817,22 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
       if (appToUninstall === 'whatsapp' && updatedSettings.metaWhatsAppConfig) {
         updatedSettings.metaWhatsAppConfig = { ...updatedSettings.metaWhatsAppConfig, accessToken: '', isActive: false };
       }
-      if (appToUninstall === 'confirmit' && updatedSettings.confirmItConfig) {
-        updatedSettings.confirmItConfig = { ...updatedSettings.confirmItConfig, isActive: false };
+      if (appToUninstall === 'confirmit') {
+        updatedSettings.confirmItConfig = {
+          ...(updatedSettings.confirmItConfig || {}),
+          isActive: false,
+          autoSendOnNewOrder: false
+        };
       }
       if (appToUninstall === 'meta_auto_dm' && updatedSettings.omnichannelAutoReplyConfig) {
         updatedSettings.omnichannelAutoReplyConfig = { ...updatedSettings.omnichannelAutoReplyConfig, enabled: false };
       }
 
       onUpdateSettings(updatedSettings);
+      if (appToUninstall === 'confirmit' && onPersistStoreData) {
+        void Promise.resolve(onPersistStoreData({ ...storeData, settings: updatedSettings }))
+          .catch((error) => console.error('[CONFIRMIT] failed to persist uninstall:', error));
+      }
       setAppToUninstall(null);
   };
 
