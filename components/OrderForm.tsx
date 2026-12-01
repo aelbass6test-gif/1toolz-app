@@ -118,6 +118,7 @@ import {
 export interface NewOrderState extends Partial<Omit<Order, "id">> {
   items: OrderItem[];
   bostaDistrictId?: string;
+  bostaDistrictName?: string;
   bostaZoneId?: string;
   bostaCityId?: string;
   customerPhone2?: string;
@@ -2248,6 +2249,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                 selectedDistrictId={orderData.bostaDistrictId}
                 onSelectAddress={(data) => {
                   if (data.districtId) handleFieldChange("bostaDistrictId", data.districtId);
+                  if (data.districtName) handleFieldChange("bostaDistrictName", data.districtName);
                   if (data.zoneId) handleFieldChange("bostaZoneId", data.zoneId);
                   if (data.cityId) handleFieldChange("bostaCityId", data.cityId);
                   if (data.districtNameAr) handleFieldChange("city", data.districtNameAr);
