@@ -1108,9 +1108,13 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
             message: data.message || 'تم فحص الاتصال مع Confirm It بنجاح!'
           });
         } else {
+          const statusHint = typeof data.statusCode === 'number'
+            ? ` (HTTP ${data.statusCode})`
+            : ` (HTTP ${res.status})`;
+          const errorMessage = data.error || data.message || 'تعذر الاتصال بخادم Confirm It.';
           setTestResult({
             success: false,
-            message: data.error || 'تعذر التحقق من رابط Confirm It أو معرّف المتجر.'
+            message: `${errorMessage}${statusHint}`
           });
         }
       } else if (selectedApp.id === 'paymob') {

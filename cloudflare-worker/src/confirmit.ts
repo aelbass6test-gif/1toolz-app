@@ -208,7 +208,17 @@ export async function handleConfirmIt(request: Request, env: any, db: D1LikeData
     const target = resolveFromSettings(store.settings, body.targetKeyOrUrl);
     if (!target.valid || !target.url) return response(request, env, { success: false, error: target.error || "رابط Confirm It غير صالح" }, 400);
     if (!body.sendTestOrder) {
-      try { const res = await fetch(target.url, { headers: { Accept: "application/json" } }); return response(request, env, { success: res.ok, statusCode: res.status, maskedUrl: target.maskedUrl, error: res.ok ? undefined : `فشل الاتصال بخادم Confirm It (${res.status}).` }, res.ok ? 200 : 400); } catch { return response(request, env, { success: false, statusCode: 502, error: "تعذر الاتصال بخادم Confirm It." }, 502); }
+      try {
+        const res = await fetch(target.url, { headers: { Accept: "application/json" } });
+        return response(request, env, {
+          success: res.ok,
+          statusCode: res.status,
+          maskedUrl: target.maskedUrl,
+          error: res.ok ? undefined : `استجاب Confirm It بحالة HTTP ${res.status}. الرابط بصيغته صحيح، لكن الخادم رفض الطلب أو لم يجد المورد.`
+        }, res.ok ? 200 : 400);
+      } catch {
+        return response(request, env, { success: false, statusCode: 502, error: "تعذر الاتصال بخادم Confirm It بعد التحقق من صيغة الرابط." }, 502);
+      }
     }
     const testOrder = { id: `TEST-${Date.now().toString().slice(-6)}`, orderNumber: `TEST-${Date.now().toString().slice(-6)}`, customerName: "Test Order", customerPhone: body.testPhone, customerAddress: "12 El Nasr Street", city: "Nasr City", governorate: "Cairo", paymentMethod: "COD", paymentStatus: "بانتظار الدفع", productName: "Test product", productPrice: 400, shippingFee: 50, totalPrice: 450, items: [{ productId: "test", name: "Test product", quantity: 1, price: 400 }] };
     const result = await dispatch(request, env, db, { storeId, order: testOrder, targetKeyOrUrl: body.targetKeyOrUrl, manual: true, persistOrderStatus: false });
