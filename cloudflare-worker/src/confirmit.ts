@@ -35,11 +35,43 @@ async function requireStoreAccess(request: Request, env: any, db: D1LikeDatabase
   const auth = request.headers.get("authorization") || "";
   const token = auth ? await verifyBearerToken(auth, env, db) : null;
   if (!token) return { ok: false, status: 401, error: "يجب تسجيل الدخول أولاً." };
-  if (!token.isAdmin && token.storeId && String(token.storeId) !== String(storeId)) {
+  if (token.isAdmin || token.userType === "admin") return { ok: true, token };
+
+  // Owner sessions are intentionally not bound to one store at login time.
+  // Resolve their actual membership from D1 instead of rejecting a valid owner
+  // session merely because the signed token has no storeId.
+  if (token.userType === "employee") {
+    if (token.storeId && String(token.storeId) === String(storeId)) return { ok: true, token };
     return { ok: false, status: 403, error: "لا تملك صلاحية الوصول إلى هذا المتجر." };
   }
-  if (!token.isAdmin && !token.storeId) return { ok: false, status: 403, error: "عضوية المتجر غير صالحة." };
-  return { ok: true, token };
+
+  try {
+    const [userRow, storeRow] = await Promise.all([
+      db.prepare("SELECT stores_json, owned_store_ids_json, data_json FROM users WHERE phone = ? LIMIT 1").bind(token.phone).first<any>(),
+      db.prepare("SELECT owner_phone FROM stores_data WHERE id = ? LIMIT 1").bind(storeId).first<any>()
+    ]);
+    const parseArray = (value: any): any[] => {
+      if (Array.isArray(value)) return value;
+      if (typeof value !== "string" || !value.trim()) return [];
+      try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+    };
+    const data = (() => {
+      try { return userRow?.data_json ? JSON.parse(userRow.data_json) : {}; } catch { return {}; }
+    })();
+    const memberships = [
+      ...parseArray(userRow?.owned_store_ids_json),
+      ...parseArray(userRow?.stores_json).flatMap((item: any) => typeof item === "string" ? [item] : [item?.id, item?.storeId]),
+      ...parseArray(data?.ownedStoreIds),
+      ...parseArray(data?.stores).flatMap((item: any) => typeof item === "string" ? [item] : [item?.id, item?.storeId])
+    ].filter(Boolean).map(String);
+    const memberByUser = memberships.includes(String(storeId));
+    const ownerPhone = String(storeRow?.owner_phone || "").trim();
+    const memberByStoreOwner = ownerPhone && ownerPhone === String(token.phone).trim();
+    if (memberByUser || memberByStoreOwner) return { ok: true, token };
+  } catch {
+    // Fail closed if membership cannot be verified.
+  }
+  return { ok: false, status: 403, error: "عضوية المتجر غير صالحة لهذا الحساب." };
 }
 
 function resolveFromSettings(settings: any, override?: string) {
