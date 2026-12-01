@@ -42,9 +42,23 @@ import {
     generateUniqueOrderId
 } from '../utils/syncIntegrity';
 import { normalizeMerchantLabel, isDummyMockSupplier, sanitizeSuppliersList } from '../utils/merchantProducts';
+import { cleanCustomerName } from '../utils/customerName';
 
 const LOCAL_STORAGE_PREFIX = 'wuilt_backup_';
 const EXPLICIT_DELETED_STORAGE_KEY = 'explicit_deleted_cloud_ids_v1';
+
+// Normalize only the in-memory/UI representation. Persisted order records are
+// not rewritten, while every screen receiving StoreData gets the clean name.
+const normalizeStoreDataCustomerNames = (data: StoreData | null): StoreData | null => {
+    if (!data) return data;
+    return {
+        ...data,
+        orders: (data.orders || []).map((order: Order) => ({
+            ...order,
+            customerName: cleanCustomerName(order.customerName)
+        }))
+    };
+};
 
 // --- Cloudflare D1 Verification ---
 export const verifyCloudflareD1Connection = async (): Promise<{
@@ -285,7 +299,7 @@ export const getLocal = async (key: string): Promise<any> => {
                     customers: customers || [],
                     quotations: quotations || []
                 };
-                return fullData;
+                return normalizeStoreDataCustomerNames(fullData);
             }
         } catch (e) {
             console.warn(`Error reading store ${key} from IndexedDB:`, e);
@@ -538,7 +552,7 @@ export const getStoreData = async (storeId: string, forceRemote: boolean = false
                     merchantRequests: merchantRequests || []
                 } as any;
                 await saveLocal(storeId, fullData);
-                return fullData;
+                return normalizeStoreDataCustomerNames(fullData);
             }
         } catch (e) {
             console.warn('[HOSTINGER-FETCH] Failed, falling back to Cloudflare D1:', e);
@@ -615,17 +629,17 @@ export const getStoreData = async (storeId: string, forceRemote: boolean = false
                 (fullData.settings?.products?.length || 0) > 0 ||
                 (fullData.settings?.suppliers?.length || 0) > 0;
             if (!hasCloudData && !forceRemote && local && ((local.orders?.length || 0) > 0 || (local.settings?.products?.length || 0) > 0)) {
-                return local;
+                return normalizeStoreDataCustomerNames(local);
             }
 
             await saveLocal(storeId, fullData);
-            return fullData;
+            return normalizeStoreDataCustomerNames(fullData);
         }
     } catch {
         // Silent fallback to local IndexedDB cache on transient network interruption
     }
 
-    return local;
+    return normalizeStoreDataCustomerNames(local);
 };
 
 export const saveStoreData = async (store: Store, data: StoreData): Promise<{ success: boolean; version?: number; error?: string }> => {
