@@ -8586,18 +8586,31 @@ Rules:
         orderAny.bostaDistrictName ?? orderAny.bosta_district_name ?? savedDropOffAddress.districtName,
         ''
       ).trim();
+      const savedCityId = safeAddressString(
+        orderAny.bostaCityId ?? orderAny.bosta_city_id ?? savedDropOffAddress.cityId,
+        ''
+      ).trim();
 
       // Find the specific district / area name distinct from governorate
       let specificArea = "";
-      if (rawCity && rawCity !== rawGov) {
+      const storedCityName = savedCityId.toLowerCase() === "kafr_el_sheikh" ? "Kafr Alsheikh" : "";
+      const canonicalStoredCity = storedCityName || normalizeBostaCity(rawGov || rawCity || rawShippingArea || "Cairo");
+      if (rawCity && normalizeBostaCity(rawCity) !== canonicalStoredCity) {
         specificArea = rawCity;
-      } else if (rawShippingArea && rawShippingArea !== rawGov) {
+      } else if (rawShippingArea && normalizeBostaCity(rawShippingArea) !== canonicalStoredCity) {
         specificArea = rawShippingArea;
       } else {
         specificArea = rawCity || rawShippingArea || "";
       }
 
-      const city = normalizeBostaCity(rawGov || (rawShippingArea && !rawCity ? rawShippingArea : rawCity) || 'Cairo');
+      // Bosta expects the governorate in city/cityId and the local town (for
+      // example بلطيم) as the district/zone. Older orders can store the town
+      // in `city` while retaining the governorate in `bostaCityId`.
+      const city = storedCityName || normalizeBostaCity(
+        rawShippingArea && normalizeBostaCity(rawShippingArea) !== rawShippingArea
+          ? rawShippingArea
+          : rawGov || rawCity || 'Cairo'
+      );
 
       // Ensure firstLine has the district prefix and is at least 5 characters as required by Bosta
       let customerAddressLine = (order.customerAddress || order.address || '').trim();
@@ -8616,8 +8629,8 @@ Rules:
       const bostaLocationInfo = await resolveBostaDistrictInfo(city, specificArea || savedDistrictName, customerAddressLine);
       const resolvedCityId = isValidBostaReferenceId(bostaLocationInfo.cityId)
         ? bostaLocationInfo.cityId
-        : (isValidBostaReferenceId(orderAny.bostaCityId || orderAny.bosta_city_id || savedDropOffAddress.cityId)
-          ? (orderAny.bostaCityId || orderAny.bosta_city_id || savedDropOffAddress.cityId)
+        : (isValidBostaReferenceId(savedCityId)
+          ? savedCityId
           : "FceDyHXwpSYYF9zGW");
       const resolvedDistrictId = isValidBostaReferenceId(bostaLocationInfo.districtId)
         ? bostaLocationInfo.districtId
