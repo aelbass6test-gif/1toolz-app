@@ -470,7 +470,9 @@ export function buildConfirmItOrderPayload(
   const fullName = String(order.customerName || 'عميل').trim();
   const nameParts = fullName.split(/\s+/).filter(Boolean);
   const firstName = nameParts[0] || 'عميل';
-  const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '-';
+  // Do not invent a hyphen for customers who provided a single-word name.
+  // Confirm It receives an empty last_name instead of displaying "Name -".
+  const lastName = nameParts.length > 1 ? nameParts.slice(1).join(' ') : '';
 
   const address1 =
     String(order.customerAddress || '').trim() ||
