@@ -14,6 +14,7 @@ import confetti from 'canvas-confetti';
 import ApiKeysManager from './ApiKeysManager';
 import WebhooksManager from './WebhooksManager';
 import { isConfirmItEnabled, resolveConfirmItTarget } from '../utils/confirmit';
+import { getCfAuthToken } from '../services/cloudflareClient';
 
 const CONFIRMIT_LOGO_SVG =
   'data:image/svg+xml;utf8,' +
@@ -23,6 +24,10 @@ const CONFIRMIT_LOGO_SVG =
 
 const getCloudflareWhatsappWebhookUrl = () =>
   typeof window !== 'undefined' ? `${window.location.origin}/api/webhook/whatsapp` : '/api/webhook/whatsapp';
+const getConfirmItAuthHeaders = () => {
+  const token = getCfAuthToken();
+  return token ? { Authorization: `Bearer ${token}` } : {};
+};
 
 interface AppsPageProps {
   storeId: string;
@@ -854,7 +859,7 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
         if (appId === 'confirmit') {
             const response = await fetch('/api/v1/confirmit/sync-statuses', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: { 'Content-Type': 'application/json', ...getConfirmItAuthHeaders() },
                 body: JSON.stringify({ storeId })
             });
             const data = await response.json().catch(() => ({}));
@@ -1088,7 +1093,7 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onUpdat
         }
         const res = await fetch('/api/v1/confirmit/test', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: { 'Content-Type': 'application/json', ...getConfirmItAuthHeaders() },
           body: JSON.stringify({
             storeId,
             targetKeyOrUrl: targetInput,

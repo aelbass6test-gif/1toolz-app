@@ -3,6 +3,7 @@ import { handleAuthRequest, verifyBearerToken } from "./auth";
 import { handleDbRequest } from "./dbApi";
 import { handleNativeWhatsAppWebhook } from "./whatsappWebhook";
 import { handleOmnichannelAutoApi, handleOmnichannelMetaWebhook, runOmnichannelCron } from "./omnichannelAuto";
+import { handleConfirmIt } from "./confirmit";
 import type { D1LikeDatabase } from "./d1Types";
 
 type Fetcher = {
@@ -717,13 +718,14 @@ export default {
       }
 
       // Confirm It routes are implemented by the application backend. Keep
-      // them on the same public app origin so dashboard tests, order
-      // dispatch, status sync, and inbound callbacks reach server.ts.
+      // them on the same public app origin and execute them against D1. This
+      // intentionally avoids sending Confirm It requests to the carrier API.
       if (
         url.pathname.startsWith("/api/v1/confirmit/") ||
         url.pathname === "/api/v1/webhooks/confirmit"
       ) {
-        return await proxyBackendRequest(request, env);
+        if (!db) return json(request, env, { success: false, error: "قاعدة بيانات Cloudflare D1 غير مهيأة" }, 503);
+        return await handleConfirmIt(request, env, db);
       }
 
       // Unknown API routes stay protected behind the API gateway and return
