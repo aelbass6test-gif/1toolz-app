@@ -206,6 +206,61 @@ const PAYMENT_STATUSES: PaymentStatus[] = [
 const getCustomerDisplayName = (name?: string | null): string =>
   String(name || "").replace(/\s*[-–—]+\s*$/u, "").trim();
 
+const getConfirmItStatusMeta = (order: Order): {
+  key: 'pending' | 'confirmed' | 'cancelled' | 'help' | 'failed' | 'unsent';
+  label: string;
+  className: string;
+  title: string;
+} => {
+  const sync = order.confirmItSync;
+  if (sync?.helpRequested) {
+    return {
+      key: 'help',
+      label: 'يحتاج مساعدة',
+      className: 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700',
+      title: 'العميل طلب المساعدة عبر Confirm It',
+    };
+  }
+  if (sync?.remoteStatus === 'confirmed') {
+    return {
+      key: 'confirmed',
+      label: 'تم التأكيد',
+      className: 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700',
+      title: 'تم تأكيد الطلب عبر Confirm It',
+    };
+  }
+  if (sync?.remoteStatus === 'cancelled') {
+    return {
+      key: 'cancelled',
+      label: 'تم الإلغاء',
+      className: 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-700',
+      title: 'تم إلغاء الطلب عبر Confirm It',
+    };
+  }
+  if (sync?.status === 'failed' || sync?.remoteStatus === 'unreachable') {
+    return {
+      key: 'failed',
+      label: 'تعذر الوصول',
+      className: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800',
+      title: sync.error || 'تعذر إرسال أو مزامنة حالة الطلب مع Confirm It',
+    };
+  }
+  if (sync?.status === 'sent' || sync?.status === 'already_exists' || sync?.remoteStatus === 'pending') {
+    return {
+      key: 'pending',
+      label: 'بانتظار التأكيد',
+      className: 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-700',
+      title: 'تم إرسال الطلب إلى Confirm It وبانتظار رد العميل',
+    };
+  }
+  return {
+    key: 'unsent',
+    label: 'لم يُرسل للتأكيد',
+    className: 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+    title: 'لم يتم إرسال الطلب إلى Confirm It بعد',
+  };
+};
+
 interface OrdersListProps {
   orders: Order[];
   setOrders: React.Dispatch<React.SetStateAction<Order[]>>;
@@ -9703,15 +9758,25 @@ const OrderRow = ({
                     <ShipmentTypeBadge type={order.shipmentType} />
                   )}
                 <PosSourceBadge order={order} />
-                {order.confirmItSync?.helpRequested && (
-                  <div
-                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black bg-amber-100 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-700 whitespace-nowrap"
-                    title="طلب العميل التواصل مع الدعم عبر رسالة Confirm It على واتساب"
-                  >
-                    <AlertTriangle size={10} className="text-amber-600 dark:text-amber-400" />
-                    <span>طلب مساعدة (Confirm It)</span>
-                  </div>
-                )}
+                {isConfirmItEnabled(settings) && (() => {
+                  const confirmStatus = getConfirmItStatusMeta(order);
+                  const StatusIcon = confirmStatus.key === 'confirmed'
+                    ? CheckCircle2
+                    : confirmStatus.key === 'cancelled'
+                    ? XCircle
+                    : confirmStatus.key === 'help' || confirmStatus.key === 'failed'
+                    ? AlertTriangle
+                    : Clock;
+                  return (
+                    <div
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black border whitespace-nowrap ${confirmStatus.className}`}
+                      title={confirmStatus.title}
+                    >
+                      <StatusIcon size={10} />
+                      <span>Confirm It: {confirmStatus.label}</span>
+                    </div>
+                  );
+                })()}
                 <div
                   className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-lg text-[10px] font-black bg-amber-50 dark:bg-amber-950/60 text-amber-900 dark:text-amber-200 border border-amber-200/80 dark:border-amber-800/60 shadow-2xs whitespace-nowrap cursor-pointer hover:bg-amber-100 dark:hover:bg-amber-900/80 transition-colors"
                   title="العلامة التجارية / اسم المتجر"
