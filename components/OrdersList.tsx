@@ -85,7 +85,7 @@ import {
   Store as StoreIcon,
 } from "lucide-react";
 import { deleteStoreItem, deleteStoreItems } from "../services/databaseService";
-import { cfFetch } from "../services/cloudflareClient";
+import { cfFetch, getCfAuthToken } from "../services/cloudflareClient";
 import {
   Order,
   Settings,
@@ -839,9 +839,17 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     }
     setConfirmItLoadingId(order.id);
     try {
+      const cfAuthToken = getCfAuthToken();
+      if (!cfAuthToken) {
+        inAppToast("جلسة الدخول غير موجودة أو انتهت. يرجى تسجيل الدخول من جديد.", "error");
+        return;
+      }
       const res = await fetch("/api/v1/confirmit/send-order", {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfAuthToken}`,
+        },
         body: JSON.stringify({
           storeId: activeStore.id,
           order,
