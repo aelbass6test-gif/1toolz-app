@@ -206,58 +206,111 @@ const PAYMENT_STATUSES: PaymentStatus[] = [
 const getCustomerDisplayName = (name?: string | null): string =>
   String(name || "").replace(/\s*[-–—]+\s*$/u, "").trim();
 
-const getConfirmItStatusMeta = (order: Order): {
+const getConfirmationProvider = (settings: Settings): 'Confirm It' | 'Akked' | 'WhatsApp API' | null => {
+  if (isConfirmItEnabled(settings)) return 'Confirm It';
+
+  const connectedPlatforms = settings.connectedPlatforms || [];
+  const platformConfigs = (settings as any).platformConfigs || {};
+  const akkedLinked = Boolean(
+    settings.akkedIntegration?.isActive && settings.akkedIntegration?.apiKey
+  ) || Boolean(
+    connectedPlatforms.includes('akked') &&
+    (platformConfigs.akked?.apiKey || platformConfigs.akked?.isActive !== false)
+  ) || Boolean(
+    (settings.storeWebhooks || []).some((webhook: any) =>
+      webhook?.isActive !== false && String(webhook?.url || '').toLowerCase().includes('akked')
+    )
+  );
+  if (akkedLinked) return 'Akked';
+
+  const whatsappLinked = Boolean(
+    settings.whatsappConfig?.isActive ||
+    settings.whatsappConfig?.accessToken ||
+    settings.whatsappConfig?.token ||
+    settings.whatsappConfig?.isConnected ||
+    settings.whatsappConfig?.phoneNumberId
+  );
+  if (whatsappLinked) return 'WhatsApp API';
+  return null;
+};
+
+const getConfirmationStatusMeta = (order: Order, settings: Settings): {
   key: 'pending' | 'confirmed' | 'cancelled' | 'help' | 'failed' | 'unsent';
+  provider: 'Confirm It' | 'Akked' | 'WhatsApp API';
   label: string;
   className: string;
   title: string;
 } => {
+  const provider = getConfirmationProvider(settings) || 'Confirm It';
   const sync = order.confirmItSync;
-  if (sync?.helpRequested) {
+  const orderAny = order as any;
+  const confirmedVia = String(orderAny.confirmedVia || '').toLowerCase();
+  const cancelledVia = String(orderAny.cancelledVia || '').toLowerCase();
+  const providerKey = provider.toLowerCase();
+  const whatsappLogs = Array.isArray(orderAny.whatsappLogs)
+    ? orderAny.whatsappLogs
+    : Array.isArray(orderAny.whatsapp_logs)
+    ? orderAny.whatsapp_logs
+    : [];
+  const lastWhatsAppLog = whatsappLogs[whatsappLogs.length - 1];
+
+  if (provider === 'Confirm It' && sync?.helpRequested) {
     return {
       key: 'help',
+      provider,
       label: 'يحتاج مساعدة',
       className: 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700',
       title: 'العميل طلب المساعدة عبر Confirm It',
     };
   }
-  if (sync?.remoteStatus === 'confirmed') {
+  if (confirmedVia.includes(providerKey) || (provider === 'Confirm It' && sync?.remoteStatus === 'confirmed') || order.status === 'مؤكد') {
     return {
       key: 'confirmed',
+      provider,
       label: 'تم التأكيد',
       className: 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700',
-      title: 'تم تأكيد الطلب عبر Confirm It',
+      title: `تم تأكيد الطلب عبر ${provider}`,
     };
   }
-  if (sync?.remoteStatus === 'cancelled') {
+  if (cancelledVia.includes(providerKey) || (provider === 'Confirm It' && sync?.remoteStatus === 'cancelled') || order.status === 'ملغي') {
     return {
       key: 'cancelled',
+      provider,
       label: 'تم الإلغاء',
       className: 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-700',
-      title: 'تم إلغاء الطلب عبر Confirm It',
+      title: `تم إلغاء الطلب عبر ${provider}`,
     };
   }
-  if (sync?.status === 'failed' || sync?.remoteStatus === 'unreachable') {
+  if (
+    (provider === 'Confirm It' && (sync?.status === 'failed' || sync?.remoteStatus === 'unreachable')) ||
+    (provider === 'WhatsApp API' && lastWhatsAppLog?.status === 'failed')
+  ) {
     return {
       key: 'failed',
+      provider,
       label: 'تعذر الوصول',
       className: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800',
-      title: sync.error || 'تعذر إرسال أو مزامنة حالة الطلب مع Confirm It',
+      title: sync?.error || `تعذر إرسال أو مزامنة حالة الطلب مع ${provider}`,
     };
   }
-  if (sync?.status === 'sent' || sync?.status === 'already_exists' || sync?.remoteStatus === 'pending') {
+  if (
+    (provider === 'Confirm It' && (sync?.status === 'sent' || sync?.status === 'already_exists' || sync?.remoteStatus === 'pending')) ||
+    (provider === 'WhatsApp API' && lastWhatsAppLog?.status === 'sent')
+  ) {
     return {
       key: 'pending',
+      provider,
       label: 'بانتظار التأكيد',
       className: 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-700',
-      title: 'تم إرسال الطلب إلى Confirm It وبانتظار رد العميل',
+      title: `تم إرسال الطلب إلى ${provider} وبانتظار رد العميل`,
     };
   }
   return {
     key: 'unsent',
+    provider,
     label: 'لم يُرسل للتأكيد',
     className: 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
-    title: 'لم يتم إرسال الطلب إلى Confirm It بعد',
+    title: `لم يتم إرسال الطلب إلى ${provider} بعد`,
   };
 };
 
@@ -7987,7 +8040,7 @@ const OrderCard = ({
               اتصال
             </p>
             <div className="flex items-center gap-2 justify-end">
-              {!isConfirmItEnabled(settings) && (
+              {getConfirmationProvider(settings) === 'WhatsApp API' && (
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -9758,8 +9811,8 @@ const OrderRow = ({
                     <ShipmentTypeBadge type={order.shipmentType} />
                   )}
                 <PosSourceBadge order={order} />
-                {isConfirmItEnabled(settings) && (() => {
-                  const confirmStatus = getConfirmItStatusMeta(order);
+                {getConfirmationProvider(settings) && (() => {
+                  const confirmStatus = getConfirmationStatusMeta(order, settings);
                   const StatusIcon = confirmStatus.key === 'confirmed'
                     ? CheckCircle2
                     : confirmStatus.key === 'cancelled'
@@ -9773,7 +9826,7 @@ const OrderRow = ({
                       title={confirmStatus.title}
                     >
                       <StatusIcon size={10} />
-                      <span>Confirm It: {confirmStatus.label}</span>
+                      <span>{confirmStatus.provider}: {confirmStatus.label}</span>
                     </div>
                   );
                 })()}
@@ -9877,7 +9930,7 @@ const OrderRow = ({
                 <div className="flex items-center justify-end gap-3 mt-1.5 flex-wrap">
                   {/* Hover Quick Actions */}
                   <div className="flex items-center gap-1.5 transition-all duration-300">
-                    {!isConfirmItEnabled(settings) && !isConfirmed && !isCancelled && (
+                    {getConfirmationProvider(settings) === 'WhatsApp API' && !isConfirmed && !isCancelled && (
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
@@ -10622,7 +10675,7 @@ const OrderRow = ({
                     </div>
 
                     {/* SECTION 3: WHATSAPP API ACTIONS */}
-                    {!isConfirmItEnabled(settings) && Boolean(settings.whatsappConfig?.isActive || settings.whatsappConfig?.accessToken || settings.whatsappConfig?.token || settings.whatsappConfig?.isConnected || settings.whatsappConfig?.phoneNumberId) && (
+                    {getConfirmationProvider(settings) === 'WhatsApp API' && Boolean(settings.whatsappConfig?.isActive || settings.whatsappConfig?.accessToken || settings.whatsappConfig?.token || settings.whatsappConfig?.isConnected || settings.whatsappConfig?.phoneNumberId) && (
                       <div className="py-2 space-y-0.5 border-t border-slate-200 dark:border-white/5">
                         <div className="px-3 py-1.5">
                           <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400 uppercase tracking-widest block text-right">
