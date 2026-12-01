@@ -527,6 +527,12 @@ function bostaDelivery(order: any, config: any) {
   const names = String(order.customerName || "عميل").trim().split(/\s+/);
   const cod = order.paymentStatus === "مدفوع" ? 0 : Math.max(0, Number(order.totalPrice ?? ((order.productPrice || 0) + (order.shippingFee || 0))) - Number(order.advancePayment || 0));
   const items = Array.isArray(order.items) ? order.items : [];
+  const savedDropOffAddress = order.dropOffAddress || order.drop_off_address || {};
+  const city = order.city || order.city_name || order.governorate || order.governorate_name || savedDropOffAddress.city || "Cairo";
+  const cityId = order.bostaCityId || order.bosta_city_id || savedDropOffAddress.cityId;
+  const districtId = order.bostaDistrictId || order.bosta_district_id || savedDropOffAddress.districtId;
+  const districtName = order.bostaDistrictName || order.bosta_district_name || order.districtName || order.district_name || order.shippingArea || order.shipping_area || savedDropOffAddress.districtName || city;
+  const firstLine = order.customerAddress || order.address || order.shippingAddress || savedDropOffAddress.firstLine || "عنوان العميل";
   return { 
     type: 10, 
     specs: { 
@@ -537,10 +543,12 @@ function bostaDelivery(order: any, config: any) {
       packageType: "Parcel" 
     }, 
     dropOffAddress: { 
-      firstLine: order.shippingAddress || "عنوان العميل", 
-      city: order.city || order.governorate || "Cairo", 
-      districtId: order.bostaDistrictId, 
-      zoneId: order.bostaZoneId, 
+      firstLine,
+      city,
+      ...(cityId ? { cityId } : {}),
+      ...(districtId ? { districtId } : {}),
+      ...(districtName ? { districtName } : {}),
+      zoneId: order.bostaZoneId || order.bosta_zone_id || savedDropOffAddress.zoneId,
       buildingNumber: order.buildingNumber, 
       floor: order.floor, 
       apartment: order.apartment, 
