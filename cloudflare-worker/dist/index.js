@@ -375,9 +375,9 @@ async function trySendWithProvider(env, provider, email, userName, code) {
   const html = `<div dir="rtl" style="font-family:Arial,sans-serif;max-width:560px;margin:auto;padding:24px;color:#172033"><h2>\u0631\u0645\u0632 \u0627\u0644\u062A\u062D\u0642\u0642 \u0644\u062A\u0633\u062C\u064A\u0644 \u0627\u0644\u062F\u062E\u0648\u0644</h2><p>\u0645\u0631\u062D\u0628\u064B\u0627 ${escapeHtml(userName)}\u060C</p><p>\u0631\u0645\u0632 \u0627\u0644\u062A\u062D\u0642\u0642 \u0627\u0644\u062E\u0627\u0635 \u0628\u0643:</p><div style="font-size:32px;font-weight:700;letter-spacing:8px;padding:16px 0;color:#0f9f83">${code}</div><p>\u064A\u0646\u062A\u0647\u064A \u0647\u0630\u0627 \u0627\u0644\u0631\u0645\u0632 \u062E\u0644\u0627\u0644 5 \u062F\u0642\u0627\u0626\u0642. \u0644\u0627 \u062A\u0634\u0627\u0631\u0643\u0647 \u0645\u0639 \u0623\u064A \u0634\u062E\u0635.</p></div>`;
   const text = `\u0631\u0645\u0632 \u0627\u0644\u062A\u062D\u0642\u0642 \u0627\u0644\u062E\u0627\u0635 \u0628\u0643: ${code}. \u064A\u0646\u062A\u0647\u064A \u062E\u0644\u0627\u0644 5 \u062F\u0642\u0627\u0626\u0642. \u0644\u0627 \u062A\u0634\u0627\u0631\u0643\u0647 \u0645\u0639 \u0623\u064A \u0634\u062E\u0635.`;
   try {
-    let response;
+    let response2;
     if (provider === "resend") {
-      response = await fetch("https://api.resend.com/emails", {
+      response2 = await fetch("https://api.resend.com/emails", {
         method: "POST",
         headers: {
           Authorization: `Bearer ${env.RESEND_API_KEY}`,
@@ -393,7 +393,7 @@ async function trySendWithProvider(env, provider, email, userName, code) {
         signal: AbortSignal.timeout(8e3)
       });
     } else {
-      response = await fetch("https://api.brevo.com/v3/smtp/email", {
+      response2 = await fetch("https://api.brevo.com/v3/smtp/email", {
         method: "POST",
         headers: {
           "api-key": env.BREVO_API_KEY,
@@ -410,10 +410,10 @@ async function trySendWithProvider(env, provider, email, userName, code) {
         signal: AbortSignal.timeout(8e3)
       });
     }
-    if (response.ok) return { accepted: true };
-    const payload = await response.json().catch(() => ({}));
+    if (response2.ok) return { accepted: true };
+    const payload = await response2.json().catch(() => ({}));
     const errorType = provider === "resend" ? safeText(payload?.name || payload?.type || payload?.code, "", 80) : safeText(payload?.code || payload?.message, "", 80);
-    return { accepted: false, status: response.status, headers: response.headers, errorType };
+    return { accepted: false, status: response2.status, headers: response2.headers, errorType };
   } catch (error) {
     const name = error instanceof Error ? error.name : "unknown";
     console.warn(`[OTP] ${provider} request failed (${name}).`);
@@ -5271,6 +5271,889 @@ async function handleNativeWhatsAppWebhook(request, env, db, json2) {
   return json2(request, env, { success: true, processed: true, provider: "cloudflare-d1" });
 }
 
+// utils/confirmit.ts
+function normalizeConfirmItStatus(value) {
+  const status = String(value ?? "").normalize("NFKC").toLowerCase().replace(/[أإآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/[\u064B-\u065F]/g, "").replace(/[ـ]/g, "").replace(/[_-]+/g, " ").replace(/\s+/g, " ").trim();
+  if (!status) return "";
+  if (/\b(?:not\s+(?:yet\s+)?confirmed|unconfirmed|pending|awaiting|no\s+confirmation|confirmation\s+pending)\b/.test(status) || /بانتظار|قيد الانتظار|معلق|غير مؤكد|لم.{0,12}(?:تاكيد|اكد|يؤكد|مؤكد)|لا.{0,12}(?:تاكيد|اكد|يؤكد|مؤكد)/.test(status)) return "pending";
+  if (/unreachable|no[\s_-]?answer|لم يرد|لا يرد|تعذر الوصول/.test(status)) return "unreachable";
+  if (/cancel|ملغ|الغاء|ألغ/.test(status)) return "cancelled";
+  if (/confirm|مؤكد|تاكيد|اكد/.test(status)) return "confirmed";
+  return status;
+}
+var CONFIRMIT_TERMINAL_ORDER_STATUSES = /* @__PURE__ */ new Set(["\u0645\u0644\u063A\u064A", "\u0645\u0624\u0631\u0634\u0641"]);
+function isConfirmItTerminalOrderStatus(status) {
+  return CONFIRMIT_TERMINAL_ORDER_STATUSES.has(String(status || ""));
+}
+var PROVINCE_LOOKUP = /* @__PURE__ */ new Map();
+var registerProvinceAliases = (canonical, aliases) => {
+  const norm = (v) => v.toLowerCase().replace(/[أإآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A").replace(/[\u064B-\u065F]/g, "").replace(/[^\p{L}\p{N}\s-]/gu, " ").replace(/\s+/g, " ").trim();
+  PROVINCE_LOOKUP.set(norm(canonical), canonical);
+  for (const alias of aliases) {
+    PROVINCE_LOOKUP.set(norm(alias), canonical);
+  }
+};
+registerProvinceAliases("Cairo", [
+  "cairo",
+  "eg-c",
+  "\u0627\u0644\u0642\u0627\u0647\u0631\u0647",
+  "\u0627\u0644\u0642\u0627\u0647\u0631\u0629",
+  "\u0642\u0627\u0647\u0631\u0647",
+  "\u0645\u062F\u064A\u0646\u0629 \u0646\u0635\u0631",
+  "nasr city",
+  "\u0627\u0644\u0645\u0639\u0627\u062F\u064A",
+  "maadi",
+  "\u0645\u0635\u0631 \u0627\u0644\u062C\u062F\u064A\u062F\u0647",
+  "heliopolis",
+  "\u0627\u0644\u062A\u062C\u0645\u0639",
+  "\u0627\u0644\u0642\u0627\u0647\u0631\u0647 \u0627\u0644\u062C\u062F\u064A\u062F\u0647",
+  "new cairo",
+  "\u062D\u0644\u0648\u0627\u0646",
+  "helwan",
+  "\u0634\u0628\u0631\u0627",
+  "\u0627\u0644\u0631\u062D\u0627\u0628",
+  "\u0645\u062F\u064A\u0646\u062A\u064A",
+  "\u0627\u0644\u0634\u0631\u0648\u0642",
+  "\u0628\u062F\u0631",
+  "\u0627\u0644\u0639\u0628\u0648\u0631 \u0627\u0644\u062C\u062F\u064A\u062F\u0647",
+  "\u0627\u0644\u0632\u0645\u0627\u0644\u0643",
+  "\u0627\u0644\u0645\u0642\u0637\u0645"
+]);
+registerProvinceAliases("Giza", [
+  "giza",
+  "eg-gz",
+  "\u0627\u0644\u062C\u064A\u0632\u0647",
+  "\u0627\u0644\u062C\u064A\u0632\u0629",
+  "\u062C\u064A\u0632\u0647",
+  "\u0627\u0644\u0647\u0631\u0645",
+  "\u0641\u064A\u0635\u0644",
+  "\u0627\u0644\u062F\u0642\u064A",
+  "\u0627\u0644\u0645\u0647\u0646\u062F\u0633\u064A\u0646",
+  "\u0627\u0645\u0628\u0627\u0628\u0647",
+  "\u0627\u0644\u0639\u062C\u0648\u0632\u0647",
+  "\u062D\u062F\u0627\u0626\u0642 \u0627\u0644\u0627\u0647\u0631\u0627\u0645",
+  "\u0627\u0644\u0628\u062F\u0631\u0634\u064A\u0646",
+  "\u0627\u0644\u062D\u0648\u0627\u0645\u062F\u064A\u0647",
+  "\u0627\u0644\u0639\u064A\u0627\u0637"
+]);
+registerProvinceAliases("6th of October", [
+  "6th of october",
+  "6th october",
+  "6 october",
+  "october",
+  "6 \u0627\u0643\u062A\u0648\u0628\u0631",
+  "\u0627\u0644\u0633\u0627\u062F\u0633 \u0645\u0646 \u0627\u0643\u062A\u0648\u0628\u0631",
+  "\u0627\u0643\u062A\u0648\u0628\u0631",
+  "\u0627\u0644\u0634\u064A\u062E \u0632\u0627\u064A\u062F",
+  "sheikh zayed",
+  "zayed",
+  "\u062D\u062F\u0627\u0626\u0642 \u0627\u0643\u062A\u0648\u0628\u0631"
+]);
+registerProvinceAliases("Alexandria", [
+  "alexandria",
+  "alex",
+  "eg-alx",
+  "\u0627\u0644\u0627\u0633\u0643\u0646\u062F\u0631\u064A\u0647",
+  "\u0627\u0644\u0625\u0633\u0643\u0646\u062F\u0631\u064A\u0629",
+  "\u0627\u0633\u0643\u0646\u062F\u0631\u064A\u0647",
+  "\u0628\u0631\u062C \u0627\u0644\u0639\u0631\u0628",
+  "\u0627\u0644\u0639\u062C\u0645\u064A",
+  "\u0633\u0645\u0648\u062D\u0647",
+  "\u0633\u064A\u062F\u064A \u062C\u0627\u0628\u0631",
+  "\u0627\u0644\u0645\u0646\u062A\u0632\u0647"
+]);
+registerProvinceAliases("El Kalioubia", [
+  "el kalioubia",
+  "kalioubia",
+  "qalyubia",
+  "qalyoubia",
+  "kalubia",
+  "eg-kb",
+  "\u0627\u0644\u0642\u0644\u064A\u0648\u0628\u064A\u0647",
+  "\u0627\u0644\u0642\u0644\u064A\u0648\u0628\u064A\u0629",
+  "\u0642\u0644\u064A\u0648\u0628\u064A\u0647",
+  "\u0628\u0646\u0647\u0627",
+  "banha",
+  "\u0634\u0628\u0631\u0627 \u0627\u0644\u062E\u064A\u0645\u0647",
+  "\u0642\u0644\u064A\u0648\u0628",
+  "\u0627\u0644\u062E\u0627\u0646\u0643\u0647",
+  "\u0627\u0644\u0639\u0628\u0648\u0631"
+]);
+registerProvinceAliases("Dakahlia", [
+  "dakahlia",
+  "el dakahlia",
+  "eg-dk",
+  "\u0627\u0644\u062F\u0642\u0647\u0644\u064A\u0647",
+  "\u0627\u0644\u062F\u0642\u0647\u0644\u064A\u0629",
+  "\u062F\u0642\u0647\u0644\u064A\u0647",
+  "\u0627\u0644\u0645\u0646\u0635\u0648\u0631\u0647",
+  "mansoura",
+  "\u0645\u064A\u062A \u063A\u0645\u0631",
+  "\u0627\u0644\u0633\u0646\u0628\u0644\u0627\u0648\u064A\u0646",
+  "\u0637\u0644\u062E\u0627",
+  "\u062F\u0643\u0631\u0646\u0633",
+  "\u0628\u0644\u0642\u0627\u0633"
+]);
+registerProvinceAliases("Sharqia", [
+  "sharqia",
+  "sharkia",
+  "ash sharqia",
+  "el sharkia",
+  "eg-shr",
+  "\u0627\u0644\u0634\u0631\u0642\u064A\u0647",
+  "\u0627\u0644\u0634\u0631\u0642\u064A\u0629",
+  "\u0634\u0631\u0642\u064A\u0647",
+  "\u0627\u0644\u0632\u0642\u0627\u0632\u064A\u0642",
+  "zagazig",
+  "\u0627\u0644\u0639\u0627\u0634\u0631 \u0645\u0646 \u0631\u0645\u0636\u0627\u0646",
+  "10th of ramadan",
+  "\u0628\u0644\u0628\u064A\u0633",
+  "\u0645\u0646\u064A\u0627 \u0627\u0644\u0642\u0645\u062D",
+  "\u0641\u0627\u0642\u0648\u0633",
+  "\u0627\u0628\u0648 \u0643\u0628\u064A\u0631"
+]);
+registerProvinceAliases("Gharbia", [
+  "gharbia",
+  "el gharbia",
+  "gharbiya",
+  "eg-gh",
+  "\u0627\u0644\u063A\u0631\u0628\u064A\u0647",
+  "\u0627\u0644\u063A\u0631\u0628\u064A\u0629",
+  "\u063A\u0631\u0628\u064A\u0647",
+  "\u0637\u0646\u0637\u0627",
+  "tanta",
+  "\u0627\u0644\u0645\u062D\u0644\u0647 \u0627\u0644\u0643\u0628\u0631\u064A",
+  "\u0627\u0644\u0645\u062D\u0644\u0647",
+  "mahalla",
+  "\u0643\u0641\u0631 \u0627\u0644\u0632\u064A\u0627\u062A",
+  "\u0632\u0641\u062A\u064A"
+]);
+registerProvinceAliases("Monufia", [
+  "monufia",
+  "menofia",
+  "menoufia",
+  "eg-mnf",
+  "\u0627\u0644\u0645\u0646\u0648\u0641\u064A\u0647",
+  "\u0627\u0644\u0645\u0646\u0648\u0641\u064A\u0629",
+  "\u0645\u0646\u0648\u0641\u064A\u0647",
+  "\u0634\u0628\u064A\u0646 \u0627\u0644\u0643\u0648\u0645",
+  "\u0627\u0644\u0633\u0627\u062F\u0627\u062A",
+  "sadat city",
+  "\u0627\u0634\u0645\u0648\u0646",
+  "\u0645\u0646\u0648\u0641",
+  "\u0642\u0648\u064A\u0633\u0646\u0627"
+]);
+registerProvinceAliases("Behira", [
+  "behira",
+  "beheira",
+  "el behira",
+  "el beheira",
+  "eg-bh",
+  "\u0627\u0644\u0628\u062D\u064A\u0631\u0647",
+  "\u0627\u0644\u0628\u062D\u064A\u0631\u0629",
+  "\u0628\u062D\u064A\u0631\u0647",
+  "\u062F\u0645\u0646\u0647\u0648\u0631",
+  "damanhour",
+  "\u0643\u0641\u0631 \u0627\u0644\u062F\u0648\u0627\u0631",
+  "\u0627\u062F\u0643\u0648",
+  "\u0631\u0634\u064A\u062F",
+  "\u0643\u0648\u0645 \u062D\u0645\u0627\u062F\u0647",
+  "\u0627\u064A\u062A\u0627\u064A \u0627\u0644\u0628\u0627\u0631\u0648\u062F"
+]);
+registerProvinceAliases("Kafr Alsheikh", [
+  "kafr alsheikh",
+  "kafr el sheikh",
+  "kafr el-sheikh",
+  "kafr elsheikh",
+  "eg-kfs",
+  "\u0643\u0641\u0631 \u0627\u0644\u0634\u064A\u062E",
+  "\u062F\u0633\u0648\u0642",
+  "\u0641\u0648\u0647",
+  "\u0633\u064A\u062F\u064A \u0633\u0627\u0644\u0645",
+  "\u0627\u0644\u062D\u0627\u0645\u0648\u0644",
+  "\u0628\u064A\u0644\u0627",
+  "\u0628\u0644\u0637\u064A\u0645"
+]);
+registerProvinceAliases("Damietta", [
+  "damietta",
+  "domyat",
+  "eg-dt",
+  "\u062F\u0645\u064A\u0627\u0637",
+  "\u062F\u0645\u064A\u0627\u0637 \u0627\u0644\u062C\u062F\u064A\u062F\u0647",
+  "new damietta",
+  "\u0631\u0623\u0633 \u0627\u0644\u0628\u0631",
+  "\u0641\u0627\u0631\u0633\u0643\u0648\u0631"
+]);
+registerProvinceAliases("Port Said", [
+  "port said",
+  "portsaid",
+  "eg-pts",
+  "\u0628\u0648\u0631\u0633\u0639\u064A\u062F",
+  "\u0628\u0648\u0631 \u0633\u0639\u064A\u062F",
+  "\u0628\u0648\u0631\u0641\u0624\u0627\u062F"
+]);
+registerProvinceAliases("Ismailia", [
+  "ismailia",
+  "ismailiya",
+  "eg-is",
+  "\u0627\u0644\u0627\u0633\u0645\u0627\u0639\u064A\u0644\u064A\u0647",
+  "\u0627\u0644\u0625\u0633\u0645\u0627\u0639\u064A\u0644\u064A\u0629",
+  "\u0627\u0633\u0645\u0627\u0639\u064A\u0644\u064A\u0647",
+  "\u0641\u0627\u064A\u062F",
+  "\u0627\u0644\u062A\u0644 \u0627\u0644\u0643\u0628\u064A\u0631",
+  "\u0627\u0644\u0642\u0646\u0637\u0631\u0647"
+]);
+registerProvinceAliases("Suez", [
+  "suez",
+  "eg-suz",
+  "\u0627\u0644\u0633\u0648\u064A\u0633",
+  "\u0633\u0648\u064A\u0633",
+  "\u0627\u0644\u0639\u064A\u0646 \u0627\u0644\u0633\u062E\u0646\u0647",
+  "ain sokhna"
+]);
+registerProvinceAliases("North Coast", [
+  "north coast",
+  "sahel",
+  "marina",
+  "\u0627\u0644\u0633\u0627\u062D\u0644 \u0627\u0644\u0634\u0645\u0627\u0644\u064A",
+  "\u0627\u0644\u0633\u0627\u062D\u0644",
+  "\u0645\u0627\u0631\u064A\u0646\u0627",
+  "\u0627\u0644\u0639\u0644\u0645\u064A\u0646",
+  "\u0633\u064A\u062F\u064A \u0639\u0628\u062F \u0627\u0644\u0631\u062D\u0645\u0646"
+]);
+registerProvinceAliases("Matrouh", [
+  "matrouh",
+  "marsa matrouh",
+  "mersa matrouh",
+  "eg-mt",
+  "\u0645\u0637\u0631\u0648\u062D",
+  "\u0645\u0631\u0633\u064A \u0645\u0637\u0631\u0648\u062D",
+  "\u0627\u0644\u062D\u0645\u0627\u0645",
+  "\u0627\u0644\u0636\u0628\u0639\u0647",
+  "\u0633\u064A\u0648\u0647"
+]);
+registerProvinceAliases("Fayoum", [
+  "fayoum",
+  "faiyum",
+  "el fayoum",
+  "eg-fym",
+  "\u0627\u0644\u0641\u064A\u0648\u0645",
+  "\u0641\u064A\u0648\u0645",
+  "\u0633\u0646\u0648\u0631\u0633",
+  "\u0637\u0627\u0645\u064A\u0647",
+  "\u0627\u0628\u0634\u0648\u0627\u064A"
+]);
+registerProvinceAliases("Bani Suif", [
+  "bani suif",
+  "beni suef",
+  "bani suef",
+  "beni suif",
+  "eg-bns",
+  "\u0628\u0646\u064A \u0633\u0648\u064A\u0641",
+  "\u0628\u0646\u0649 \u0633\u0648\u064A\u0641",
+  "\u0627\u0644\u0648\u0627\u0633\u0637\u064A",
+  "\u0646\u0627\u0635\u0631",
+  "\u0627\u0647\u0646\u0627\u0633\u064A\u0627"
+]);
+registerProvinceAliases("Menya", [
+  "menya",
+  "minya",
+  "el minya",
+  "el menya",
+  "eg-mn",
+  "\u0627\u0644\u0645\u0646\u064A\u0627",
+  "\u0645\u0646\u064A\u0627",
+  "\u0645\u0644\u0648\u064A",
+  "\u0633\u0645\u0627\u0644\u0648\u0637",
+  "\u0628\u0646\u064A \u0645\u0632\u0627\u0631",
+  "\u0645\u063A\u0627\u063A\u0647"
+]);
+registerProvinceAliases("Assuit", [
+  "assuit",
+  "asyut",
+  "assiut",
+  "eg-ast",
+  "\u0627\u0633\u064A\u0648\u0637",
+  "\u0623\u0633\u064A\u0648\u0637",
+  "\u062F\u064A\u0631\u0648\u0637",
+  "\u0645\u0646\u0641\u0644\u0648\u0637",
+  "\u0627\u0644\u0642\u0648\u0635\u064A\u0647",
+  "\u0627\u0628\u0646\u0648\u0628"
+]);
+registerProvinceAliases("Sohag", [
+  "sohag",
+  "suhaj",
+  "eg-shg",
+  "\u0633\u0648\u0647\u0627\u062C",
+  "\u062C\u0631\u062C\u0627",
+  "\u0627\u062E\u0645\u064A\u0645",
+  "\u0637\u0647\u0637\u0627",
+  "\u0637\u0645\u0627",
+  "\u0627\u0644\u0628\u0644\u064A\u0646\u0627"
+]);
+registerProvinceAliases("Qena", [
+  "qena",
+  "qina",
+  "eg-kn",
+  "\u0642\u0646\u0627",
+  "\u0646\u062C\u0639 \u062D\u0645\u0627\u062F\u064A",
+  "\u062F\u0634\u0646\u0627",
+  "\u0642\u0648\u0635",
+  "\u0641\u0631\u0634\u0648\u0637"
+]);
+registerProvinceAliases("Luxor", [
+  "luxor",
+  "eg-lx",
+  "\u0627\u0644\u0627\u0642\u0635\u0631",
+  "\u0627\u0644\u0623\u0642\u0635\u0631",
+  "\u0627\u0642\u0635\u0631",
+  "\u0627\u0633\u0646\u0627",
+  "\u0627\u0631\u0645\u0646\u062A"
+]);
+registerProvinceAliases("Aswan", [
+  "aswan",
+  "eg-asn",
+  "\u0627\u0633\u0648\u0627\u0646",
+  "\u0623\u0633\u0648\u0627\u0646",
+  "\u0643\u0648\u0645 \u0627\u0645\u0628\u0648",
+  "\u0627\u062F\u0641\u0648",
+  "\u062F\u0631\u0627\u0648"
+]);
+registerProvinceAliases("Red Sea", [
+  "red sea",
+  "hurghada",
+  "el gouna",
+  "eg-ba",
+  "\u0627\u0644\u0628\u062D\u0631 \u0627\u0644\u0627\u062D\u0645\u0631",
+  "\u0627\u0644\u0628\u062D\u0631 \u0627\u0644\u0623\u062D\u0645\u0631",
+  "\u0627\u0644\u063A\u0631\u062F\u0642\u0647",
+  "\u0627\u0644\u062C\u0648\u0646\u0647",
+  "\u0633\u0641\u0627\u062C\u0627",
+  "\u0627\u0644\u0642\u0635\u064A\u0631",
+  "\u0645\u0631\u0633\u064A \u0639\u0644\u0645",
+  "\u0631\u0623\u0633 \u063A\u0627\u0631\u0628"
+]);
+registerProvinceAliases("New Valley", [
+  "new valley",
+  "el wadi el gedid",
+  "eg-wad",
+  "\u0627\u0644\u0648\u0627\u062F\u064A \u0627\u0644\u062C\u062F\u064A\u062F",
+  "\u0627\u0644\u0648\u0627\u062F\u0649 \u0627\u0644\u062C\u062F\u064A\u062F",
+  "\u0627\u0644\u062E\u0627\u0631\u062C\u0647",
+  "\u0627\u0644\u062F\u0627\u062E\u0644\u0647",
+  "\u0627\u0644\u0641\u0631\u0627\u0641\u0631\u0647"
+]);
+registerProvinceAliases("North Sinai", [
+  "north sinai",
+  "eg-sin",
+  "\u0634\u0645\u0627\u0644 \u0633\u064A\u0646\u0627\u0621",
+  "\u0627\u0644\u0639\u0631\u064A\u0634",
+  "arish",
+  "\u0628\u0626\u0631 \u0627\u0644\u0639\u0628\u062F",
+  "\u0631\u0641\u062D",
+  "\u0627\u0644\u0634\u064A\u062E \u0632\u0648\u064A\u062F"
+]);
+registerProvinceAliases("South Sinai", [
+  "south sinai",
+  "eg-js",
+  "\u062C\u0646\u0648\u0628 \u0633\u064A\u0646\u0627\u0621",
+  "\u0634\u0631\u0645 \u0627\u0644\u0634\u064A\u062E",
+  "sharm el sheikh",
+  "\u062F\u0647\u0628",
+  "dahab",
+  "\u0646\u0648\u064A\u0628\u0639",
+  "\u0627\u0644\u0637\u0648\u0631",
+  "\u0637\u0627\u0628\u0627"
+]);
+var normalizeForGovLookup = (raw) => String(raw || "").toLowerCase().replace(/محافظ[ةه]/g, " ").replace(/governorate/gi, " ").replace(/[أإآ]/g, "\u0627").replace(/ة/g, "\u0647").replace(/ى/g, "\u064A").replace(/[\u064B-\u065F]/g, "").replace(/[^\p{L}\p{N}\s-]/gu, " ").replace(/\s+/g, " ").trim();
+function mapGovernorateToConfirmItProvince(rawProvince, ...fallbacks) {
+  const candidates = [rawProvince, ...fallbacks].filter(
+    (v) => typeof v === "string" && v.trim().length > 0
+  );
+  for (const cand of candidates) {
+    const cleaned = normalizeForGovLookup(cand);
+    if (!cleaned) continue;
+    const exact = PROVINCE_LOOKUP.get(cleaned);
+    if (exact) return exact;
+    const sortedEntries = Array.from(PROVINCE_LOOKUP.entries()).sort(
+      (a, b) => b[0].length - a[0].length
+    );
+    for (const [alias, canonical] of sortedEntries) {
+      if (alias.length >= 3 && (cleaned === alias || cleaned.includes(alias))) {
+        return canonical;
+      }
+    }
+  }
+  return null;
+}
+function normalizeConfirmItPhone(rawPhone) {
+  if (!rawPhone) return "";
+  let phone = String(rawPhone).replace(/[٠-٩]/g, (d) => String("\u0660\u0661\u0662\u0663\u0664\u0665\u0666\u0667\u0668\u0669".indexOf(d))).replace(/[۰-۹]/g, (d) => String("\u06F0\u06F1\u06F2\u06F3\u06F4\u06F5\u06F6\u06F7\u06F8\u06F9".indexOf(d))).trim();
+  const hasPlus = phone.startsWith("+");
+  const digits = phone.replace(/\D/g, "");
+  if (!digits) return "";
+  if (digits.startsWith("00201") && digits.length >= 14) {
+    return `0${digits.slice(4)}`;
+  }
+  if (digits.startsWith("201") && digits.length === 12) {
+    return hasPlus ? `+${digits}` : `0${digits.slice(2)}`;
+  }
+  if (digits.startsWith("1") && digits.length === 10) {
+    return `0${digits}`;
+  }
+  if (digits.startsWith("01") && digits.length === 11) {
+    return digits;
+  }
+  return digits;
+}
+var CONFIRMIT_HOSTS = /* @__PURE__ */ new Set(["www.confirmit-eg.com", "confirmit-eg.com"]);
+var SAFE_STORE_KEY_REGEX = /^[a-zA-Z0-9._-]{2,120}$/;
+function resolveConfirmItTarget(rawInput) {
+  const input = String(rawInput || "").trim();
+  if (!input) {
+    return { valid: false, error: "\u064A\u0631\u062C\u0649 \u0625\u062F\u062E\u0627\u0644 \u0645\u0639\u0631\u0641 \u0627\u0644\u0645\u062A\u062C\u0631 \u0623\u0648 \u0627\u0644\u0631\u0627\u0628\u0637 \u0627\u0644\u0633\u0631\u064A \u0627\u0644\u062E\u0627\u0635 \u0628\u0640 Confirm It." };
+  }
+  if (!input.includes("/") && !input.includes(":")) {
+    if (!SAFE_STORE_KEY_REGEX.test(input)) {
+      return {
+        valid: false,
+        error: "\u0645\u0639\u0631\u0651\u0641 \u0645\u062A\u062C\u0631 Confirm It \u063A\u064A\u0631 \u0635\u0627\u0644\u062D. \u064A\u062C\u0628 \u0623\u0646 \u064A\u062D\u062A\u0648\u064A \u0639\u0644\u0649 \u062D\u0631\u0648\u0641 \u0648\u0623\u0631\u0642\u0627\u0645 \u0625\u0646\u062C\u0644\u064A\u0632\u064A\u0629 \u0623\u0648 (-) \u0623\u0648 (_) \u0641\u0642\u0637."
+      };
+    }
+    return {
+      valid: true,
+      storeKey: input,
+      url: `https://www.confirmit-eg.com/api/brands/${encodeURIComponent(input)}/orders/`,
+      maskedUrl: "https://www.confirmit-eg.com/api/brands/***/orders/"
+    };
+  }
+  try {
+    const parsed = new URL(input.startsWith("http") ? input : `https://${input}`);
+    if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return { valid: false, error: "\u0628\u0631\u0648\u062A\u0648\u0643\u0648\u0644 \u0627\u0644\u0631\u0627\u0628\u0637 \u063A\u064A\u0631 \u0645\u062F\u0639\u0648\u0645." };
+    }
+    if (!CONFIRMIT_HOSTS.has(parsed.hostname.toLowerCase())) {
+      return {
+        valid: false,
+        error: "\u064A\u064F\u0633\u0645\u062D \u0641\u0642\u0637 \u0628\u0631\u0627\u0628\u0637 Confirm It \u0627\u0644\u0631\u0633\u0645\u064A (https://www.confirmit-eg.com/api/brands/.../orders/)."
+      };
+    }
+    const match = parsed.pathname.match(/^\/api\/brands\/([a-zA-Z0-9._-]+)\/orders\/?$/i);
+    if (!match || !match[1]) {
+      return {
+        valid: false,
+        error: "\u0635\u064A\u063A\u0629 \u0627\u0644\u0631\u0627\u0628\u0637 \u063A\u064A\u0631 \u0645\u0643\u062A\u0645\u0644\u0629. \u0627\u0644\u0635\u064A\u063A\u0629 \u0627\u0644\u0635\u062D\u064A\u062D\u0629: https://www.confirmit-eg.com/api/brands/YOUR-STORE-ID/orders/"
+      };
+    }
+    const storeKey = decodeURIComponent(match[1]);
+    if (!SAFE_STORE_KEY_REGEX.test(storeKey)) {
+      return { valid: false, error: "\u0645\u0639\u0631\u0651\u0641 \u0627\u0644\u0645\u062A\u062C\u0631 \u062F\u0627\u062E\u0644 \u0627\u0644\u0631\u0627\u0628\u0637 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D." };
+    }
+    return {
+      valid: true,
+      storeKey,
+      url: `https://www.confirmit-eg.com/api/brands/${encodeURIComponent(storeKey)}/orders/`,
+      maskedUrl: "https://www.confirmit-eg.com/api/brands/***/orders/"
+    };
+  } catch {
+    return {
+      valid: false,
+      error: "\u062A\u0639\u0630\u0631 \u0642\u0631\u0627\u0621\u0629 \u0631\u0627\u0628\u0637 Confirm It \u0623\u0648 \u0645\u0639\u0631\u0651\u0641 \u0627\u0644\u0645\u062A\u062C\u0631. \u062A\u0623\u0643\u062F \u0645\u0646 \u0625\u062F\u062E\u0627\u0644\u0647 \u0628\u0635\u064A\u063A\u0629 \u0635\u062D\u064A\u062D\u0629."
+    };
+  }
+}
+function resolveConfirmItConfigFromSettings(settings) {
+  const cfg = settings?.confirmItConfig;
+  const plat = settings?.platformConfigs?.confirmit;
+  const rawTarget = cfg?.storeKey || cfg?.endpointUrl || plat?.apiKey || plat?.shopUrl || plat?.shopId || "";
+  const resolved = resolveConfirmItTarget(rawTarget);
+  return {
+    isActive: Boolean(cfg?.isActive || plat?.isActive && !cfg),
+    autoSendOnNewOrder: cfg?.autoSendOnNewOrder !== false,
+    sendOnlinePaidOrders: Boolean(cfg?.sendOnlinePaidOrders),
+    includeShippingLines: cfg?.includeShippingLines !== false,
+    resolved
+  };
+}
+function isOrderPaidOnlineForConfirmIt(order) {
+  const method = String(order.paymentMethod || "").toLowerCase();
+  const explicitlyCod = method.includes("cod") || method.includes("cash") || method.includes("\u0639\u0646\u062F \u0627\u0644\u0627\u0633\u062A\u0644\u0627\u0645") || method.includes("\u0643\u0627\u0634") || method.includes("\u0646\u0642\u062F");
+  if (explicitlyCod) return false;
+  const explicitlyOnline = method.includes("visa") || method.includes("mastercard") || method.includes("card") || method.includes("paymob") || method.includes("fawry") || method.includes("instapay") || method.includes("vodafone") || method.includes("wallet") || method.includes("moneyhash") || method.includes("online") || method.includes("\u0623\u0648\u0646\u0644\u0627\u064A\u0646") || method.includes("\u0641\u064A\u0632\u0627") || method.includes("\u0628\u0637\u0627\u0642") || method.includes("\u0645\u062D\u0641\u0638") || method.includes("\u0627\u0646\u0633\u062A\u0627") || method.includes("\u0625\u0646\u0633\u062A\u0627") || method.includes("\u0641\u0648\u062F\u0627\u0641\u0648\u0646") || method.includes("\u0641\u0648\u0631\u064A");
+  if (explicitlyOnline) return true;
+  if (order.paymentStatus === "\u0645\u062F\u0641\u0648\u0639" && !explicitlyCod && Boolean(method.trim())) {
+    return true;
+  }
+  return false;
+}
+function buildConfirmItOrderPayload(order, options) {
+  const rawOrderNumber = String(order.orderNumber || order.id || "").replace(/^#/, "").trim();
+  if (!rawOrderNumber) {
+    return { ok: false, error: "\u0631\u0642\u0645 \u0627\u0644\u0637\u0644\u0628 (order_number) \u0645\u0641\u0642\u0648\u062F." };
+  }
+  const phone = normalizeConfirmItPhone(order.customerPhone);
+  if (!phone || !/^(\+?20)?0?1[0125]\d{8}$/.test(phone)) {
+    return {
+      ok: false,
+      error: `\u0631\u0642\u0645 \u0647\u0627\u062A\u0641 \u0627\u0644\u0639\u0645\u064A\u0644 (${order.customerPhone || "\u0641\u0627\u0631\u063A"}) \u063A\u064A\u0631 \u0635\u0627\u0644\u062D \u0644\u0625\u0631\u0633\u0627\u0644 \u062A\u0623\u0643\u064A\u062F \u0645\u0635\u0631\u064A (01XXXXXXXXX).`
+    };
+  }
+  const province = mapGovernorateToConfirmItProvince(
+    order.governorate || order.shippingArea,
+    order.city,
+    order.customerCity,
+    order.customerAddress
+  );
+  if (!province) {
+    return {
+      ok: false,
+      error: `\u062A\u0639\u0630\u0631 \u0645\u0637\u0627\u0628\u0642\u0629 \u0627\u0644\u0645\u062D\u0627\u0641\u0638\u0629 "${order.governorate || order.shippingArea || "\u063A\u064A\u0631 \u0645\u062D\u062F\u062F"}" \u0645\u0639 \u0642\u0627\u0626\u0645\u0629 \u0627\u0644\u0645\u062D\u0627\u0641\u0638\u0627\u062A \u0627\u0644\u0645\u0639\u062A\u0645\u062F\u0629 \u0644\u062F\u0649 Confirm It.`
+    };
+  }
+  const isPaidOnline = isOrderPaidOnlineForConfirmIt(order);
+  const shippingFee = Math.max(0, Number(order.shippingFee) || 0);
+  const computedTotal = order.totalAmountOverride !== void 0 && order.totalAmountOverride !== null ? Number(order.totalAmountOverride) : order.totalPrice !== void 0 && order.totalPrice !== null ? Number(order.totalPrice) : (Number(order.productPrice) || 0) + shippingFee + (Number(order.tax) || 0) - (Number(order.discount) || 0);
+  const safeTotal = Math.max(0, Number.isFinite(computedTotal) ? computedTotal : 0);
+  const rawItems = Array.isArray(order.items) ? order.items : [];
+  const lineItems = rawItems.length > 0 ? rawItems.map((item) => {
+    const entry = {
+      name: String(item.name || item.productName || order.productName || "\u0645\u0646\u062A\u062C").trim(),
+      quantity: Math.max(1, Math.round(Number(item.quantity) || 1)),
+      price: Math.max(0, Number(item.price) || 0).toFixed(2)
+    };
+    if (item.sku) {
+      entry.sku = String(item.sku).trim();
+    }
+    const variantTitle = item.variantTitle || item.variantName || item.variant || "";
+    if (variantTitle) {
+      entry.variant_title = String(variantTitle).trim();
+    }
+    return entry;
+  }) : [
+    {
+      name: String(order.productName || "\u0637\u0644\u0628 \u0645\u0646 \u0627\u0644\u0645\u062A\u062C\u0631").trim(),
+      quantity: Math.max(1, Math.round(Number(order.shipmentQuantity) || 1)),
+      price: Math.max(0, Number(order.productPrice) || safeTotal).toFixed(2)
+    }
+  ];
+  const fullName = String(order.customerName || "\u0639\u0645\u064A\u0644").trim();
+  const nameParts = fullName.split(/\s+/).filter(Boolean);
+  const firstName = nameParts[0] || "\u0639\u0645\u064A\u0644";
+  const lastName = nameParts.length > 1 ? nameParts.slice(1).join(" ") : "";
+  const address1 = String(order.customerAddress || "").trim() || String(order.city || order.customerCity || "").trim() || province;
+  const address2Parts = [
+    order.buildingNumber ? `\u0639\u0645\u0627\u0631\u0629 ${order.buildingNumber}` : "",
+    order.floorNumber ? `\u062F\u0648\u0631 ${order.floorNumber}` : "",
+    order.apartmentNumber ? `\u0634\u0642\u0629 ${order.apartmentNumber}` : ""
+  ].filter(Boolean);
+  const cityArea = String(order.city || order.customerCity || "").trim();
+  const shippingAddress = {
+    first_name: firstName,
+    last_name: lastName,
+    phone,
+    address1,
+    province,
+    country: "EG"
+  };
+  if (address2Parts.length > 0) {
+    shippingAddress.address2 = address2Parts.join(" - ");
+  }
+  if (cityArea && cityArea.toLowerCase() !== province.toLowerCase()) {
+    shippingAddress.city = cityArea;
+  }
+  const customerObj = {};
+  if (order.customerEmail && String(order.customerEmail).trim()) {
+    customerObj.email = String(order.customerEmail).trim();
+  }
+  const payload = {
+    order_number: rawOrderNumber,
+    gateway: isPaidOnline ? String(order.paymentMethod || "online").trim() : "cash on delivery",
+    financial_status: isPaidOnline ? "paid" : "pending",
+    total_price: safeTotal.toFixed(2),
+    customer: customerObj,
+    line_items: lineItems,
+    shipping_address: shippingAddress
+  };
+  if (options?.includeShippingLines !== false) {
+    payload.shipping_lines = [{ price: shippingFee.toFixed(2) }];
+  }
+  return { ok: true, payload, provinceResolved: province };
+}
+
+// cloudflare-worker/src/confirmit.ts
+var SHIPPING_STATUSES = /* @__PURE__ */ new Set([
+  "\u0642\u064A\u062F_\u0627\u0644\u062A\u0646\u0641\u064A\u0630",
+  "\u062A\u0645_\u0627\u0644\u0627\u0631\u0633\u0627\u0644",
+  "\u0642\u064A\u062F_\u0627\u0644\u0634\u062D\u0646",
+  "\u062A\u0645_\u062A\u0648\u0635\u064A\u0644\u0647\u0627",
+  "\u062A\u0645_\u0627\u0644\u062A\u0648\u0635\u064A\u0644",
+  "\u062A\u0645_\u0627\u0644\u062A\u062D\u0635\u064A\u0644",
+  "\u0645\u062F\u0641\u0648\u0639\u0629",
+  "\u0645\u0631\u062A\u062C\u0639",
+  "\u0645\u0631\u062A\u062C\u0639_\u062C\u0632\u0626\u064A",
+  "\u0641\u0634\u0644_\u0627\u0644\u062A\u0648\u0635\u064A\u0644",
+  "\u0645\u0631\u062A\u062C\u0639_\u0628\u0639\u062F_\u0627\u0644\u0627\u0633\u062A\u0644\u0627\u0645",
+  "\u062A\u0645_\u0627\u0644\u0627\u0633\u062A\u0628\u062F\u0627\u0644",
+  "\u062A\u0645\u062A_\u0627\u0644\u0627\u0639\u0627\u062F\u0629_\u0644\u0634\u0631\u0643\u0629_\u0627\u0644\u0634\u062D\u0646"
+]);
+function response(request, env, body, status = 200) {
+  const origin = request.headers.get("Origin") || "";
+  const headers = new Headers({ "content-type": "application/json; charset=utf-8" });
+  if (origin === env.APP_ORIGIN || origin === "https://app.abdomedi.com") {
+    headers.set("access-control-allow-origin", origin);
+    headers.set("access-control-allow-credentials", "true");
+  } else if (!origin) headers.set("access-control-allow-origin", "*");
+  headers.set("access-control-allow-methods", "GET,POST,OPTIONS");
+  headers.set("access-control-allow-headers", "Content-Type,Authorization,X-Store-Id");
+  return new Response(JSON.stringify(body), { status, headers });
+}
+async function bodyOf(request) {
+  try {
+    return await request.json();
+  } catch {
+    return {};
+  }
+}
+async function requireStoreAccess(request, env, db, storeId) {
+  const auth = request.headers.get("authorization") || "";
+  const token = auth ? await verifyBearerToken(auth, env, db) : null;
+  if (!token) return { ok: false, status: 401, error: "\u064A\u062C\u0628 \u062A\u0633\u062C\u064A\u0644 \u0627\u0644\u062F\u062E\u0648\u0644 \u0623\u0648\u0644\u0627\u064B." };
+  if (token.isAdmin || token.userType === "admin") return { ok: true, token };
+  if (token.userType === "employee") {
+    if (token.storeId && String(token.storeId) === String(storeId)) return { ok: true, token };
+    return { ok: false, status: 403, error: "\u0644\u0627 \u062A\u0645\u0644\u0643 \u0635\u0644\u0627\u062D\u064A\u0629 \u0627\u0644\u0648\u0635\u0648\u0644 \u0625\u0644\u0649 \u0647\u0630\u0627 \u0627\u0644\u0645\u062A\u062C\u0631." };
+  }
+  try {
+    const membershipRow = await db.prepare("SELECT s.owner_phone, u.stores_json, u.owned_store_ids_json, u.data_json FROM stores_data s LEFT JOIN users u ON u.phone = ? WHERE s.id = ? LIMIT 1").bind(token.phone, storeId).first();
+    const parseArray = (value) => {
+      if (Array.isArray(value)) return value;
+      if (typeof value !== "string" || !value.trim()) return [];
+      try {
+        const parsed = JSON.parse(value);
+        return Array.isArray(parsed) ? parsed : [];
+      } catch {
+        return [];
+      }
+    };
+    const data = (() => {
+      try {
+        return membershipRow?.data_json ? JSON.parse(membershipRow.data_json) : {};
+      } catch {
+        return {};
+      }
+    })();
+    const memberships = [
+      ...parseArray(membershipRow?.owned_store_ids_json),
+      ...parseArray(membershipRow?.stores_json).flatMap((item) => typeof item === "string" ? [item] : [item?.id, item?.storeId]),
+      ...parseArray(data?.ownedStoreIds),
+      ...parseArray(data?.stores).flatMap((item) => typeof item === "string" ? [item] : [item?.id, item?.storeId])
+    ].filter(Boolean).map(String);
+    const memberByUser = memberships.includes(String(storeId));
+    const ownerPhone = String(membershipRow?.owner_phone || "").trim();
+    const memberByStoreOwner = ownerPhone && ownerPhone === String(token.phone).trim();
+    if (memberByUser || memberByStoreOwner) return { ok: true, token };
+  } catch {
+  }
+  return { ok: false, status: 403, error: "\u0639\u0636\u0648\u064A\u0629 \u0627\u0644\u0645\u062A\u062C\u0631 \u063A\u064A\u0631 \u0635\u0627\u0644\u062D\u0629 \u0644\u0647\u0630\u0627 \u0627\u0644\u062D\u0633\u0627\u0628." };
+}
+function resolveFromSettings(settings, override) {
+  return override ? resolveConfirmItTarget(override) : resolveConfirmItConfigFromSettings(settings).resolved;
+}
+async function postConfirmIt(targetUrl, payload, timeoutMs = 12e3) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const res = await fetch(targetUrl, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(payload),
+      signal: controller.signal
+    });
+    const text = await res.text();
+    let data = text;
+    try {
+      data = JSON.parse(text);
+    } catch {
+    }
+    return { res, data, raw: text };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+async function dispatch(request, env, db, input) {
+  const storeId = String(input.storeId || "").trim();
+  const order = input.order;
+  if (!storeId || !order) return { success: false, statusCode: 400, error: "storeId \u0648\u0628\u064A\u0627\u0646\u0627\u062A \u0627\u0644\u0637\u0644\u0628 \u0645\u0637\u0644\u0648\u0628\u0629" };
+  const access = await requireStoreAccess(request, env, db, storeId);
+  if (!access.ok) return { success: false, statusCode: access.status, error: access.error };
+  const store = await getStoreDataFromD1(db, storeId);
+  if (!store) return { success: false, statusCode: 404, error: "\u0627\u0644\u0645\u062A\u062C\u0631 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" };
+  const cfg = resolveConfirmItConfigFromSettings(store.settings);
+  if (!input.targetKeyOrUrl && (!cfg.isActive || !cfg.resolved.valid)) {
+    return { success: false, statusCode: 400, error: "\u062A\u0643\u0627\u0645\u0644 Confirm It \u063A\u064A\u0631 \u0645\u0641\u0639\u0644 \u0623\u0648 \u0645\u0639\u0631\u0651\u0641 \u0627\u0644\u0645\u062A\u062C\u0631 \u0627\u0644\u0633\u0631\u064A \u063A\u064A\u0631 \u0645\u0636\u0628\u0648\u0637." };
+  }
+  if (!input.manual && !input.targetKeyOrUrl && !cfg.autoSendOnNewOrder) {
+    return { success: false, skipped: true, statusCode: 200, error: "\u0627\u0644\u0625\u0631\u0633\u0627\u0644 \u0627\u0644\u062A\u0644\u0642\u0627\u0626\u064A \u0639\u0646\u062F \u0627\u0644\u0637\u0644\u0628 \u0627\u0644\u062C\u062F\u064A\u062F \u0645\u0639\u0637\u0644." };
+  }
+  if (!input.manual && !input.targetKeyOrUrl && !cfg.sendOnlinePaidOrders && isOrderPaidOnlineForConfirmIt(order)) {
+    return { success: false, skipped: true, statusCode: 200, error: "\u062A\u0645 \u062A\u062E\u0637\u064A \u0627\u0644\u0625\u0631\u0633\u0627\u0644 \u0644\u0623\u0646 \u0627\u0644\u0637\u0644\u0628 \u0645\u062F\u0641\u0648\u0639 \u0623\u0648\u0646\u0644\u0627\u064A\u0646." };
+  }
+  const target = resolveFromSettings(store.settings, input.targetKeyOrUrl);
+  if (!target.valid || !target.url) return { success: false, statusCode: 400, error: target.error || "\u0631\u0627\u0628\u0637 Confirm It \u063A\u064A\u0631 \u0635\u0627\u0644\u062D." };
+  const built = buildConfirmItOrderPayload(order, { includeShippingLines: cfg.includeShippingLines });
+  if (!built.ok || !built.payload) return { success: false, statusCode: 400, error: built.error || "\u062A\u0639\u0630\u0631 \u062A\u062C\u0647\u064A\u0632 \u0628\u064A\u0627\u0646\u0627\u062A \u0627\u0644\u0637\u0644\u0628." };
+  let lastStatus = 502;
+  let lastError = "\u062A\u0639\u0630\u0631 \u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062E\u0627\u062F\u0645 Confirm It.";
+  for (const delay of [0, 600, 1800]) {
+    if (delay) await new Promise((r) => setTimeout(r, delay));
+    try {
+      const { res, data, raw } = await postConfirmIt(target.url, built.payload);
+      lastStatus = res.status;
+      const text = typeof data === "string" ? data : JSON.stringify(data || "");
+      if (res.status === 201 || res.status === 200 && text.toLowerCase().includes("order already exists")) {
+        const alreadyExists = text.toLowerCase().includes("order already exists");
+        const sync = { status: alreadyExists ? "already_exists" : "sent", sentAt: (/* @__PURE__ */ new Date()).toISOString(), orderNumberSent: String(built.payload.order_number), statusCode: res.status };
+        if (input.persistOrderStatus !== false && order.id) {
+          const latest = await getStoreDataFromD1(db, storeId);
+          const idx = latest?.orders?.findIndex((o) => o.id === order.id);
+          if (latest && idx >= 0) {
+            latest.orders[idx] = { ...latest.orders[idx], confirmItSync: sync };
+            await saveStoreDataToD1(db, storeId, latest);
+          }
+        }
+        return { success: true, alreadyExists, statusCode: res.status, maskedUrl: target.maskedUrl, orderNumberSent: built.payload.order_number, provinceResolved: built.provinceResolved, syncRecord: sync, message: alreadyExists ? "\u0627\u0644\u0637\u0644\u0628 \u0645\u0633\u062C\u0644 \u0645\u0633\u0628\u0642\u0627\u064B \u0641\u064A Confirm It." : "\u062A\u0645 \u0625\u0631\u0633\u0627\u0644 \u0627\u0644\u0637\u0644\u0628 \u0625\u0644\u0649 Confirm It \u0628\u0646\u062C\u0627\u062D." };
+      }
+      lastError = data && typeof data === "object" && (data.error || data.message || data.detail) || raw || `\u062E\u0637\u0623 \u0645\u0646 Confirm It (${res.status})`;
+      if (res.status >= 400 && res.status < 500) break;
+    } catch (e) {
+      lastStatus = e?.name === "AbortError" ? 504 : 502;
+      lastError = e?.name === "AbortError" ? "\u0627\u0646\u062A\u0647\u062A \u0645\u0647\u0644\u0629 \u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062E\u0627\u062F\u0645 Confirm It." : e?.message || lastError;
+    }
+  }
+  return { success: false, statusCode: lastStatus, maskedUrl: target.maskedUrl, orderNumberSent: built.payload.order_number, error: String(lastError) };
+}
+async function callback(request, env) {
+  return response(request, env, {
+    success: false,
+    error: "\u0627\u0633\u062A\u0642\u0628\u0627\u0644 callback \u0627\u0644\u0648\u0627\u0631\u062F \u0645\u062A\u0648\u0642\u0641 \u0644\u0623\u0633\u0628\u0627\u0628 \u0623\u0645\u0646\u064A\u0629\u061B \u062A\u062A\u0645 \u0645\u0632\u0627\u0645\u0646\u0629 \u0627\u0644\u062D\u0627\u0644\u0627\u062A \u0645\u0646 Confirm It \u0639\u0646\u062F \u0641\u062A\u062D \u0633\u062C\u0644 \u0627\u0644\u0637\u0644\u0628\u0627\u062A."
+  }, 410);
+}
+async function syncStatuses(request, env, db, storeId) {
+  const access = await requireStoreAccess(request, env, db, storeId);
+  if (!access.ok) return response(request, env, { success: false, error: access.error }, access.status);
+  const store = await getStoreDataFromD1(db, storeId);
+  if (!store) return response(request, env, { success: false, error: "\u0627\u0644\u0645\u062A\u062C\u0631 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 404);
+  const cfg = resolveConfirmItConfigFromSettings(store.settings);
+  if (!cfg.isActive || !cfg.resolved.valid || !cfg.resolved.url) return response(request, env, { success: false, skipped: true, error: "\u062A\u0637\u0628\u064A\u0642 Confirm It \u063A\u064A\u0631 \u0645\u0641\u0639\u0644 \u0623\u0648 \u0645\u0639\u0631\u0651\u0641 \u0627\u0644\u0645\u062A\u062C\u0631 \u063A\u064A\u0631 \u0645\u0636\u0628\u0648\u0637." });
+  let remote = null;
+  try {
+    const res = await fetch(cfg.resolved.url, { headers: { Accept: "application/json" } });
+    if (!res.ok) return response(request, env, { success: false, error: `\u062A\u0639\u0630\u0631 \u0633\u062D\u0628 \u0627\u0644\u062D\u0627\u0644\u0627\u062A \u0645\u0646 Confirm It (${res.status})` }, 502);
+    remote = await res.json();
+  } catch {
+    return response(request, env, { success: false, error: "\u062A\u0639\u0630\u0631 \u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062E\u0627\u062F\u0645 Confirm It." }, 502);
+  }
+  const remoteOrders = Array.isArray(remote) ? remote : Array.isArray(remote?.results) ? remote.results : [];
+  const orders = Array.isArray(store.orders) ? [...store.orders] : [];
+  let updatedCount = 0, confirmedCount = 0, cancelledCount = 0, unreachableCount = 0;
+  for (const item of remoteOrders) {
+    const ref = String(item?.external_id || "").replace(/^#/, "").trim();
+    const idx = orders.findIndex((o) => String(o.orderNumber || "").replace(/^#/, "") === ref || String(o.id) === ref || String(o.confirmItSync?.orderNumberSent || "").replace(/^#/, "") === ref);
+    if (idx < 0) continue;
+    const current = orders[idx];
+    const remoteStatus = normalizeConfirmItStatus(item?.status);
+    if (!remoteStatus) continue;
+    const previous = current.confirmItSync || {};
+    const changed = previous.remoteStatus !== remoteStatus;
+    const help = Boolean(item?.help_requested || item?.support_requested || item?.needs_support);
+    if (!changed && Boolean(previous.helpRequested) === help) continue;
+    const updated = { ...current };
+    const preserveLocalStatus = SHIPPING_STATUSES.has(String(current.status || "")) || isConfirmItTerminalOrderStatus(current.status);
+    const logs = Array.isArray(updated.confirmationLogs) ? [...updated.confirmationLogs] : [];
+    const now = (/* @__PURE__ */ new Date()).toISOString();
+    const note = (s) => {
+      updated.notes = updated.notes ? `${updated.notes}
+${s}` : s;
+    };
+    if (remoteStatus === "confirmed" && !preserveLocalStatus && updated.status !== "\u0645\u0624\u0643\u062F") {
+      updated.status = "\u0645\u0624\u0643\u062F";
+      updated.confirmedAt = item?.responded_at || now;
+      updated.confirmedVia = "Confirm It";
+      note("[Confirm It] \u062A\u0645 \u062A\u0623\u0643\u064A\u062F \u0627\u0644\u0637\u0644\u0628 \u0622\u0644\u064A\u0627\u064B");
+      logs.push({ id: `ci_sync_${Date.now()}`, timestamp: now, action: "confirmed", performedBy: "Confirm It" });
+      confirmedCount++;
+    }
+    if (remoteStatus === "cancelled" && !preserveLocalStatus && updated.status !== "\u0645\u0644\u063A\u064A") {
+      updated.status = "\u0645\u0644\u063A\u064A";
+      updated.cancelledAt = item?.responded_at || now;
+      updated.cancelledVia = "Confirm It";
+      note("[Confirm It] \u062A\u0645 \u0625\u0644\u063A\u0627\u0621 \u0627\u0644\u0637\u0644\u0628 \u0622\u0644\u064A\u0627\u064B");
+      logs.push({ id: `ci_sync_${Date.now()}`, timestamp: now, action: "cancelled", performedBy: "Confirm It" });
+      cancelledCount++;
+    }
+    if (remoteStatus === "unreachable" && !preserveLocalStatus && ["\u062C\u0627\u0631\u064A_\u0627\u0644\u0645\u0631\u0627\u062C\u0639\u0629", "\u0645\u0624\u062C\u0644", "\u0645\u062C\u062F\u0648\u0644"].includes(String(updated.status || ""))) {
+      updated.status = "\u0641\u064A_\u0627\u0646\u062A\u0638\u0627\u0631_\u0627\u0644\u0645\u0643\u0627\u0644\u0645\u0629";
+      note("[Confirm It] \u0644\u0645 \u064A\u0631\u062F \u0627\u0644\u0639\u0645\u064A\u0644");
+      unreachableCount++;
+    }
+    if (help && !previous.helpRequested && !preserveLocalStatus) {
+      updated.status = "\u0641\u064A_\u0627\u0646\u062A\u0638\u0627\u0631_\u0627\u0644\u0645\u0643\u0627\u0644\u0645\u0629";
+      note("[Confirm It] \u0627\u0644\u0639\u0645\u064A\u0644 \u0637\u0644\u0628 \u0627\u0644\u0645\u0633\u0627\u0639\u062F\u0629");
+    }
+    updated.confirmationLogs = logs;
+    updated.confirmItSync = { ...previous, status: previous.status || "sent", orderNumberSent: previous.orderNumberSent || ref, remoteStatus, remoteUpdatedAt: item?.responded_at || now, confirmItOrderId: item?.id, helpRequested: help || Boolean(previous.helpRequested) };
+    updated.updatedAt = now;
+    orders[idx] = updated;
+    updatedCount++;
+  }
+  if (updatedCount) {
+    store.orders = orders;
+    await saveStoreDataToD1(db, storeId, store);
+  }
+  return response(request, env, { success: true, remoteCount: remoteOrders.length, updatedCount, confirmedCount, cancelledCount, unreachableCount, maskedUrl: cfg.resolved.maskedUrl });
+}
+async function handleConfirmIt(request, env, db) {
+  if (request.method === "OPTIONS") return response(request, env, null, 204);
+  const url = new URL(request.url);
+  if (url.pathname === "/api/v1/confirmit/callback" || url.pathname === "/api/v1/webhooks/confirmit") {
+    return callback(request, env);
+  }
+  const body = await bodyOf(request);
+  const storeId = String(body.storeId || url.searchParams.get("storeId") || "").trim();
+  if (!storeId) return response(request, env, { success: false, error: "storeId \u0645\u0637\u0644\u0648\u0628" }, 400);
+  if (url.pathname.endsWith("/send-order")) {
+    const result = await dispatch(request, env, db, body);
+    const resultStatus = result.statusCode || 502;
+    return response(request, env, result, result.success || result.skipped ? 200 : resultStatus >= 400 && resultStatus < 500 ? 400 : 502);
+  }
+  if (url.pathname.endsWith("/sync-statuses")) return syncStatuses(request, env, db, storeId);
+  const access = await requireStoreAccess(request, env, db, storeId);
+  if (!access.ok) return response(request, env, { success: false, error: access.error }, access.status);
+  const store = await getStoreDataFromD1(db, storeId);
+  if (!store) return response(request, env, { success: false, error: "\u0627\u0644\u0645\u062A\u062C\u0631 \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 404);
+  if (url.pathname.endsWith("/test")) {
+    const target = resolveFromSettings(store.settings, body.targetKeyOrUrl);
+    if (!target.valid || !target.url) return response(request, env, { success: false, error: target.error || "\u0631\u0627\u0628\u0637 Confirm It \u063A\u064A\u0631 \u0635\u0627\u0644\u062D" }, 400);
+    if (!body.sendTestOrder) {
+      try {
+        const res = await fetch(target.url, { headers: { Accept: "application/json" } });
+        return response(request, env, {
+          success: res.ok,
+          statusCode: res.status,
+          maskedUrl: target.maskedUrl,
+          error: res.ok ? void 0 : `\u0627\u0633\u062A\u062C\u0627\u0628 Confirm It \u0628\u062D\u0627\u0644\u0629 HTTP ${res.status}. \u0627\u0644\u0631\u0627\u0628\u0637 \u0628\u0635\u064A\u063A\u062A\u0647 \u0635\u062D\u064A\u062D\u060C \u0644\u0643\u0646 \u0627\u0644\u062E\u0627\u062F\u0645 \u0631\u0641\u0636 \u0627\u0644\u0637\u0644\u0628 \u0623\u0648 \u0644\u0645 \u064A\u062C\u062F \u0627\u0644\u0645\u0648\u0631\u062F.`
+        }, res.ok ? 200 : 400);
+      } catch {
+        return response(request, env, { success: false, statusCode: 502, error: "\u062A\u0639\u0630\u0631 \u0627\u0644\u0627\u062A\u0635\u0627\u0644 \u0628\u062E\u0627\u062F\u0645 Confirm It \u0628\u0639\u062F \u0627\u0644\u062A\u062D\u0642\u0642 \u0645\u0646 \u0635\u064A\u063A\u0629 \u0627\u0644\u0631\u0627\u0628\u0637." }, 502);
+      }
+    }
+    const testOrder = { id: `TEST-${Date.now().toString().slice(-6)}`, orderNumber: `TEST-${Date.now().toString().slice(-6)}`, customerName: "Test Order", customerPhone: body.testPhone, customerAddress: "12 El Nasr Street", city: "Nasr City", governorate: "Cairo", paymentMethod: "COD", paymentStatus: "\u0628\u0627\u0646\u062A\u0638\u0627\u0631 \u0627\u0644\u062F\u0641\u0639", productName: "Test product", productPrice: 400, shippingFee: 50, totalPrice: 450, items: [{ productId: "test", name: "Test product", quantity: 1, price: 400 }] };
+    const result = await dispatch(request, env, db, { storeId, order: testOrder, targetKeyOrUrl: body.targetKeyOrUrl, manual: true, persistOrderStatus: false });
+    return response(request, env, result, result.success ? 200 : 400);
+  }
+  return response(request, env, { success: false, error: "\u0645\u0633\u0627\u0631 Confirm It \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F" }, 404);
+}
+
 // cloudflare-worker/src/index.ts
 var jsonHeaders = { "content-type": "application/json; charset=utf-8" };
 var MAX_MEDIA_FILE_SIZE = 10 * 1024 * 1024;
@@ -5483,13 +6366,13 @@ async function proxyBackendRequest(request, env) {
   const targetUrl = new URL(publicUrl.pathname + publicUrl.search, backend);
   const headers = new Headers(request.headers);
   headers.set("host", backend.host);
-  const response = await fetch(new Request(targetUrl.toString(), {
+  const response2 = await fetch(new Request(targetUrl.toString(), {
     method: request.method,
     headers,
     body: ["GET", "HEAD"].includes(request.method) ? void 0 : request.body,
     redirect: "manual"
   }));
-  const responseHeaders = new Headers(response.headers);
+  const responseHeaders = new Headers(response2.headers);
   const location = responseHeaders.get("location");
   if (location && /(aistudio\.google\.com|accounts\.google\.com|\.run\.app)/i.test(location)) {
     return json(request, env, {
@@ -5515,30 +6398,30 @@ async function proxyBackendRequest(request, env) {
   if (setCookie) {
     responseHeaders.set("set-cookie", setCookie.replaceAll(`Domain=${backend.hostname}`, `Domain=${publicUrl.hostname}`));
   }
-  return new Response(response.body, { status: response.status, statusText: response.statusText, headers: responseHeaders });
+  return new Response(response2.body, { status: response2.status, statusText: response2.statusText, headers: responseHeaders });
 }
 async function serveAssets(request, env) {
   const reqUrl = new URL(request.url);
   const pathname = reqUrl.pathname;
   const looksLikeAsset = pathname.startsWith("/assets/") || /\.(?:m?js|cjs|css|map|json|webmanifest|ico|png|jpe?g|gif|svg|webp|avif|woff2?|ttf|otf|eot|wasm|xml|txt|pdf)$/i.test(pathname);
-  let response;
+  let response2;
   if (env.ASSETS && typeof env.ASSETS.fetch === "function") {
-    response = await env.ASSETS.fetch(request);
+    response2 = await env.ASSETS.fetch(request);
   } else {
     const appOrigin = (env.APP_ORIGIN || "https://app.abdomedi.com").replace(/\/$/, "");
     const targetUrl = `${appOrigin}${looksLikeAsset ? pathname : "/index.html"}${looksLikeAsset ? reqUrl.search : ""}`;
-    response = await fetch(targetUrl, {
+    response2 = await fetch(targetUrl, {
       method: request.method === "HEAD" ? "HEAD" : "GET",
       headers: { "accept": request.headers.get("accept") || "*/*" }
     });
   }
-  if (looksLikeAsset && response.status === 200 && response.headers.get("content-type")?.includes("text/html")) {
+  if (looksLikeAsset && response2.status === 200 && response2.headers.get("content-type")?.includes("text/html")) {
     return new Response(request.method === "HEAD" ? null : "Not Found", {
       status: 404,
       headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" }
     });
   }
-  return response;
+  return response2;
 }
 function bostaHeaders(key, content = false) {
   return { ...content ? { "content-type": "application/json" } : {}, accept: "application/json", ...key ? { Authorization: key, "x-api-key": key } : {} };
@@ -5573,9 +6456,9 @@ async function bosta(request, env) {
       `/api/v2/deliveries?dropOffAddress.phone=${encodeURIComponent(phone)}&page=1&limit=50`
     ];
     for (const candidate of candidates) {
-      const response2 = await fetch(`${base}${candidate}`, { headers: headers2 });
-      if (!response2.ok) continue;
-      const value = await response2.json().catch(() => null);
+      const response3 = await fetch(`${base}${candidate}`, { headers: headers2 });
+      if (!response3.ok) continue;
+      const value = await response3.json().catch(() => null);
       const data = value?.data || value;
       const list = Array.isArray(data) ? data : data?.list || data?.deliveries || [];
       if (Array.isArray(list) && list.length) {
@@ -5597,9 +6480,9 @@ async function bosta(request, env) {
     const endpoints = ["/api/v2/pickup-locations/business", "/api/v2/pickup-locations", "/api/v2/business-locations", "/api/v2/users/me"];
     const authValues = [key, key.replace(/^bearer\s+/i, "").trim(), `Bearer ${key.replace(/^bearer\s+/i, "").trim()}`].filter(Boolean);
     for (const endpoint of endpoints) for (const auth of authValues) {
-      const response2 = await fetch(`${base}${endpoint}`, { headers: { accept: "application/json", Authorization: auth, "x-api-key": key } });
-      if (!response2.ok) continue;
-      const value = await response2.json().catch(() => null);
+      const response3 = await fetch(`${base}${endpoint}`, { headers: { accept: "application/json", Authorization: auth, "x-api-key": key } });
+      if (!response3.ok) continue;
+      const value = await response3.json().catch(() => null);
       const locations = Array.isArray(value) ? value : value?.data?.list || value?.data?.locations || value?.data?.pickupAddress || value?.list || value?.locations || value?.pickupAddress || value?.business?.pickupAddress;
       if (Array.isArray(locations)) return json(request, env, { success: true, data: locations });
     }
@@ -5685,16 +6568,16 @@ async function bosta(request, env) {
   } else return json(request, env, { success: false, error: "\u0645\u0633\u0627\u0631 Bosta \u063A\u064A\u0631 \u0645\u062F\u0639\u0648\u0645" }, 404);
   if (path === "/api/bosta/verify") return upstream(request, env, `${base}${target}`, { method: "GET", headers: bostaHeaders(key) }, "bosta");
   const headers = bostaHeaders(key, !["GET", "HEAD"].includes(method));
-  const response = await upstream(request, env, `${base}${target}`, { method, headers, body: ["GET", "HEAD"].includes(method) ? void 0 : JSON.stringify(payload) }, "bosta");
+  const response2 = await upstream(request, env, `${base}${target}`, { method, headers, body: ["GET", "HEAD"].includes(method) ? void 0 : JSON.stringify(payload) }, "bosta");
   if (path === "/api/bosta/cities") {
-    const data = await response.clone().json().catch(() => ({}));
+    const data = await response2.clone().json().catch(() => ({}));
     return json(request, env, { success: true, list: data?.data?.list || data?.data || data?.list || [], data });
   }
   if (path === "/api/bosta/districts") {
-    const data = await response.clone().json().catch(() => ({}));
+    const data = await response2.clone().json().catch(() => ({}));
     return json(request, env, { success: true, districts: data?.data || data?.districts || [], data });
   }
-  return response;
+  return response2;
 }
 function bostaDelivery(order, config) {
   const names = String(order.customerName || "\u0639\u0645\u064A\u0644").trim().split(/\s+/);
@@ -5896,6 +6779,10 @@ var index_default = {
       }
       if (url.pathname.startsWith("/api/turbo/") || url.pathname === "/api/shipping/turbo/track") {
         return await turbo(request, env);
+      }
+      if (url.pathname.startsWith("/api/v1/confirmit/") || url.pathname === "/api/v1/webhooks/confirmit") {
+        if (!db) return json(request, env, { success: false, error: "\u0642\u0627\u0639\u062F\u0629 \u0628\u064A\u0627\u0646\u0627\u062A Cloudflare D1 \u063A\u064A\u0631 \u0645\u0647\u064A\u0623\u0629" }, 503);
+        return await handleConfirmIt(request, env, db);
       }
       if (url.pathname.startsWith("/api/")) {
         return json(request, env, { success: false, error: `\u0645\u0633\u0627\u0631 API \u063A\u064A\u0631 \u0645\u0648\u062C\u0648\u062F: ${url.pathname}` }, 404);
