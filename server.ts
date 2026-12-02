@@ -8594,21 +8594,56 @@ Rules:
         true
       );
 
-      const rawGov = (order.governorate || '').trim();
-      const rawCity = (order.city || '').trim();
-      const rawShippingArea = (order.shippingArea || '').trim();
+      // Orders can come from the form, imported platforms, or older persisted
+      // records. Accept both camelCase/snake_case and a previously saved
+      // dropOffAddress so the Bosta address cannot lose its district fields.
+      const orderAny = order as any;
+      const savedDropOffAddress = orderAny.dropOffAddress || orderAny.drop_off_address || {};
+      const rawGov = safeAddressString(
+        orderAny.governorate ?? orderAny.governorate_name ?? orderAny.province ?? savedDropOffAddress.city,
+        ''
+      ).trim();
+      const rawCity = safeAddressString(
+        orderAny.city ?? orderAny.city_name ?? savedDropOffAddress.city,
+        ''
+      ).trim();
+      const rawShippingArea = safeAddressString(
+        orderAny.shippingArea ?? orderAny.shipping_area ?? orderAny.districtName ?? orderAny.district_name ?? savedDropOffAddress.districtName,
+        ''
+      ).trim();
+      const savedDistrictId = safeAddressString(
+        orderAny.bostaDistrictId ?? orderAny.bosta_district_id ?? savedDropOffAddress.districtId,
+        ''
+      ).trim();
+      const savedDistrictName = safeAddressString(
+        orderAny.bostaDistrictName ?? orderAny.bosta_district_name ?? savedDropOffAddress.districtName,
+        ''
+      ).trim();
+      const savedCityId = safeAddressString(
+        orderAny.bostaCityId ?? orderAny.bosta_city_id ?? savedDropOffAddress.cityId,
+        ''
+      ).trim();
 
       // Find the specific district / area name distinct from governorate
       let specificArea = "";
-      if (rawCity && rawCity !== rawGov) {
+      const storedCityName = savedCityId.toLowerCase() === "kafr_el_sheikh" ? "Kafr Alsheikh" : "";
+      const canonicalStoredCity = storedCityName || normalizeBostaCity(rawGov || rawCity || rawShippingArea || "Cairo");
+      if (rawCity && normalizeBostaCity(rawCity) !== canonicalStoredCity) {
         specificArea = rawCity;
-      } else if (rawShippingArea && rawShippingArea !== rawGov) {
+      } else if (rawShippingArea && normalizeBostaCity(rawShippingArea) !== canonicalStoredCity) {
         specificArea = rawShippingArea;
       } else {
         specificArea = rawCity || rawShippingArea || "";
       }
 
-      const city = normalizeBostaCity(rawGov || (rawShippingArea && !rawCity ? rawShippingArea : rawCity) || 'Cairo');
+      // Bosta expects the governorate in city/cityId and the local town (for
+      // example بلطيم) as the district/zone. Older orders can store the town
+      // in `city` while retaining the governorate in `bostaCityId`.
+      const city = storedCityName || normalizeBostaCity(
+        rawShippingArea && normalizeBostaCity(rawShippingArea) !== rawShippingArea
+          ? rawShippingArea
+          : rawGov || rawCity || 'Cairo'
+      );
 
       // Ensure firstLine has the district prefix and is at least 5 characters as required by Bosta
       let customerAddressLine = (order.customerAddress || order.address || '').trim();
@@ -8624,21 +8659,25 @@ Rules:
       const appOrigin = c.req.header("origin") || `${reqUrl.protocol}//${reqUrl.host}`;
       const webhookEndpoint = `${appOrigin}/api/webhooks/bosta`;
 
-      const bostaLocationInfo = await resolveBostaDistrictInfo(city, specificArea, customerAddressLine);
+      const bostaLocationInfo = await resolveBostaDistrictInfo(city, specificArea || savedDistrictName, customerAddressLine);
       const resolvedCityId = isValidBostaReferenceId(bostaLocationInfo.cityId)
         ? bostaLocationInfo.cityId
-        : (isValidBostaReferenceId((order as any).bostaCityId) ? (order as any).bostaCityId : "FceDyHXwpSYYF9zGW");
+        : (isValidBostaReferenceId(savedCityId)
+          ? savedCityId
+          : "FceDyHXwpSYYF9zGW");
       const resolvedDistrictId = isValidBostaReferenceId(bostaLocationInfo.districtId)
         ? bostaLocationInfo.districtId
-        : (isValidBostaReferenceId((order as any).bostaDistrictId) ? (order as any).bostaDistrictId : "zoJP71_5Ca1");
+        : (isValidBostaReferenceId(savedDistrictId) ? savedDistrictId : undefined);
       const resolvedZoneId = isValidBostaReferenceId(bostaLocationInfo.zoneId)
         ? bostaLocationInfo.zoneId
-        : (isValidBostaReferenceId((order as any).bostaZoneId) ? (order as any).bostaZoneId : undefined);
+        : (isValidBostaReferenceId(orderAny.bostaZoneId || orderAny.bosta_zone_id || savedDropOffAddress.zoneId)
+          ? (orderAny.bostaZoneId || orderAny.bosta_zone_id || savedDropOffAddress.zoneId)
+          : undefined);
       // Bosta rejects the request at schema level when both district fields are
       // absent. Keep a meaningful district name for older orders that predate
       // the live address selector; live IDs still take precedence when found.
       const resolvedDistrictName = String(
-        bostaLocationInfo.districtName || specificArea || rawShippingArea || rawCity || city || "Cairo"
+        bostaLocationInfo.districtName || savedDistrictName || specificArea || rawShippingArea || rawCity || city || "Cairo"
       ).trim();
       if (!resolvedDistrictId && !resolvedDistrictName) {
         return c.json({
@@ -8711,6 +8750,28 @@ Rules:
         allowToOpenPackage,
         webhookUrl: webhookEndpoint
       };
+
+      // Bosta's official format requires districtId, or districtName together
+      // with cityId. Validate the final payload before making the API call so
+      // a future mapping change cannot send an invalid dropOffAddress.
+      const dropOffAddress = bostaPayload.dropOffAddress;
+      const hasDistrictId = isValidBostaReferenceId(dropOffAddress?.districtId);
+      const hasDistrictName = typeof dropOffAddress?.districtName === 'string' && dropOffAddress.districtName.trim().length > 0;
+      const hasCityId = isValidBostaReferenceId(dropOffAddress?.cityId);
+      if ((!hasDistrictId && !hasDistrictName) || (!hasDistrictId && !hasCityId)) {
+        activeShipmentCreationKeys.delete(creationKey);
+        return c.json({
+          success: false,
+          error: "عنوان العميل في بوسطة يحتاج إلى حي/منطقة صحيحة مع المدينة قبل إنشاء الشحنة.",
+          errorCode: 3003,
+          details: {
+            city: dropOffAddress?.city || null,
+            cityId: dropOffAddress?.cityId || null,
+            districtId: dropOffAddress?.districtId || null,
+            districtName: dropOffAddress?.districtName || null
+          }
+        }, 400);
+      }
 
       if (allowToOpenPackage && deliveryImageUrls.length > 0) {
         bostaPayload.deliveryImages = [{
