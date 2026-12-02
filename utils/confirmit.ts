@@ -38,6 +38,112 @@ export const CONFIRMIT_ACCEPTED_PROVINCES = [
 
 export type ConfirmItProvince = (typeof CONFIRMIT_ACCEPTED_PROVINCES)[number];
 
+export const CONFIRM_IT_AUTO_SYNC_COOLDOWN_MS = 60_000;
+const CONFIRM_IT_AUTO_SYNC_KEY_PREFIX = 'confirmit:auto-sync:last-attempt:v1:';
+const CONFIRM_IT_AUTO_SYNC_LOCK_PREFIX = 'confirmit:auto-sync:lock:v1:';
+
+export function normalizeConfirmItStatus(value: unknown): string {
+  const status = String(value ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/[\u064B-\u065F]/g, '')
+    .replace(/[ـ]/g, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+
+  if (!status) return '';
+  // Evaluate negation before the broad positive confirmation matcher below.
+  if (/\b(?:not\s+(?:yet\s+)?confirmed|unconfirmed|pending|awaiting|no\s+confirmation|confirmation\s+pending)\b/.test(status) || /بانتظار|قيد الانتظار|معلق|غير مؤكد|لم.{0,12}(?:تاكيد|اكد|يؤكد|مؤكد)|لا.{0,12}(?:تاكيد|اكد|يؤكد|مؤكد)/.test(status)) return 'pending';
+  if (/unreachable|no[\s_-]?answer|لم يرد|لا يرد|تعذر الوصول/.test(status)) return 'unreachable';
+  if (/cancel|ملغ|الغاء|ألغ/.test(status)) return 'cancelled';
+  if (/confirm|مؤكد|تاكيد|اكد/.test(status)) return 'confirmed';
+  return status;
+}
+
+const CONFIRMIT_TERMINAL_ORDER_STATUSES = new Set(["ملغي", "مؤرشف"]);
+
+export function isConfirmItTerminalOrderStatus(status: unknown): boolean {
+  return CONFIRMIT_TERMINAL_ORDER_STATUSES.has(String(status || ""));
+}
+
+export function hasPendingConfirmItOrders(orders: unknown): boolean {
+  if (!Array.isArray(orders)) return false;
+  return orders.some((order: any) => {
+    const sync = order?.confirmItSync;
+    if (!sync || !['sent', 'already_exists'].includes(String(sync.status || ''))) return false;
+    return !['confirmed', 'cancelled', 'unreachable'].includes(normalizeConfirmItStatus(sync.remoteStatus));
+  });
+}
+
+export function canAutoSyncConfirmItStatuses(storeId: string, now = Date.now()): boolean {
+  if (!storeId || typeof window === 'undefined') return false;
+  try {
+    const lastAttempt = Number(window.localStorage.getItem(`${CONFIRM_IT_AUTO_SYNC_KEY_PREFIX}${storeId}`));
+    return !Number.isFinite(lastAttempt) || lastAttempt <= 0 || now - lastAttempt >= CONFIRM_IT_AUTO_SYNC_COOLDOWN_MS;
+  } catch {
+    return true;
+  }
+}
+
+export function markConfirmItAutoSyncAttempt(storeId: string, now = Date.now()): void {
+  if (!storeId || typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(`${CONFIRM_IT_AUTO_SYNC_KEY_PREFIX}${storeId}`, String(now));
+  } catch {
+    // Storage may be disabled; keep the sync request itself available.
+  }
+}
+
+/** Run one status pull per store across tabs, using the browser's atomic lock when available. */
+export async function withConfirmItAutoSyncLock(
+  storeId: string,
+  task: () => Promise<void>,
+  options: { force?: boolean } = {},
+  now = Date.now(),
+): Promise<boolean> {
+  if (!storeId || typeof window === 'undefined') return false;
+
+  const run = async () => {
+    if (!options.force && !canAutoSyncConfirmItStatuses(storeId, now)) return false;
+    markConfirmItAutoSyncAttempt(storeId, now);
+    await task();
+    return true;
+  };
+
+  const lockManager = window.navigator?.locks;
+  if (lockManager?.request) {
+    try {
+      return await lockManager.request(
+        `${CONFIRM_IT_AUTO_SYNC_LOCK_PREFIX}${storeId}`,
+        { mode: 'exclusive', ifAvailable: true },
+        (lock) => lock ? run() : false,
+      );
+    } catch {
+      // Fall back for browsers that expose but do not implement Web Locks correctly.
+    }
+  }
+
+  try {
+    const lockKey = `${CONFIRM_IT_AUTO_SYNC_LOCK_PREFIX}${storeId}`;
+    const currentLease = Number(window.localStorage.getItem(lockKey));
+    if (Number.isFinite(currentLease) && currentLease > now) return false;
+    const leaseUntil = now + 30_000;
+    window.localStorage.setItem(lockKey, String(leaseUntil));
+    if (Number(window.localStorage.getItem(lockKey)) !== leaseUntil) return false;
+    try {
+      return await run();
+    } finally {
+      if (Number(window.localStorage.getItem(lockKey)) === leaseUntil) window.localStorage.removeItem(lockKey);
+    }
+  } catch {
+    // Keep status syncing usable if browser storage is disabled.
+    return run();
+  }
+}
+
 const PROVINCE_LOOKUP = new Map<string, ConfirmItProvince>();
 
 const registerProvinceAliases = (canonical: ConfirmItProvince, aliases: string[]) => {

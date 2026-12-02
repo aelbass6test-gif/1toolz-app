@@ -13,7 +13,7 @@ import * as XLSX from 'xlsx';
 import confetti from 'canvas-confetti';
 import ApiKeysManager from './ApiKeysManager';
 import WebhooksManager from './WebhooksManager';
-import { isConfirmItEnabled, resolveConfirmItTarget } from '../utils/confirmit';
+import { isConfirmItEnabled, resolveConfirmItTarget, markConfirmItAutoSyncAttempt } from '../utils/confirmit';
 import { getCfAuthToken } from '../services/cloudflareClient';
 
 const CONFIRMIT_LOGO_SVG =
@@ -866,6 +866,7 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
     setSyncing(appId);
     try {
         if (appId === 'confirmit') {
+            markConfirmItAutoSyncAttempt(storeId);
             const response = await fetch('/api/v1/confirmit/sync-statuses', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json', ...getConfirmItAuthHeaders() },
@@ -873,7 +874,7 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
             });
             const data = await response.json().catch(() => ({}));
             if (response.ok && data.success) {
-                if (onRefresh) onRefresh();
+                if (Number(data.updatedCount || 0) > 0 && onRefresh) await onRefresh();
                 const details = data.updatedCount > 0
                   ? `تم تحديث ${data.updatedCount} طلب (مؤكد: ${data.confirmedCount || 0}، ملغي: ${data.cancelledCount || 0}، لم يرد: ${data.unreachableCount || 0}).`
                   : `كل حالات Confirm It محدثة بالفعل (إجمالي الطلبات المقروءة: ${data.remoteCount || 0}).`;
@@ -2491,29 +2492,13 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
                        <div className={`space-y-4 pt-2 border-t border-slate-200 dark:border-slate-700 ${config.isActive === false ? 'opacity-40 grayscale pointer-events-none' : ''}`}>
                           <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400">
                              <Webhook className="w-4 h-4" />
-                             <h4 className="font-bold text-sm uppercase tracking-wider">رابط استقبال ردود التأكيد والإلغاء (Callback URL)</h4>
+                             <h4 className="font-bold text-sm uppercase tracking-wider">مزامنة حالات Confirm It</h4>
                           </div>
                           
                           <div className="space-y-2.5">
                              <p className="text-[11px] text-slate-500 mr-1 leading-relaxed">
-                               أعطِ هذا الرابط لدعم Confirm It لتحديث حالة الطلب في المتجر تلقائياً إلى <strong>«مؤكد»</strong> أو <strong>«ملغي»</strong> أو <strong>«مدفوع أونلاين»</strong> بمجرد رد العميل (مع الحفاظ على تحديثات شركة الشحن اللاحقة تلقائياً دون استبدال).
+                               تُحدَّث الحالات تلقائياً عند فتح أو تحديث سجل الطلبات، من دون مؤقّت دوري. أوقفنا استقبال callback غير الموثّق حتى لا يتمكن طرف خارجي من تغيير حالات الطلبات أو إثبات الدفع.
                              </p>
-                             <div className="flex border border-slate-200 dark:border-slate-700 rounded-xl overflow-hidden bg-slate-50 dark:bg-slate-900 group">
-                               <input 
-                                 type="text"
-                                 readOnly 
-                                 value={`${hostUrl}/api/v1/confirmit/callback?storeId=${encodeURIComponent(storeId)}`}
-                                 className="w-full px-4 py-3 text-xs font-mono bg-transparent text-left focus:outline-none"
-                                 dir="ltr"
-                               />
-                               <button 
-                                 type="button"
-                                 onClick={() => copyToClipboard(`${hostUrl}/api/v1/confirmit/callback?storeId=${encodeURIComponent(storeId)}`)}
-                                 className={`px-6 flex items-center justify-center transition-all border-r dark:border-slate-700 min-w-[80px] font-bold text-xs ${copied ? 'bg-green-500 text-white' : 'bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700'}`}
-                               >
-                                 {copied ? 'تم النسخ!' : 'نسخ الرابط'}
-                               </button>
-                             </div>
                           </div>
                        </div>
                      ) : (

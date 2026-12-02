@@ -6,7 +6,9 @@ import {
   resolveConfirmItConfigFromSettings,
   resolveConfirmItTarget,
   isOrderPaidOnlineForConfirmIt,
-  maskConfirmItTarget
+  maskConfirmItTarget,
+  isConfirmItTerminalOrderStatus,
+  normalizeConfirmItStatus
 } from "../../utils/confirmit";
 
 const SHIPPING_STATUSES = new Set([
@@ -46,26 +48,23 @@ async function requireStoreAccess(request: Request, env: any, db: D1LikeDatabase
   }
 
   try {
-    const [userRow, storeRow] = await Promise.all([
-      db.prepare("SELECT stores_json, owned_store_ids_json, data_json FROM users WHERE phone = ? LIMIT 1").bind(token.phone).first<any>(),
-      db.prepare("SELECT owner_phone FROM stores_data WHERE id = ? LIMIT 1").bind(storeId).first<any>()
-    ]);
+    const membershipRow = await db.prepare("SELECT s.owner_phone, u.stores_json, u.owned_store_ids_json, u.data_json FROM stores_data s LEFT JOIN users u ON u.phone = ? WHERE s.id = ? LIMIT 1").bind(token.phone, storeId).first<any>();
     const parseArray = (value: any): any[] => {
       if (Array.isArray(value)) return value;
       if (typeof value !== "string" || !value.trim()) return [];
       try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
     };
     const data = (() => {
-      try { return userRow?.data_json ? JSON.parse(userRow.data_json) : {}; } catch { return {}; }
+      try { return membershipRow?.data_json ? JSON.parse(membershipRow.data_json) : {}; } catch { return {}; }
     })();
     const memberships = [
-      ...parseArray(userRow?.owned_store_ids_json),
-      ...parseArray(userRow?.stores_json).flatMap((item: any) => typeof item === "string" ? [item] : [item?.id, item?.storeId]),
+      ...parseArray(membershipRow?.owned_store_ids_json),
+      ...parseArray(membershipRow?.stores_json).flatMap((item: any) => typeof item === "string" ? [item] : [item?.id, item?.storeId]),
       ...parseArray(data?.ownedStoreIds),
       ...parseArray(data?.stores).flatMap((item: any) => typeof item === "string" ? [item] : [item?.id, item?.storeId])
     ].filter(Boolean).map(String);
     const memberByUser = memberships.includes(String(storeId));
-    const ownerPhone = String(storeRow?.owner_phone || "").trim();
+    const ownerPhone = String(membershipRow?.owner_phone || "").trim();
     const memberByStoreOwner = ownerPhone && ownerPhone === String(token.phone).trim();
     if (memberByUser || memberByStoreOwner) return { ok: true, token };
   } catch {
@@ -145,38 +144,11 @@ async function dispatch(request: Request, env: any, db: D1LikeDatabase, input: a
   return { success: false, statusCode: lastStatus, maskedUrl: target.maskedUrl, orderNumberSent: built.payload.order_number, error: String(lastError) };
 }
 
-async function callback(request: Request, env: any, db: D1LikeDatabase): Promise<Response> {
-  const url = new URL(request.url);
-  let body: any = {};
-  const ct = (request.headers.get("content-type") || "").toLowerCase();
-  try { body = ct.includes("application/x-www-form-urlencoded") ? Object.fromEntries((await request.formData()).entries()) : await request.json(); } catch {}
-  const storeId = String(url.searchParams.get("storeId") || request.headers.get("X-Store-Id") || body.store_id || "").trim();
-  let store: any = storeId ? await getStoreDataFromD1(db, storeId) : null;
-  let actualStoreId = storeId;
-  const ref = String(body.order_number || body.orderNumber || body.name || body.order_id || body.orderId || body.id || body.reference || body.data?.order_number || url.searchParams.get("order_number") || url.searchParams.get("order_id") || "").replace(/^#/, "").trim();
-  const phone = String(body.customer_phone || body.phone || body.customerPhone || body.data?.phone || "");
-  if (!store && (ref || phone)) {
-    const rows = await db.prepare("SELECT store_id, id, order_number, customer_phone FROM orders ORDER BY updated_at DESC LIMIT 300").all<any>();
-    const found = (rows.results || []).find((o: any) => (ref && (String(o.order_number || "").replace(/^#/, "") === ref || String(o.id) === ref)) || (phone && String(o.customer_phone || "").replace(/\D/g, "").slice(-9) === phone.replace(/\D/g, "").slice(-9)));
-    if (found) { actualStoreId = found.store_id; store = await getStoreDataFromD1(db, actualStoreId); }
-  }
-  if (!store) return response(request, env, { success: false, error: "تعذر العثور على المتجر أو الطلب المرتبط." }, 404);
-  const orders = Array.isArray(store.orders) ? [...store.orders] : [];
-  const idx = orders.findIndex((o: any) => String(o.orderNumber || "").replace(/^#/, "") === ref || String(o.id) === ref || String(o.confirmItSync?.orderNumberSent || "").replace(/^#/, "") === ref || (phone && String(o.customerPhone || "").replace(/\D/g, "").slice(-9) === phone.replace(/\D/g, "").slice(-9)));
-  if (idx < 0) return response(request, env, { success: false, error: `لم يتم العثور على الطلب رقم [${ref || phone || "غير محدد"}]` }, 404);
-  const current = orders[idx]; const updated = { ...current }; const now = new Date().toISOString();
-  const event = String(body.event || body.type || body.action || url.searchParams.get("event") || "").toLowerCase();
-  const status = String(body.status || body.confirmation_status || body.order_status || body.data?.status || url.searchParams.get("status") || "").toLowerCase();
-  const financial = String(body.financial_status || body.data?.financial_status || "").toLowerCase();
-  const carrier = SHIPPING_STATUSES.has(String(current.status || ""));
-  const logs = Array.isArray(updated.confirmationLogs) ? [...updated.confirmationLogs] : [];
-  const note = (s: string) => { updated.notes = updated.notes ? `${updated.notes}\n${s}` : s; };
-  if (event.includes("confirm") || status.includes("confirm") || status.includes("مؤكد") || body.confirmed === true) { if (!carrier) { updated.status = "مؤكد"; updated.confirmedAt = now; } updated.confirmedVia = "Confirm It"; note("[Confirm It] تم تأكيد الطلب آلياً"); logs.push({ id: `ci_${Date.now()}`, timestamp: now, action: "confirmed", performedBy: "Confirm It" }); }
-  else if (event.includes("cancel") || status.includes("cancel") || status.includes("ملغي") || body.cancelled === true) { if (!carrier) { updated.status = "ملغي"; updated.cancelledAt = now; updated.cancellationReason = body.reason || "ألغى العميل الطلب عبر Confirm It"; } updated.cancelledVia = "Confirm It"; note("[Confirm It] تم إلغاء الطلب آلياً"); logs.push({ id: `ci_${Date.now()}`, timestamp: now, action: "cancelled", performedBy: "Confirm It" }); }
-  if (financial === "paid" || event.includes("paid")) { updated.paymentStatus = "مدفوع"; updated.paymentMethod = body.gateway || "Confirm It Online Payment"; note("[Confirm It] قام العميل بالدفع أونلاين"); }
-  if (body.new_address || body.address || body.customer_address) { if (!carrier) updated.customerAddress = String(body.new_address || body.address || body.customer_address); }
-  updated.confirmationLogs = logs; updated.updatedAt = now; orders[idx] = updated; store.orders = orders; await saveStoreDataToD1(db, actualStoreId, store);
-  return response(request, env, { success: true, orderId: updated.id, orderNumber: updated.orderNumber, newStatus: updated.status, paymentStatus: updated.paymentStatus, updatedAt: now });
+async function callback(request: Request, env: any): Promise<Response> {
+  return response(request, env, {
+    success: false,
+    error: "استقبال callback الوارد متوقف لأسباب أمنية؛ تتم مزامنة الحالات من Confirm It عند فتح سجل الطلبات."
+  }, 410);
 }
 
 async function syncStatuses(request: Request, env: any, db: D1LikeDatabase, storeId: string): Promise<Response> {
@@ -200,20 +172,21 @@ async function syncStatuses(request: Request, env: any, db: D1LikeDatabase, stor
     const idx = orders.findIndex((o: any) => String(o.orderNumber || "").replace(/^#/, "") === ref || String(o.id) === ref || String(o.confirmItSync?.orderNumberSent || "").replace(/^#/, "") === ref);
     if (idx < 0) continue;
     const current = orders[idx];
-    const remoteStatus = String(item?.status || "").toLowerCase().trim();
+    const remoteStatus = normalizeConfirmItStatus(item?.status);
+    if (!remoteStatus) continue;
     const previous = current.confirmItSync || {};
     const changed = previous.remoteStatus !== remoteStatus;
     const help = Boolean(item?.help_requested || item?.support_requested || item?.needs_support);
     if (!changed && Boolean(previous.helpRequested) === help) continue;
     const updated = { ...current };
-    const carrier = SHIPPING_STATUSES.has(String(current.status || ""));
+    const preserveLocalStatus = SHIPPING_STATUSES.has(String(current.status || "")) || isConfirmItTerminalOrderStatus(current.status);
     const logs = Array.isArray(updated.confirmationLogs) ? [...updated.confirmationLogs] : [];
     const now = new Date().toISOString();
     const note = (s: string) => { updated.notes = updated.notes ? `${updated.notes}\n${s}` : s; };
-    if (remoteStatus === "confirmed" && !carrier && updated.status !== "مؤكد") { updated.status = "مؤكد"; updated.confirmedAt = item?.responded_at || now; updated.confirmedVia = "Confirm It"; note("[Confirm It] تم تأكيد الطلب آلياً"); logs.push({ id: `ci_sync_${Date.now()}`, timestamp: now, action: "confirmed", performedBy: "Confirm It" }); confirmedCount++; }
-    if (remoteStatus === "cancelled" && !carrier && updated.status !== "ملغي") { updated.status = "ملغي"; updated.cancelledAt = item?.responded_at || now; updated.cancelledVia = "Confirm It"; note("[Confirm It] تم إلغاء الطلب آلياً"); logs.push({ id: `ci_sync_${Date.now()}`, timestamp: now, action: "cancelled", performedBy: "Confirm It" }); cancelledCount++; }
-    if (remoteStatus === "unreachable" && !carrier && ["جاري_المراجعة", "مؤجل", "مجدول"].includes(String(updated.status || ""))) { updated.status = "في_انتظار_المكالمة"; note("[Confirm It] لم يرد العميل"); unreachableCount++; }
-    if (help && !previous.helpRequested && !carrier && updated.status !== "ملغي") { updated.status = "في_انتظار_المكالمة"; note("[Confirm It] العميل طلب الدعم"); }
+    if (remoteStatus === "confirmed" && !preserveLocalStatus && updated.status !== "مؤكد") { updated.status = "مؤكد"; updated.confirmedAt = item?.responded_at || now; updated.confirmedVia = "Confirm It"; note("[Confirm It] تم تأكيد الطلب آلياً"); logs.push({ id: `ci_sync_${Date.now()}`, timestamp: now, action: "confirmed", performedBy: "Confirm It" }); confirmedCount++; }
+    if (remoteStatus === "cancelled" && !preserveLocalStatus && updated.status !== "ملغي") { updated.status = "ملغي"; updated.cancelledAt = item?.responded_at || now; updated.cancelledVia = "Confirm It"; note("[Confirm It] تم إلغاء الطلب آلياً"); logs.push({ id: `ci_sync_${Date.now()}`, timestamp: now, action: "cancelled", performedBy: "Confirm It" }); cancelledCount++; }
+    if (remoteStatus === "unreachable" && !preserveLocalStatus && ["جاري_المراجعة", "مؤجل", "مجدول"].includes(String(updated.status || ""))) { updated.status = "في_انتظار_المكالمة"; note("[Confirm It] لم يرد العميل"); unreachableCount++; }
+    if (help && !previous.helpRequested && !preserveLocalStatus) { updated.status = "في_انتظار_المكالمة"; note("[Confirm It] العميل طلب المساعدة"); }
     updated.confirmationLogs = logs;
     updated.confirmItSync = { ...previous, status: previous.status || "sent", orderNumberSent: previous.orderNumberSent || ref, remoteStatus, remoteUpdatedAt: item?.responded_at || now, confirmItOrderId: item?.id, helpRequested: help || Boolean(previous.helpRequested) };
     updated.updatedAt = now; orders[idx] = updated; updatedCount++;
@@ -226,12 +199,17 @@ export async function handleConfirmIt(request: Request, env: any, db: D1LikeData
   if (request.method === "OPTIONS") return response(request, env, null, 204);
   const url = new URL(request.url);
   if (url.pathname === "/api/v1/confirmit/callback" || url.pathname === "/api/v1/webhooks/confirmit") {
-    if (request.method === "GET") return response(request, env, { success: true, ready: true, service: "Confirm It Inbound Callback" });
-    return callback(request, env, db);
+    return callback(request, env);
   }
   const body = await bodyOf(request);
   const storeId = String(body.storeId || url.searchParams.get("storeId") || "").trim();
   if (!storeId) return response(request, env, { success: false, error: "storeId مطلوب" }, 400);
+  if (url.pathname.endsWith("/send-order")) {
+    const result = await dispatch(request, env, db, body);
+    const resultStatus = result.statusCode || 502;
+    return response(request, env, result, result.success || result.skipped ? 200 : resultStatus >= 400 && resultStatus < 500 ? 400 : 502);
+  }
+  if (url.pathname.endsWith("/sync-statuses")) return syncStatuses(request, env, db, storeId);
   const access = await requireStoreAccess(request, env, db, storeId);
   if (!access.ok) return response(request, env, { success: false, error: access.error }, access.status);
   const store = await getStoreDataFromD1(db, storeId);
@@ -256,11 +234,5 @@ export async function handleConfirmIt(request: Request, env: any, db: D1LikeData
     const result = await dispatch(request, env, db, { storeId, order: testOrder, targetKeyOrUrl: body.targetKeyOrUrl, manual: true, persistOrderStatus: false });
     return response(request, env, result, result.success ? 200 : 400);
   }
-  if (url.pathname.endsWith("/send-order")) {
-    const result = await dispatch(request, env, db, body);
-    const resultStatus = result.statusCode || 502;
-    return response(request, env, result, result.success || result.skipped ? 200 : resultStatus >= 400 && resultStatus < 500 ? 400 : 502);
-  }
-  if (url.pathname.endsWith("/sync-statuses")) return syncStatuses(request, env, db, storeId);
   return response(request, env, { success: false, error: "مسار Confirm It غير موجود" }, 404);
 }

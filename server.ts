@@ -11,7 +11,7 @@ import fs from "fs";
 import { GoogleGenAI, ThinkingLevel, Type } from "@google/genai";
 import { getServerD1Database } from "./server/cfDatabaseAdapter";
 import type { D1LikeDatabase } from "./cloudflare-worker/src/d1Types";
-import { handleAuthRequest, hashPasswordPbkdf2 } from "./cloudflare-worker/src/auth";
+import { handleAuthRequest, hashPasswordPbkdf2, verifyBearerToken } from "./cloudflare-worker/src/auth";
 import { handleDbRequest, getStoreDataFromD1, saveStoreDataToD1 } from "./cloudflare-worker/src/dbApi";
 import { handleNativeWhatsAppWebhook } from "./cloudflare-worker/src/whatsappWebhook";
 import { handleOmnichannelAutoApi, handleOmnichannelMetaWebhook, processWhatsAppAutoReply } from "./cloudflare-worker/src/omnichannelAuto";
@@ -32,8 +32,10 @@ import { ensureMysqlTables, query as mysqlQuery, getMysqlPool } from "./services
 import {
   buildConfirmItOrderPayload,
   isConfirmItEnabled,
+  isConfirmItTerminalOrderStatus,
   isOrderPaidOnlineForConfirmIt,
   maskConfirmItTarget,
+  normalizeConfirmItStatus,
   resolveConfirmItConfigFromSettings,
   resolveConfirmItTarget
 } from "./utils/confirmit";
@@ -3971,6 +3973,37 @@ async function startServer() {
     };
   };
 
+  const requireConfirmItStoreAccess = async (c: any, storeId: string) => {
+    const authorization = c.req.header("Authorization") || "";
+    const token = authorization ? await verifyBearerToken(authorization, process.env as any, cfD1) : null;
+    if (!token) return { ok: false, status: 401, error: "يجب تسجيل الدخول أولاً." };
+    if (token.isAdmin || token.userType === "admin") return { ok: true };
+    if (token.userType === "employee") {
+      return token.storeId && String(token.storeId) === String(storeId)
+        ? { ok: true }
+        : { ok: false, status: 403, error: "لا تملك صلاحية الوصول إلى هذا المتجر." };
+    }
+    try {
+      const membershipRow = await cfD1.prepare("SELECT s.owner_phone, u.stores_json, u.owned_store_ids_json, u.data_json FROM stores_data s LEFT JOIN users u ON u.phone = ? WHERE s.id = ? LIMIT 1").bind(token.phone, storeId).first<any>();
+      const parseArray = (value: any): any[] => {
+        if (Array.isArray(value)) return value;
+        if (typeof value !== "string" || !value.trim()) return [];
+        try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+      };
+      let userData: any = {};
+      try { userData = membershipRow?.data_json ? JSON.parse(membershipRow.data_json) : {}; } catch {}
+      const memberships = [
+        ...parseArray(membershipRow?.owned_store_ids_json),
+        ...parseArray(membershipRow?.stores_json).flatMap((item: any) => typeof item === "string" ? [item] : [item?.id, item?.storeId]),
+        ...parseArray(userData?.ownedStoreIds),
+        ...parseArray(userData?.stores).flatMap((item: any) => typeof item === "string" ? [item] : [item?.id, item?.storeId])
+      ].filter(Boolean).map(String);
+      const ownerPhone = String(membershipRow?.owner_phone || "").trim();
+      if (memberships.includes(String(storeId)) || (ownerPhone && ownerPhone === String(token.phone).trim())) return { ok: true };
+    } catch {}
+    return { ok: false, status: 403, error: "عضوية المتجر غير صالحة لهذا الحساب." };
+  };
+
   // Endpoint: Dispatch an order to Confirm It using store credentials stored on server
   app.post("/api/v1/confirmit/send-order", async (c) => {
     try {
@@ -3979,6 +4012,8 @@ async function startServer() {
       if (!storeId || !order) {
         return c.json({ success: false, error: "storeId وبيانات الطلب مطلوبة" }, 400);
       }
+      const access = await requireConfirmItStoreAccess(c, String(storeId));
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
 
       const result = await dispatchOrderToConfirmIt({
         storeId: String(storeId),
@@ -3998,6 +4033,9 @@ async function startServer() {
     try {
       const body = await c.req.json();
       const { storeId, targetKeyOrUrl, testPhone, sendTestOrder = false } = body || {};
+      if (!storeId) return c.json({ success: false, error: "storeId مطلوب" }, 400);
+      const access = await requireConfirmItStoreAccess(c, String(storeId));
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
 
       let candidateTarget = targetKeyOrUrl;
       if (!candidateTarget && storeId) {
@@ -4315,6 +4353,10 @@ async function startServer() {
   // --- CONFIRM IT INBOUND WEBHOOK / CALLBACK (Confirm It -> متجرك) ---------
   // =========================================================================
   const handleConfirmItInboundCallback = async (c: any) => {
+    return c.json({
+      success: false,
+      error: "استقبال callback الوارد متوقف لأسباب أمنية؛ تتم مزامنة الحالات من Confirm It عند فتح سجل الطلبات."
+    }, 410);
     try {
       let body: any = {};
       try {
@@ -4635,26 +4677,12 @@ async function startServer() {
   };
 
   const handleConfirmItCallbackPing = async (c: any) => {
-    const hasUpdateParams = Boolean(
-      c.req.query("order_number") ||
-      c.req.query("order_id") ||
-      c.req.query("status") ||
-      c.req.query("event")
-    );
-    if (hasUpdateParams) {
-      return handleConfirmItInboundCallback(c);
-    }
-    const storeIdParam = c.req.query("storeId") || c.req.header("X-Store-Id") || "";
-    const storeFound = storeIdParam ? Boolean(await getStoreDataFromD1(cfD1, String(storeIdParam))) : false;
     return c.json({
-      success: true,
-      ready: true,
+      success: false,
+      ready: false,
       service: "Confirm It Inbound Callback",
-      methodExpected: "POST (application/json)",
-      storeId: storeIdParam || null,
-      storeVerified: storeFound,
-      message: "رابط استقبال ردود Confirm It يعمل وجاهز لاستقبال التحديثات (التأكيد / الإلغاء / الدفع)."
-    });
+      error: "استقبال callback الوارد متوقف لأسباب أمنية."
+    }, 410);
   };
 
   app.get("/api/v1/confirmit/callback", handleConfirmItCallbackPing);
@@ -4769,7 +4797,7 @@ async function startServer() {
       const idx = orderIndexByRef.get(extRef);
       if (idx === undefined) continue;
 
-      const remoteStatus = String(remote?.status || "").toLowerCase().trim();
+      const remoteStatus = normalizeConfirmItStatus(remote?.status);
       const remoteHelpRequested = Boolean(
         remote?.help_requested ||
         remote?.support_requested ||
@@ -4797,11 +4825,12 @@ async function startServer() {
       };
 
       const alreadyWithCarrier = SHIPPING_PROGRESSED_STATUSES.has(String(currentOrder.status || ""));
+      const preserveLocalStatus = alreadyWithCarrier || isConfirmItTerminalOrderStatus(currentOrder.status);
       let statusTransitioned = false;
 
       if (prevSync.remoteStatus !== remoteStatus) {
         if (remoteStatus === "confirmed") {
-          if (!alreadyWithCarrier) {
+          if (!preserveLocalStatus) {
             if (updatedOrder.status !== "مؤكد") {
               updatedOrder.status = "مؤكد";
               updatedOrder.confirmedAt = remote?.responded_at || nowIso;
@@ -4817,11 +4846,11 @@ async function startServer() {
               confirmedCount++;
               statusTransitioned = true;
             }
-          } else {
+          } else if (alreadyWithCarrier) {
             preservedCarrierCount++;
           }
         } else if (remoteStatus === "cancelled") {
-          if (!alreadyWithCarrier) {
+          if (!preserveLocalStatus) {
             if (updatedOrder.status !== "ملغي") {
               updatedOrder.status = "ملغي";
               updatedOrder.cancelledAt = remote?.responded_at || nowIso;
@@ -4838,11 +4867,11 @@ async function startServer() {
               cancelledCount++;
               statusTransitioned = true;
             }
-          } else {
+          } else if (alreadyWithCarrier) {
             preservedCarrierCount++;
           }
         } else if (remoteStatus === "unreachable") {
-          if (!alreadyWithCarrier && ["جاري_المراجعة", "مؤجل", "مجدول"].includes(String(currentOrder.status || ""))) {
+          if (!preserveLocalStatus && ["جاري_المراجعة", "مؤجل", "مجدول"].includes(String(currentOrder.status || ""))) {
             updatedOrder.status = "في_انتظار_المكالمة";
             appendNote("[Confirm It] لم يرد العميل على رسائل ومكالمات Confirm It (Unreachable)");
             existingLogs.push({
@@ -4859,7 +4888,7 @@ async function startServer() {
       }
 
       if (remoteHelpRequested && !prevSync.helpRequested) {
-        if (!alreadyWithCarrier && updatedOrder.status !== "ملغي") {
+        if (!preserveLocalStatus) {
           updatedOrder.status = "في_انتظار_المكالمة";
           statusTransitioned = true;
         }
@@ -4923,6 +4952,8 @@ async function startServer() {
       if (!storeId) {
         return c.json({ success: false, error: "storeId مطلوب" }, 400);
       }
+      const access = await requireConfirmItStoreAccess(c, storeId);
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
       const res = await syncConfirmItStatusesForStore(storeId);
       const httpStatus = res.success || res.skipped ? 200 : res.statusCode === 404 ? 404 : (res.statusCode && res.statusCode >= 400 && res.statusCode < 500 ? 400 : 502);
       return c.json(res, httpStatus);
@@ -4937,6 +4968,8 @@ async function startServer() {
       if (!storeId) {
         return c.json({ success: false, error: "storeId مطلوب" }, 400);
       }
+      const access = await requireConfirmItStoreAccess(c, storeId);
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
       const res = await syncConfirmItStatusesForStore(storeId);
       const httpStatus = res.success || res.skipped ? 200 : res.statusCode === 404 ? 404 : (res.statusCode && res.statusCode >= 400 && res.statusCode < 500 ? 400 : 502);
       return c.json(res, httpStatus);

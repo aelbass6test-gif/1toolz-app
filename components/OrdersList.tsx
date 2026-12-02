@@ -140,7 +140,7 @@ import {
 import { findBostaOutOfCoverageMatches, isBostaCarrierName } from "../utils/bostaOutOfCoverage";
 import { generateOrdersReportHTML } from "../utils/reportGenerator";
 import { triggerWebhooks } from "../utils/webhook";
-import { isConfirmItEnabled, maskConfirmItTarget, buildConfirmItOrderPayload } from "../utils/confirmit";
+import { isConfirmItEnabled, maskConfirmItTarget, buildConfirmItOrderPayload, hasPendingConfirmItOrders, withConfirmItAutoSyncLock } from "../utils/confirmit";
 import { recordWebhookDeliveryLog } from "../services/webhookDispatcherService";
 import { printHTMLDirectly, printPdfBlob } from "../utils/printHelper";
 import { exportHTMLToPDF } from "../utils/pdfHelper";
@@ -510,6 +510,14 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   const navigate = useNavigate();
   const location = useLocation();
   const storePrefix = activeStore ? `/store/${activeStore.id}` : "";
+  const confirmItAutoSyncEnabled = isConfirmItEnabled(settings);
+  const confirmItHasPendingOrders = hasPendingConfirmItOrders(orders);
+  const onRefreshRef = useRef(onRefresh);
+  const activeStoreIdRef = useRef(activeStore?.id);
+  onRefreshRef.current = onRefresh;
+  activeStoreIdRef.current = activeStore?.id;
+  const [confirmItRefreshVersion, setConfirmItRefreshVersion] = useState(0);
+  const confirmItForceSyncRef = useRef(false);
   const [searchTerm, setSearchTerm] = useState("");
   useEffect(() => {
     if (defaultShowAdd) {
@@ -728,11 +736,45 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     });
   }, [orders]);
   useEffect(() => {
-    // Polling is handled by App.tsx Cloudflare D1 real-time sync.
-  }, [onRefresh]);
+    const storeId = activeStore?.id;
+    const token = getCfAuthToken();
+    if (!storeId || !token || !confirmItAutoSyncEnabled || !confirmItHasPendingOrders) return;
+    if (typeof navigator !== "undefined" && !navigator.onLine) return;
+    const force = confirmItForceSyncRef.current;
+    confirmItForceSyncRef.current = false;
+    const syncStatuses = async () => withConfirmItAutoSyncLock(storeId, async () => {
+      try {
+        const response = await fetch("/api/v1/confirmit/sync-statuses", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ storeId }),
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data?.success) {
+          throw new Error(data?.error || `HTTP ${response.status}`);
+        }
+        // Only fetch the store again when the server actually persisted changes.
+        if (Number(data.updatedCount || 0) > 0 && activeStoreIdRef.current === storeId) {
+          await onRefreshRef.current?.();
+        }
+      } catch (error) {
+        console.warn("[CONFIRM-IT-AUTO-SYNC] Status refresh failed:", error);
+      }
+    }, { force });
+    // Refresh-only: one pull per store per minute, with atomic cross-tab exclusion where supported.
+    void syncStatuses();
+  }, [activeStore?.id, confirmItAutoSyncEnabled, confirmItHasPendingOrders, confirmItRefreshVersion]);
 
   const handleManualRefresh = async () => {
     if (!onRefresh) return;
+    const refreshOrdersAndTriggerConfirmIt = async () => {
+      await onRefresh();
+      confirmItForceSyncRef.current = true;
+      setConfirmItRefreshVersion((version) => version + 1);
+    };
     setIsRefreshing(true);
     try {
       if (activeStore?.id) {
@@ -744,7 +786,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         );
 
         if (activePlatforms.length === 0) {
-          await onRefresh();
+          await refreshOrdersAndTriggerConfirmIt();
           alert(
             "لا توجد منصات ربط نشطة (مثل سلة أو وويلت) لمزامنة الطلبات منها حالياً. تم تحديث سجل الطلبات من السحابة بنجاح.",
           );
@@ -781,7 +823,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           }
         }
 
-        await onRefresh();
+        await refreshOrdersAndTriggerConfirmIt();
 
         if (errors.length > 0) {
           alert(
@@ -803,7 +845,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           );
         }
       } else {
-        await onRefresh();
+        await refreshOrdersAndTriggerConfirmIt();
       }
     } catch (e: any) {
       alert(`فشلت مزامنة التطبيق: ${e.message || e}`);
