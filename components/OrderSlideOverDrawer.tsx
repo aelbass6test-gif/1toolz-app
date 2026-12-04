@@ -6,7 +6,7 @@ import {
   Banknote, Truck, Clock, ShieldCheck, User as UserIcon,
   ShoppingBag, CheckCircle2, RotateCcw, Building2, Store,
   CreditCard, ArrowUpRight, TrendingUp, DollarSign, ShieldAlert,
-  Percent, Eye, Trash2, Lock
+  Percent, Eye, Trash2, Lock, FileSpreadsheet
 } from 'lucide-react';
 import { Order, OrderStatus, Settings } from '../types';
 import { ORDER_STATUS_METADATA } from '../constants';
@@ -287,6 +287,12 @@ export const OrderSlideOverDrawer: React.FC<OrderSlideOverDrawerProps> = ({
                 {order.quotationNumber && (
                   <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
                     عرض أسعار #{order.quotationNumber}
+                  </span>
+                )}
+                {isBostaSheetImport && (
+                  <span className="text-[10px] font-black px-2 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 inline-flex items-center gap-1">
+                    <FileSpreadsheet size={11} />
+                    <span>مستورد من الشيت</span>
                   </span>
                 )}
               </div>

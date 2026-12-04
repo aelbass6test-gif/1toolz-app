@@ -65,7 +65,14 @@ export const generateShippingLabelHTML = (order: Order, storeName: string, setti
         <div class="section order-details">
           <p><strong>المنتجات:</strong> ${order.productName}</p>
           ${amountToCollect > 0 ? `<div class="cod-amount">المبلغ المطلوب: ${amountToCollect.toLocaleString()} ج.م</div>` : '<div class="cod-amount">تم الدفع</div>'}
-          ${order.notes ? `<p><strong>ملاحظات:</strong> ${order.notes}</p>` : ''}
+          ${(() => {
+            const cleanShippingNotes = String((order as any).shippingNotes || (order as any).deliveryNotes || order.notes || '')
+              .split(/\r?\n/)
+              .map(line => line.replace(/\[(?:Confirm It|واتساب|Akked|أكّد|تأكيد|مساعد الاعتراضات)\][^\n|]*/gi, '').trim())
+              .filter(Boolean)
+              .join(' - ');
+            return cleanShippingNotes ? `<p><strong>ملاحظات:</strong> ${cleanShippingNotes}</p>` : '';
+          })()}
         </div>
         <div class="section barcode">
           <svg id="barcode"></svg>

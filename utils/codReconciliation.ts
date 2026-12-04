@@ -7,7 +7,7 @@ import {
   Order,
   Settings
 } from '../types';
-import { calculateOrderProfitLoss } from './financials';
+import { calculateOrderProfitLoss, getCompanySpecificFees } from './financials';
 import { getEffectivePrepaidShippingPoints } from './shippingPointsWallet';
 import { CARRIER_PRESETS, detectCarrierFromHeadersAndFilename } from './codCarrierPresets';
 
@@ -113,6 +113,7 @@ export interface SheetRowFeeBreakdown {
   otherFees: number;
   discountsAndCredits: number;
   flexShipAmount: number;
+  flexShipFees?: number;
 }
 
 export type WarehouseReturnStatus =
@@ -189,6 +190,89 @@ export interface SheetAuditRow {
   reasonSummary: string;
   hasGeneralUnlinkedTransaction?: boolean;
 }
+
+export interface ResolvedSheetFlexShipFields {
+  hasExplicitSheetSignal: boolean;
+  enableFlexShip: boolean;
+  flexShipFee: number;
+  flexShipCompanyFee: number;
+  flexShipFeePaidByCustomer: boolean;
+}
+
+const parseFlexBoolCell = (val: unknown): boolean | undefined => {
+  if (typeof val === 'boolean') return val;
+  const s = String(val ?? '').trim().toUpperCase();
+  if (!s || s === 'N/A' || s === '-' || s === 'NULL' || s === 'UNDEFINED') return undefined;
+  if (['TRUE', 'YES', '1', 'نعم', 'PAID', 'COLLECTED', 'مدفوع', 'مدفوعة'].includes(s)) return true;
+  if (['FALSE', 'NO', '0', 'لا', 'NOT PAID', 'UNPAID', 'غير مدفوع', 'غير مدفوعة'].includes(s)) return false;
+  return undefined;
+};
+
+export const resolveSheetFlexShipOrderFields = (
+  sheetRow: Pick<SheetAuditRow, 'hasFlexShip' | 'flexShipPaid' | 'flexShipValue' | 'feeBreakdown' | 'carrierName'>,
+  settings?: Settings,
+  existingOrder?: Partial<Order> | null
+): ResolvedSheetFlexShipFields => {
+  const r2 = (n: number) => Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+  const carrierName = existingOrder?.shippingCompany || sheetRow.carrierName || 'بوسطة';
+  const compFees = getCompanySpecificFees(settings, carrierName);
+  const useCustom = compFees?.useCustomFees ?? false;
+
+  const sheetFlexValue = Math.max(0, Number(sheetRow.flexShipValue) || 0);
+  const sheetFlexAmount = Math.max(0, Math.abs(Number(sheetRow.feeBreakdown?.flexShipAmount) || 0));
+  const sheetFlexCompanyFees = Math.max(0, Number(sheetRow.feeBreakdown?.flexShipFees) || 0);
+
+  const hasExplicitSheetSignal =
+    sheetRow.hasFlexShip !== undefined ||
+    sheetRow.flexShipPaid !== undefined ||
+    sheetFlexValue > 0 ||
+    sheetFlexAmount > 0 ||
+    sheetFlexCompanyFees > 0;
+
+  const enableFlexShip =
+    sheetRow.hasFlexShip === true ||
+    sheetRow.flexShipPaid === true ||
+    sheetFlexValue > 0 ||
+    sheetFlexAmount > 0 ||
+    sheetFlexCompanyFees > 0
+      ? true
+      : sheetRow.hasFlexShip === false
+      ? false
+      : Boolean(existingOrder?.enableFlexShip);
+
+  const flexShipFeePaidByCustomer = !enableFlexShip
+    ? false
+    : sheetRow.flexShipPaid !== undefined
+    ? Boolean(sheetRow.flexShipPaid)
+    : sheetFlexAmount > 0
+    ? true
+    : Boolean(existingOrder?.flexShipFeePaidByCustomer);
+
+  const defaultFee = useCustom
+    ? (compFees?.flexShipFee ?? 0)
+    : (settings?.enableGlobalFinancials
+        ? (settings?.flexShipFee ?? 0)
+        : (settings?.bostaConfig?.bostaFlexShipAmount ?? settings?.flexShipFee ?? 0));
+  const defaultCompanyFee = useCustom
+    ? (compFees?.flexShipCompanyFee ?? 0)
+    : (settings?.flexShipCompanyFee ?? 0);
+
+  const flexShipFee = enableFlexShip
+    ? r2(sheetFlexValue || sheetFlexAmount || Number(existingOrder?.flexShipFee) || defaultFee || 0)
+    : 0;
+
+  const flexShipCompanyFee = enableFlexShip
+    ? r2(sheetFlexCompanyFees || Number(existingOrder?.flexShipCompanyFee) || defaultCompanyFee || 0)
+    : 0;
+
+  return {
+    hasExplicitSheetSignal,
+    enableFlexShip,
+    flexShipFee,
+    flexShipCompanyFee,
+    flexShipFeePaidByCustomer
+  };
+};
 
 export interface MissingOrderAlert {
   id: string;
@@ -2418,6 +2502,11 @@ export function runTwoWayCodAudit(params: {
     }
   >();
 
+  const bostaOpMetaByRef = new Map<
+    string,
+    typeof bostaOpMetaByKey extends Map<string, infer V> ? V : never
+  >();
+
   // First pass: index Bosta Orders and Cash Cycles
   bostaOrderFiles.forEach(file => {
     file.rows.forEach(entry => {
@@ -2466,9 +2555,46 @@ export function runTwoWayCodAudit(params: {
       const whatsappStatus = String(pickCell(raw, undefined, ['whatsapp status']) || '').trim();
       const notesRaw = String(pickCell(raw, undefined, ['notes']) || '').trim();
       const notes = notesRaw && notesRaw !== 'N/A' ? notesRaw : '';
-      const hasFlexRaw = String(pickCell(raw, undefined, ['has flexship']) || '').trim().toUpperCase();
-      const flexPaidRaw = String(pickCell(raw, undefined, ['flex ship payment status']) || '').trim().toUpperCase();
-      const flexValue = parseNumericCell(pickCell(raw, undefined, ['flex ship value']));
+      const hasFlexBool = parseFlexBoolCell(pickCell(raw, undefined, ['has flexship', 'has flex ship']));
+      const flexPaidBool = parseFlexBoolCell(
+        pickCell(raw, undefined, ['flex ship payment status', 'flexship payment status'])
+      );
+      const flexValue = parseNumericCell(pickCell(raw, undefined, ['flex ship value', 'flexship value']));
+      const opMetaObj = {
+        trackingKey: tKey || refKey,
+        businessRefKey: refKey,
+        deliveryState: dState,
+        exceptionReason,
+        currentHub,
+        expectedReturnDate: expRetDate,
+        expectedPickupDate: expPickupDate,
+        expectedDeliveryDate: expDeliveryDate,
+        scheduledAt,
+        pickedUpDate,
+        pickedUpEpochSec,
+        deliveredAt: delAt,
+        createdAt,
+        updatedAt,
+        forwardAttemptsCount,
+        totalAttemptsCount,
+        returnAttemptsCount,
+        onHoldTrials,
+        codAmount: cod,
+        sheetType: sheetType || oldType,
+        oldType,
+        brandName,
+        customerName,
+        phoneRaw: ph,
+        dropoffAddress,
+        dropoffCity,
+        packageDescription,
+        awbPrinted,
+        whatsappStatus,
+        notes,
+        hasFlexShip: hasFlexBool === true || flexPaidBool === true || flexValue > 0,
+        flexShipPaid: flexPaidBool,
+        flexShipValue: flexValue
+      };
 
       if (tKey) {
         bostaOrdersByKey.set(tKey, {
@@ -2480,41 +2606,7 @@ export function runTwoWayCodAudit(params: {
           phoneRaw: ph
         });
         if (!bostaOpMetaByKey.has(tKey)) {
-          bostaOpMetaByKey.set(tKey, {
-            trackingKey: tKey,
-            businessRefKey: refKey,
-            deliveryState: dState,
-            exceptionReason,
-            currentHub,
-            expectedReturnDate: expRetDate,
-            expectedPickupDate: expPickupDate,
-            expectedDeliveryDate: expDeliveryDate,
-            scheduledAt,
-            pickedUpDate,
-            pickedUpEpochSec,
-            deliveredAt: delAt,
-            createdAt,
-            updatedAt,
-            forwardAttemptsCount,
-            totalAttemptsCount,
-            returnAttemptsCount,
-            onHoldTrials,
-            codAmount: cod,
-            sheetType: sheetType || oldType,
-            oldType,
-            brandName,
-            customerName,
-            phoneRaw: ph,
-            dropoffAddress,
-            dropoffCity,
-            packageDescription,
-            awbPrinted,
-            whatsappStatus,
-            notes,
-            hasFlexShip: hasFlexRaw === 'TRUE',
-            flexShipPaid: flexPaidRaw === 'TRUE' ? true : flexPaidRaw === 'FALSE' ? false : undefined,
-            flexShipValue: flexValue
-          });
+          bostaOpMetaByKey.set(tKey, opMetaObj);
         }
       }
       if (refKey && !bostaOrdersByKey.has(refKey)) {
@@ -2526,6 +2618,9 @@ export function runTwoWayCodAudit(params: {
           deliveredAt: delAt,
           phoneRaw: ph
         });
+      }
+      if (refKey && !bostaOpMetaByRef.has(refKey)) {
+        bostaOpMetaByRef.set(refKey, opMetaObj);
       }
     });
   });
@@ -3011,7 +3106,9 @@ export function runTwoWayCodAudit(params: {
       const dropoffCity = String(
         pickCell(raw, undefined, ['dropoff city', 'drop off city', 'المدينة', 'المحافظة']) || ''
       ).trim();
-      const opRowMeta = trackingKey ? bostaOpMetaByKey.get(trackingKey) : undefined;
+      const opRowMeta =
+        (trackingKey ? bostaOpMetaByKey.get(trackingKey) : undefined) ||
+        (businessRefKey ? bostaOpMetaByRef.get(businessRefKey) : undefined);
       const dropoffAddress = String(
         pickCell(raw, undefined, ['dropoff first line', 'address', 'العنوان']) || opRowMeta?.dropoffAddress || ''
       ).trim();
@@ -3041,11 +3138,15 @@ export function runTwoWayCodAudit(params: {
       ).trim();
       const rowNotesRaw = String(pickCell(raw, undefined, ['notes']) || opRowMeta?.notes || '').trim();
       const rowNotes = rowNotesRaw && rowNotesRaw !== 'N/A' ? rowNotesRaw : '';
-      const hasFlexShipRaw = String(pickCell(raw, undefined, ['has flexship']) || '').trim().toUpperCase();
-      const flexShipPaidRaw = String(
-        pickCell(raw, undefined, ['flex ship payment status']) || ''
-      ).trim().toUpperCase();
-      const flexShipValue = parseNumericCell(pickCell(raw, undefined, ['flex ship value']));
+      const hasFlexShipDirect = parseFlexBoolCell(
+        pickCell(raw, undefined, ['has flexship', 'has flex ship'])
+      );
+      const flexShipPaidDirect = parseFlexBoolCell(
+        pickCell(raw, undefined, ['flex ship payment status', 'flexship payment status'])
+      );
+      const flexShipValueDirect = parseNumericCell(
+        pickCell(raw, undefined, ['flex ship value', 'flexship value'])
+      );
 
       // Detailed fee breakdown from Cash Cycles
       const shippingFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['shipping fees'])));
@@ -3060,9 +3161,40 @@ export function runTwoWayCodAudit(params: {
       const codFeesCell = Math.abs(parseNumericCell(pickCell(raw, undefined, ['cod fees'])));
       const fulfillmentFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['fulfillment fees'])));
       const testingFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['testing package fees'])));
-      const flexShipFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['flex ship fees'])));
+      const flexShipFees = Math.abs(
+        parseNumericCell(pickCell(raw, undefined, ['flex ship fees', 'flexship fees']))
+      );
       const depositFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['deposit fees'])));
-      const flexShipAmount = parseNumericCell(pickCell(raw, undefined, ['flex ship amount']));
+      const flexShipAmount = parseNumericCell(
+        pickCell(raw, undefined, ['flex ship amount', 'flexship amount'])
+      );
+      const resolvedFlexShipValue =
+        flexShipValueDirect > 0
+          ? flexShipValueDirect
+          : opRowMeta?.flexShipValue && opRowMeta.flexShipValue > 0
+          ? opRowMeta.flexShipValue
+          : Math.abs(flexShipAmount) > 0
+          ? Math.abs(flexShipAmount)
+          : 0;
+      const resolvedFlexShipPaid =
+        flexShipPaidDirect !== undefined
+          ? flexShipPaidDirect
+          : opRowMeta?.flexShipPaid !== undefined
+          ? opRowMeta.flexShipPaid
+          : flexShipAmount > 0
+          ? true
+          : undefined;
+      const resolvedHasFlexShip =
+        hasFlexShipDirect === true ||
+        opRowMeta?.hasFlexShip === true ||
+        resolvedFlexShipPaid === true ||
+        resolvedFlexShipValue > 0 ||
+        Math.abs(flexShipAmount) > 0 ||
+        flexShipFees > 0
+          ? true
+          : hasFlexShipDirect === false || opRowMeta?.hasFlexShip === false
+          ? false
+          : undefined;
       const discountsAndCredits =
         parseNumericCell(pickCell(raw, undefined, ['0 cod discount'])) +
         parseNumericCell(pickCell(raw, undefined, ['promotion discount'])) +
@@ -3609,9 +3741,9 @@ export function runTwoWayCodAudit(params: {
             : undefined,
         warehouseReturnStatus,
         warehouseReturnNote,
-        hasFlexShip: hasFlexShipRaw === 'TRUE' || undefined,
-        flexShipPaid: flexShipPaidRaw === 'TRUE' ? true : flexShipPaidRaw === 'FALSE' ? false : undefined,
-        flexShipValue: flexShipValue > 0 ? flexShipValue : undefined,
+        hasFlexShip: resolvedHasFlexShip,
+        flexShipPaid: resolvedFlexShipPaid,
+        flexShipValue: resolvedFlexShipValue > 0 ? resolvedFlexShipValue : undefined,
         sheetStatus,
         sheetPaymentStatus: sheetPaymentStatus || undefined,
         sheetCashoutId: sheetCashoutId || undefined,
@@ -3628,7 +3760,8 @@ export function runTwoWayCodAudit(params: {
           openingPackageFees > 0 ||
           insuranceFees > 0 ||
           otherFees > 0 ||
-          flexShipAmount > 0
+          flexShipAmount > 0 ||
+          flexShipFees > 0
             ? {
                 shippingFees,
                 insuranceFees,
@@ -3636,7 +3769,8 @@ export function runTwoWayCodAudit(params: {
                 openingPackageFees,
                 otherFees,
                 discountsAndCredits: Math.round(discountsAndCredits * 100) / 100,
-                flexShipAmount
+                flexShipAmount,
+                ...(flexShipFees > 0 ? { flexShipFees } : {})
               }
             : undefined,
         matchedOrder,

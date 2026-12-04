@@ -13,8 +13,9 @@ import * as XLSX from 'xlsx';
 import confetti from 'canvas-confetti';
 import ApiKeysManager from './ApiKeysManager';
 import WebhooksManager from './WebhooksManager';
-import { isConfirmItEnabled, resolveConfirmItTarget, markConfirmItAutoSyncAttempt } from '../utils/confirmit';
+import { isConfirmItEnabled, resolveConfirmItTarget, markConfirmItAutoSyncAttempt, generateConfirmItSecretHex } from '../utils/confirmit';
 import { getCfAuthToken } from '../services/cloudflareClient';
+import { inAppToast } from '../utils/inAppAlert';
 
 const CONFIRMIT_LOGO_SVG =
   'data:image/svg+xml;utf8,' +
@@ -218,8 +219,20 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
   const [confirmItAutoSend, setConfirmItAutoSend] = useState(true);
   const [confirmItSendOnlinePaid, setConfirmItSendOnlinePaid] = useState(false);
   const [confirmItIncludeShipping, setConfirmItIncludeShipping] = useState(true);
+  const [confirmItConfirmedStatus, setConfirmItConfirmedStatus] = useState<'قيد_التنفيذ' | 'مؤكد' | 'keep'>('قيد_التنفيذ');
+  const [confirmItCancelledStatus, setConfirmItCancelledStatus] = useState<'ملغي' | 'في_انتظار_المكالمة' | 'مؤجل' | 'keep'>('ملغي');
+  const [confirmItUnreachableStatus, setConfirmItUnreachableStatus] = useState<'في_انتظار_المكالمة' | 'مؤجل' | 'keep'>('في_انتظار_المكالمة');
+  const [confirmItHelpStatus, setConfirmItHelpStatus] = useState<'في_انتظار_المكالمة' | 'مؤجل' | 'keep'>('في_انتظار_المكالمة');
+  const [confirmItAutoCreateBosta, setConfirmItAutoCreateBosta] = useState(true);
   const [confirmItTestPhone, setConfirmItTestPhone] = useState('');
   const [showConfirmItSecret, setShowConfirmItSecret] = useState(false);
+  const [confirmItEmail, setConfirmItEmail] = useState('');
+  const [confirmItPassword, setConfirmItPassword] = useState('');
+  const [connectingConfirmItSession, setConnectingConfirmItSession] = useState(false);
+  const [confirmItSessionResult, setConfirmItSessionResult] = useState<{ success: boolean; message: string } | null>(null);
+  const [confirmItCallbackSecret, setConfirmItCallbackSecret] = useState('');
+  const [confirmItEditingSession, setConfirmItEditingSession] = useState(false);
+  const [copiedConfirmItWebhook, setCopiedConfirmItWebhook] = useState(false);
 
   // Selective Sync State
   const [showSelectiveModal, setShowSelectiveModal] = useState(false);
@@ -734,11 +747,21 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
           endpointUrl: resolved.url,
           autoSendOnNewOrder: confirmItAutoSend,
           sendOnlinePaidOrders: confirmItSendOnlinePaid,
-          includeShippingLines: confirmItIncludeShipping
+          includeShippingLines: confirmItIncludeShipping,
+          confirmedStatus: confirmItConfirmedStatus,
+          cancelledStatus: confirmItCancelledStatus,
+          unreachableStatus: confirmItUnreachableStatus,
+          helpRequestedStatus: confirmItHelpStatus,
+          autoCreateBostaOnConfirm: confirmItAutoCreateBosta,
+          callbackSecret: confirmItCallbackSecret || storeData.settings.confirmItConfig?.callbackSecret || generateConfirmItSecretHex(24)
         }
       };
 
       onUpdateSettings(updatedSettings);
+      if (onPersistStoreData) {
+        void Promise.resolve(onPersistStoreData({ ...storeData, settings: updatedSettings }))
+          .catch((error) => console.error('[CONFIRMIT] failed to persist config:', error));
+      }
       setIsModalOpen(false);
       setConfig({});
       setTestResult(null);
@@ -866,10 +889,17 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
     setSyncing(appId);
     try {
         if (appId === 'confirmit') {
+            const authHeaders = getConfirmItAuthHeaders();
+            if (!authHeaders.Authorization) {
+                const msg = 'انتهت جلسة الدخول أو لم يتم تسجيل الدخول بعد. يرجى تسجيل الخروج وإعادة تسجيل الدخول ثم المحاولة.';
+                setTestResult({ success: false, message: msg });
+                inAppToast(msg, 'error');
+                return;
+            }
             markConfirmItAutoSyncAttempt(storeId);
             const response = await fetch('/api/v1/confirmit/sync-statuses', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json', ...getConfirmItAuthHeaders() },
+                headers: { 'Content-Type': 'application/json', ...authHeaders },
                 body: JSON.stringify({ storeId })
             });
             const data = await response.json().catch(() => ({}));
@@ -878,9 +908,20 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
                 const details = data.updatedCount > 0
                   ? `تم تحديث ${data.updatedCount} طلب (مؤكد: ${data.confirmedCount || 0}، ملغي: ${data.cancelledCount || 0}، لم يرد: ${data.unreachableCount || 0}).`
                   : `كل حالات Confirm It محدثة بالفعل (إجمالي الطلبات المقروءة: ${data.remoteCount || 0}).`;
-                alert(details);
+                setTestResult({ success: true, message: details });
+                inAppToast(details, 'success');
             } else {
-                alert(`تعذرت مزامنة Confirm It: ${data.error || 'خطأ غير متوقع'}`);
+                const msg = data.requiresAuth
+                  ? (data.error || 'يتطلب سحب الحالات تسجيل الدخول بحساب Confirm It من إعدادات التطبيق أولاً.')
+                  : response.status === 401
+                  ? 'انتهت جلسة الدخول. يرجى تسجيل الخروج وإعادة تسجيل الدخول ثم إعادة المحاولة.'
+                  : (data.error || 'خطأ غير متوقع');
+                setTestResult({ success: false, message: `تعذرت مزامنة Confirm It: ${msg}` });
+                inAppToast(`تعذرت مزامنة Confirm It: ${msg}`, 'error');
+                if (data.requiresAuth) {
+                  const confirmItApp = AVAILABLE_APPS.find((a) => a.id === 'confirmit');
+                  if (confirmItApp) openSettings(confirmItApp);
+                }
             }
             return;
         }
@@ -1015,11 +1056,173 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
         setConfirmItAutoSend(ci?.autoSendOnNewOrder !== false);
         setConfirmItSendOnlinePaid(Boolean(ci?.sendOnlinePaidOrders));
         setConfirmItIncludeShipping(ci?.includeShippingLines !== false);
+        setConfirmItConfirmedStatus(ci?.confirmedStatus || 'قيد_التنفيذ');
+        setConfirmItCancelledStatus(ci?.cancelledStatus || 'ملغي');
+        setConfirmItUnreachableStatus(ci?.unreachableStatus || 'في_انتظار_المكالمة');
+        setConfirmItHelpStatus(ci?.helpRequestedStatus || 'في_انتظار_المكالمة');
+        setConfirmItAutoCreateBosta(ci?.autoCreateBostaOnConfirm !== false);
         setConfirmItTestPhone('');
         setShowConfirmItSecret(false);
+        const existingSecret = String(ci?.callbackSecret || '').trim() || generateConfirmItSecretHex(24);
+        setConfirmItCallbackSecret(existingSecret);
+        setConfirmItEmail(ci?.sessionConnectedEmail || '');
+        setConfirmItPassword('');
+        setConfirmItSessionResult(null);
+        setConfirmItEditingSession(false);
+        setCopiedConfirmItWebhook(false);
+        if (!ci?.callbackSecret && getConfirmItAuthHeaders().Authorization) {
+          void fetch('/api/v1/confirmit/webhook-secret', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...getConfirmItAuthHeaders() },
+            body: JSON.stringify({ storeId })
+          })
+            .then((r) => r.json().catch(() => null))
+            .then((d) => {
+              if (d?.success && d.callbackSecret) setConfirmItCallbackSecret(d.callbackSecret);
+            })
+            .catch(() => {});
+        }
       }
       setConfig(existingCfg);
       setIsModalOpen(true);
+  };
+
+  const getConfirmItWebhookUrl = () => {
+    const base = (hostUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/$/, '');
+    const secret = confirmItCallbackSecret || storeData?.settings?.confirmItConfig?.callbackSecret || '';
+    return `${base}/api/v1/webhooks/confirmit?storeId=${encodeURIComponent(storeId)}&token=${encodeURIComponent(secret)}`;
+  };
+
+  const handleConnectConfirmItSession = async () => {
+    if (!storeData) return;
+    const targetInput = (config.apiKey || config.shopUrl || storeData.settings?.confirmItConfig?.storeKey || storeData.settings?.confirmItConfig?.endpointUrl || '').trim();
+    if (!targetInput) {
+      setConfirmItSessionResult({ success: false, message: 'يرجى إدخال معرّف المتجر السري أو رابط Confirm It أعلاه أولاً.' });
+      return;
+    }
+    if (!confirmItEmail.trim() || !confirmItPassword) {
+      setConfirmItSessionResult({ success: false, message: 'يرجى إدخال البريد الإلكتروني وكلمة المرور لحساب Confirm It.' });
+      return;
+    }
+    const authHeaders = getConfirmItAuthHeaders();
+    if (!authHeaders.Authorization) {
+      setConfirmItSessionResult({ success: false, message: 'يرجى تسجيل الدخول في المتجر أولاً.' });
+      return;
+    }
+    setConnectingConfirmItSession(true);
+    setConfirmItSessionResult(null);
+    const emailUsed = confirmItEmail.trim();
+    const passwordUsed = confirmItPassword;
+    try {
+      const res = await fetch('/api/v1/confirmit/connect-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({
+          storeId,
+          email: emailUsed,
+          password: passwordUsed,
+          targetKeyOrUrl: targetInput
+        })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.success) {
+        if (data.callbackSecret) setConfirmItCallbackSecret(data.callbackSecret);
+        setConfirmItPassword('');
+        setConfirmItEditingSession(false);
+        const resolved = resolveConfirmItTarget(targetInput);
+        const updatedSettings: any = {
+          ...storeData.settings,
+          confirmItConfig: {
+            ...(storeData.settings.confirmItConfig || {}),
+            isActive: true,
+            ...(resolved.valid ? { storeKey: resolved.storeKey, endpointUrl: resolved.url } : {}),
+            sessionConnected: true,
+            sessionConnectedEmail: data.sessionConnectedEmail || emailUsed,
+            sessionConnectedAt: data.sessionConnectedAt || new Date().toISOString(),
+            callbackSecret: data.callbackSecret || confirmItCallbackSecret
+          }
+        };
+        onUpdateSettings(updatedSettings);
+        if (onRefresh) await onRefresh();
+        const syncedCount = Number(data?.syncResult?.updatedCount || 0);
+        const msg = syncedCount > 0
+          ? `تم ربط حساب Confirm It بنجاح وتم تحديث ${syncedCount} طلب فوراً!`
+          : `تم ربط حساب Confirm It بنجاح (الطلبات المقروءة: ${data.ordersCount ?? 0}). سيتم السحب تلقائياً عند كل تحديث.`;
+        setConfirmItSessionResult({ success: true, message: msg });
+        inAppToast(msg, 'success');
+      } else {
+        setConfirmItSessionResult({
+          success: false,
+          message: data.error || 'تعذر تسجيل الدخول لحساب Confirm It.'
+        });
+      }
+    } catch {
+      setConfirmItSessionResult({ success: false, message: 'حدث خطأ أثناء الاتصال بالخادم لربط Confirm It.' });
+    } finally {
+      setConnectingConfirmItSession(false);
+    }
+  };
+
+  const handleDisconnectConfirmItSession = async () => {
+    if (!storeData) return;
+    const authHeaders = getConfirmItAuthHeaders();
+    if (!authHeaders.Authorization) return;
+    setConnectingConfirmItSession(true);
+    try {
+      await fetch('/api/v1/confirmit/disconnect-session', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ storeId })
+      });
+      const updatedCi = { ...(storeData.settings.confirmItConfig || {}) } as any;
+      delete updatedCi.sessionConnected;
+      delete updatedCi.sessionConnectedEmail;
+      delete updatedCi.sessionConnectedAt;
+      onUpdateSettings({
+        ...storeData.settings,
+        confirmItConfig: updatedCi
+      });
+      setConfirmItEditingSession(true);
+      setConfirmItSessionResult({ success: true, message: 'تم فصل جلسة السحب من Confirm It.' });
+    } catch {
+      setConfirmItSessionResult({ success: false, message: 'تعذر فصل الجلسة الآن.' });
+    } finally {
+      setConnectingConfirmItSession(false);
+    }
+  };
+
+  const handleRotateConfirmItWebhookSecret = async () => {
+    const authHeaders = getConfirmItAuthHeaders();
+    if (!authHeaders.Authorization || !storeData) return;
+    try {
+      const res = await fetch('/api/v1/confirmit/webhook-secret', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ storeId, rotate: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.callbackSecret) {
+        setConfirmItCallbackSecret(data.callbackSecret);
+        onUpdateSettings({
+          ...storeData.settings,
+          confirmItConfig: {
+            ...(storeData.settings.confirmItConfig || {}),
+            callbackSecret: data.callbackSecret
+          }
+        });
+        inAppToast('تم تجديد رمز التحقق السري لرابط Confirm It Webhook.', 'success');
+      }
+    } catch {}
+  };
+
+  const handleCopyConfirmItWebhookUrl = () => {
+    const urlToCopy = getConfirmItWebhookUrl();
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(urlToCopy).then(() => {
+        setCopiedConfirmItWebhook(true);
+        setTimeout(() => setCopiedConfirmItWebhook(false), 2000);
+      });
+    }
   };
 
   const handleTestConnection = async () => {
@@ -1101,9 +1304,17 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
           setTestResult({ success: false, message: 'يرجى إدخال معرّف المتجر السري أو رابط Confirm It أولاً.' });
           return;
         }
+        const authHeaders = getConfirmItAuthHeaders();
+        if (!authHeaders.Authorization) {
+          setTestResult({
+            success: false,
+            message: 'انتهت جلسة الدخول أو لم يتم تسجيل الدخول عبر الخادم. يرجى تسجيل الخروج ثم إعادة تسجيل الدخول من جديد.'
+          });
+          return;
+        }
         const res = await fetch('/api/v1/confirmit/test', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json', ...getConfirmItAuthHeaders() },
+          headers: { 'Content-Type': 'application/json', ...authHeaders },
           body: JSON.stringify({
             storeId,
             targetKeyOrUrl: targetInput,
@@ -1121,7 +1332,9 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
           const statusHint = typeof data.statusCode === 'number'
             ? ` (HTTP ${data.statusCode})`
             : ` (HTTP ${res.status})`;
-          const errorMessage = data.error || data.message || 'تعذر الاتصال بخادم Confirm It.';
+          const errorMessage = res.status === 401
+            ? 'انتهت جلسة الدخول أو غير مصرح بها. يرجى تسجيل الخروج وإعادة تسجيل الدخول من جديد.'
+            : (data.error || data.message || 'تعذر الاتصال بخادم Confirm It.');
           setTestResult({
             success: false,
             message: `${errorMessage}${statusHint}`
@@ -2326,6 +2539,115 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
                                   </p>
                                </div>
 
+                               {/* Session Login + Webhook Sync Card */}
+                               <div className="p-3.5 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800/70 rounded-xl space-y-3">
+                                 <div className="text-right">
+                                   <span className="text-xs font-black text-emerald-900 dark:text-emerald-200 block">
+                                     ربط السحب التلقائي للردود من Confirm It (إلزامي لتحديث الحالات)
+                                   </span>
+                                   <span className="text-[10px] text-emerald-700 dark:text-emerald-400 leading-relaxed block">
+                                     تتطلب منصة Confirm It تسجيل دخول لقراءة ردود العملاء. أدخل بيانات حسابك في Confirm It لمرة واحدة (تُحفظ جلسة القراءة على الخادم فقط دون حفظ كلمة المرور) ليتم سحب التأكيدات والإلغاءات تلقائياً عند التحديث:
+                                   </span>
+                                 </div>
+
+                                 {(storeData?.settings?.confirmItConfig?.sessionConnected || storeData?.settings?.confirmItConfig?.sessionConnectedEmail) && !confirmItEditingSession ? (
+                                   <div className="flex flex-wrap items-center justify-between gap-2 p-2.5 bg-white dark:bg-slate-800 border border-emerald-300 dark:border-emerald-700 rounded-lg">
+                                     <div className="flex items-center gap-2 text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                                       <CheckCircle2 className="w-4 h-4 flex-shrink-0" />
+                                       <span>متصل للسحب التلقائي: {storeData.settings.confirmItConfig.sessionConnectedEmail || 'حساب Confirm It'}</span>
+                                     </div>
+                                     <div className="flex items-center gap-1.5">
+                                       <button
+                                         type="button"
+                                         onClick={() => setConfirmItEditingSession(true)}
+                                         className="px-2.5 py-1 text-[11px] font-bold bg-slate-100 dark:bg-slate-700 hover:bg-slate-200 text-slate-700 dark:text-slate-200 rounded-md"
+                                       >
+                                         تغيير الحساب
+                                       </button>
+                                       <button
+                                         type="button"
+                                         onClick={handleDisconnectConfirmItSession}
+                                         disabled={connectingConfirmItSession}
+                                         className="px-2.5 py-1 text-[11px] font-bold bg-rose-50 hover:bg-rose-100 text-rose-700 rounded-md"
+                                       >
+                                         فصل الجلسة
+                                       </button>
+                                     </div>
+                                   </div>
+                                 ) : (
+                                   <div className="space-y-2">
+                                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                                       <input
+                                         type="email"
+                                         placeholder="البريد الإلكتروني في Confirm It"
+                                         value={confirmItEmail}
+                                         onChange={(e) => setConfirmItEmail(e.target.value)}
+                                         autoComplete="off"
+                                         className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none font-mono"
+                                         dir="ltr"
+                                       />
+                                       <input
+                                         type="password"
+                                         placeholder="كلمة مرور Confirm It"
+                                         value={confirmItPassword}
+                                         onChange={(e) => setConfirmItPassword(e.target.value)}
+                                         autoComplete="new-password"
+                                         className="w-full px-3 py-2 text-xs bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none font-mono"
+                                         dir="ltr"
+                                       />
+                                     </div>
+                                     <button
+                                       type="button"
+                                       onClick={handleConnectConfirmItSession}
+                                       disabled={connectingConfirmItSession}
+                                       className="w-full py-2 text-xs font-black bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg transition-all disabled:opacity-50 flex items-center justify-center gap-1.5"
+                                     >
+                                       {connectingConfirmItSession ? <RefreshCw className="w-3.5 h-3.5 animate-spin" /> : <Cable className="w-3.5 h-3.5" />}
+                                       {connectingConfirmItSession ? 'جاري ربط الحساب ومزامنة الطلبات...' : 'ربط حساب Confirm It ومزامنة الطلبات الآن'}
+                                     </button>
+                                   </div>
+                                 )}
+
+                                 {confirmItSessionResult && (
+                                   <div className={`p-2.5 rounded-lg text-[11px] font-bold border ${confirmItSessionResult.success ? 'bg-emerald-100/80 border-emerald-300 text-emerald-900 dark:bg-emerald-900/40 dark:text-emerald-200' : 'bg-rose-50 border-rose-200 text-rose-800 dark:bg-rose-950/40 dark:text-rose-200'}`}>
+                                     {confirmItSessionResult.message}
+                                   </div>
+                                 )}
+
+                                 {/* Optional Webhook Push URL */}
+                                 <div className="pt-2 border-t border-emerald-200/80 dark:border-emerald-800/50 space-y-1.5">
+                                   <div className="flex items-center justify-between">
+                                     <span className="text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                                       أو أضف رابط Webhook التالي داخل Confirm It (للتحديث اللحظي الفوري):
+                                     </span>
+                                     <button
+                                       type="button"
+                                       onClick={handleRotateConfirmItWebhookSecret}
+                                       className="text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+                                     >
+                                       تجديد الرمز
+                                     </button>
+                                   </div>
+                                   <div className="flex gap-1.5">
+                                     <input
+                                       type="text"
+                                       readOnly
+                                       value={getConfirmItWebhookUrl()}
+                                       className="flex-1 px-2.5 py-1.5 text-[10px] bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg font-mono text-slate-600 dark:text-slate-300"
+                                       dir="ltr"
+                                     />
+                                     <button
+                                       type="button"
+                                       onClick={handleCopyConfirmItWebhookUrl}
+                                       className="px-3 py-1.5 text-[11px] font-bold bg-slate-800 hover:bg-black text-white rounded-lg flex items-center gap-1 whitespace-nowrap"
+                                     >
+                                       {copiedConfirmItWebhook ? <Check className="w-3 h-3" /> : <Copy className="w-3 h-3" />}
+                                       {copiedConfirmItWebhook ? 'تم النسخ' : 'نسخ'}
+                                     </button>
+                                   </div>
+                                 </div>
+                               </div>
+
                                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
                                  <div className="flex items-center justify-between p-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl">
                                    <div className="pl-2">
@@ -2350,6 +2672,89 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
                                    <span className="text-[10px] text-slate-500">يرسل قيمة الشحن منفصلة مع الإجمالي الشامل للشحن</span>
                                  </div>
                                  <ToggleButton active={confirmItIncludeShipping} onToggle={() => setConfirmItIncludeShipping(v => !v)} variant="emerald" />
+                               </div>
+
+                               {/* Workflow automation matching Meta WhatsApp API */}
+                               <div className="p-3.5 bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 rounded-xl space-y-3">
+                                 <div className="text-right">
+                                   <span className="text-xs font-black text-slate-800 dark:text-slate-100 block">
+                                     إجراءات تغيير حالة الطلب تلقائياً حسب رد العميل على واتساب
+                                   </span>
+                                   <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                     تطبق نفس خطوات الأتمتة التلقائية وتُسجَّل في الملاحظات وسجل التدقيق عند كل إجراء
+                                   </span>
+                                 </div>
+
+                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                   <div className="space-y-1">
+                                     <label className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 block">
+                                       عند تأكيد العميل للطلب
+                                     </label>
+                                     <select
+                                       value={confirmItConfirmedStatus}
+                                       onChange={(e) => setConfirmItConfirmedStatus(e.target.value as any)}
+                                       className="w-full px-3 py-2 text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none"
+                                     >
+                                       <option value="قيد_التنفيذ">تحويل إلى «قيد التنفيذ» (جاهز للشحن)</option>
+                                       <option value="مؤكد">تحويل إلى «مؤكد»</option>
+                                       <option value="keep">إبقاء الحالة كما هي</option>
+                                     </select>
+                                   </div>
+
+                                   <div className="space-y-1">
+                                     <label className="text-[11px] font-bold text-rose-700 dark:text-rose-400 block">
+                                       عند إلغاء العميل للطلب
+                                     </label>
+                                     <select
+                                       value={confirmItCancelledStatus}
+                                       onChange={(e) => setConfirmItCancelledStatus(e.target.value as any)}
+                                       className="w-full px-3 py-2 text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-rose-500 outline-none"
+                                     >
+                                       <option value="ملغي">تحويل إلى «ملغي»</option>
+                                       <option value="في_انتظار_المكالمة">تحويل إلى «في انتظار المكالمة»</option>
+                                       <option value="مؤجل">تحويل إلى «مؤجل»</option>
+                                       <option value="keep">إبقاء الحالة كما هي</option>
+                                     </select>
+                                   </div>
+
+                                   <div className="space-y-1">
+                                     <label className="text-[11px] font-bold text-amber-700 dark:text-amber-400 block">
+                                       عند عدم رد العميل (مبيردش)
+                                     </label>
+                                     <select
+                                       value={confirmItUnreachableStatus}
+                                       onChange={(e) => setConfirmItUnreachableStatus(e.target.value as any)}
+                                       className="w-full px-3 py-2 text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-amber-500 outline-none"
+                                     >
+                                       <option value="في_انتظار_المكالمة">تحويل إلى «في انتظار المكالمة»</option>
+                                       <option value="مؤجل">تحويل إلى «مؤجل»</option>
+                                       <option value="keep">إبقاء الحالة كما هي</option>
+                                     </select>
+                                   </div>
+
+                                   <div className="space-y-1">
+                                     <label className="text-[11px] font-bold text-indigo-700 dark:text-indigo-400 block">
+                                       عند طلب المساعدة أو تعديل البيانات
+                                     </label>
+                                     <select
+                                       value={confirmItHelpStatus}
+                                       onChange={(e) => setConfirmItHelpStatus(e.target.value as any)}
+                                       className="w-full px-3 py-2 text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-indigo-500 outline-none"
+                                     >
+                                       <option value="في_انتظار_المكالمة">تحويل إلى «في انتظار المكالمة»</option>
+                                       <option value="مؤجل">تحويل إلى «مؤجل»</option>
+                                       <option value="keep">إبقاء الحالة كما هي</option>
+                                     </select>
+                                   </div>
+                                 </div>
+
+                                 <div className="flex items-center justify-between p-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl">
+                                   <div className="pl-2">
+                                     <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block">إنشاء شحنة بوسطة تلقائياً عند تأكيد العميل</span>
+                                     <span className="text-[10px] text-slate-500">يُصدر بوليصة بوسطة تلقائياً للطلبات المؤكدة إذا كانت شركة الشحن «بوسطة» ولم تُصدر بوليصة بعد</span>
+                                   </div>
+                                   <ToggleButton active={confirmItAutoCreateBosta} onToggle={() => setConfirmItAutoCreateBosta(v => !v)} variant="emerald" />
+                                 </div>
                                </div>
 
                                <div className="space-y-1.5 pt-1 border-t border-slate-200 dark:border-slate-700">

@@ -102,7 +102,8 @@ export class BostaAdapter implements ShippingAdapter {
   }
 
   async getAwb(trackingNumber: string, config?: BostaConfig, order?: Order): Promise<{ success: boolean; data?: string; error?: string }> {
-    return bostaService.getAwb(trackingNumber, config?.apiKey, config?.environment === 'staging');
+    const brandName = order?.subSenderName || order?.merchantBrandName || order?.merchantName;
+    return bostaService.getAwb(trackingNumber, config?.apiKey, config?.environment === 'staging', brandName, config?.businessId);
   }
 
   getCarrierName(): string {

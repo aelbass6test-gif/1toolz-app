@@ -3,7 +3,15 @@ import { useNavigate, useLocation } from 'react-router-dom';
 import { Order, OrderItem, Settings, User, CustomerProfile, Store, OrderStatus, MaintenanceRequest, AdvancePaymentHistoryLog } from '../types';
 import { OrderForm, NewOrderState } from './OrderForm';
 import { INITIAL_SETTINGS } from '../constants';
-import { getLatestProductCost, calculateInsuranceFee, getStandardShippingFee, calculateCodFee } from '../utils/financials';
+import {
+    getLatestProductCost,
+    calculateInsuranceFee,
+    calculateCodFee,
+    calculateBostaVat,
+    getEffectiveInspectionFee,
+    getEffectiveInsuranceRate,
+    getOrderCollectionAmount
+} from '../utils/financials';
 import { OrderPreConfirmationModal } from './OrderPreConfirmationModal';
 import { OrderConfirmationSummary } from './OrderConfirmationSummary';
 import { triggerWebhooks } from '../utils/webhook';
@@ -253,34 +261,18 @@ const CreateOrderPage: React.FC<CreateOrderPageProps> = ({
         confirmingOrderRef.current = true;
         const orderToAdd = orderToConfirm;
         
-        // Calculate exact customer billing/collection amount to save in totalPrice
-        const compFees = settings?.companySpecificFees?.[orderToAdd.shippingCompany];
-        const inspectionFee = (orderToAdd.includeInspectionFee !== false && orderToAdd.allowOpenShipment !== false) ? (compFees?.useCustomFees ? compFees.inspectionFee : settings.inspectionFee) : 0;
-        const insuranceRate = orderToAdd.isInsured ? (compFees?.useCustomFees ? compFees.insuranceFeePercent : settings.insuranceFeePercent) : 0;
+        // Calculate exact carrier expenses & canonical customer COD for totalPrice
+        const allowInspection = orderToAdd.includeInspectionFee !== false && orderToAdd.allowOpenShipment !== false;
+        const inspectionFee = allowInspection ? getEffectiveInspectionFee(orderToAdd as Order, settings) : 0;
+        const insuranceRate = orderToAdd.isInsured ? getEffectiveInsuranceRate(orderToAdd as Order, settings) : 0;
         const insuranceFee = calculateInsuranceFee(orderToAdd as Order, insuranceRate, settings);
-        const safeAdvance = Number((orderToAdd as any).advancePayment) || 0;
-        
-        const useCustom = compFees?.useCustomFees ?? false;
-        const isCompanyBosta = orderToAdd.shippingCompany ? (orderToAdd.shippingCompany.toLowerCase().includes('bosta') || orderToAdd.shippingCompany.includes('بوسطة') || orderToAdd.shippingCompany.includes('بوسطه')) : false;
-        const defaultVatRate = isCompanyBosta ? 0.14 : 0;
-        const vatRate = useCustom ? (compFees?.shippingVatRate ?? defaultVatRate) : (settings.shippingVatRate ?? defaultVatRate);
-        const vatBasis = useCustom ? (compFees?.vatBasis || 'shipping_only') : (settings?.vatBasis || 'shipping_only');
-        const hasVat = useCustom ? (compFees?.enableVat !== false) : true;
-        const insuranceValueForVat = (vatBasis === 'shipping_and_insurance' || vatBasis === 'shipping_insurance_and_cod') ? insuranceFee : 0;
         const codFee = calculateCodFee(orderToAdd as Order, settings);
-        const codValueForVat = vatBasis === 'shipping_insurance_and_cod' ? codFee : 0;
-        const useStandard = orderToAdd.vatOnStandardShipping === true;
-        const standardShippingFee = useStandard ? getStandardShippingFee(orderToAdd as Order, settings) : (orderToAdd.shippingFee || 0);
-        const taxableBase = standardShippingFee + inspectionFee + insuranceValueForVat + codValueForVat;
-        const vatValue = hasVat ? (Math.round(taxableBase * vatRate * 100) / 100) : 0;
-        
-  const isMaintenance = orderToAdd.orderType === 'maintenance';
-        const basePrice = isMaintenance ? (Number((orderToAdd as any).maintenanceCost) || 0) : (orderToAdd.productPrice - (orderToAdd.discount || 0));
-        const baseTotal = basePrice + orderToAdd.shippingFee - safeAdvance + inspectionFee + insuranceFee + vatValue;
-        const returnCash = (orderToAdd.returnCashToCustomer && orderToAdd.cashToReturnAmount) ? Number(orderToAdd.cashToReturnAmount) : 0;
-        const finalCollectedTotal = orderToAdd.totalAmountOverride !== undefined && orderToAdd.totalAmountOverride !== null
-            ? Math.max(0, Math.round(Number(orderToAdd.totalAmountOverride)))
-            : baseTotal;
+        const vatValue = calculateBostaVat(orderToAdd as Order, insuranceFee, settings);
+        const finalCollectedTotal = getOrderCollectionAmount(
+            { ...(orderToAdd as Order), inspectionFee },
+            settings,
+            'cod'
+        );
 
         const id = `order-${Date.now()}`;
         

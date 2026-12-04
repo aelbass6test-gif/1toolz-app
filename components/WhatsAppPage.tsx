@@ -104,8 +104,7 @@ const WhatsAppPage: React.FC<WhatsAppPageProps> = ({ orders, settings, setSettin
     setSettings(s => {
       const updatedConfig = {
         ...s.whatsappConfig,
-        ...config,
-        isActive: true
+        ...config
       };
       
       // Prevent unnecessary parent renders if the config hasn't actually changed

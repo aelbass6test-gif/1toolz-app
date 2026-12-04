@@ -136,11 +136,36 @@ import {
   getEffectiveFlexShipConfig,
   isAllInclusiveSheetOrder,
   getBostaSheetActualCarrierFee,
+  getOrderCollectionAmount,
+  isPosOrDirectOrder,
+  isCancelledOrderWithShippingLoss,
+  hasRealCarrierWaybill,
 } from "../utils/financials";
 import { findBostaOutOfCoverageMatches, isBostaCarrierName } from "../utils/bostaOutOfCoverage";
 import { generateOrdersReportHTML } from "../utils/reportGenerator";
 import { triggerWebhooks } from "../utils/webhook";
-import { isConfirmItEnabled, maskConfirmItTarget, buildConfirmItOrderPayload, hasPendingConfirmItOrders, withConfirmItAutoSyncLock } from "../utils/confirmit";
+import {
+  isConfirmItEnabled,
+  isWhatsAppApiEnabled,
+  getActiveConfirmationProvider,
+  normalizeConfirmItStatus,
+  maskConfirmItTarget,
+  buildConfirmItOrderPayload,
+  hasPendingConfirmItOrders,
+  withConfirmItAutoSyncLock
+} from "../utils/confirmit";
+import {
+  shouldShowConfirmationBadge,
+  canSendOrderConfirmation,
+  getOrderCarrierActions,
+  isSheetImportedOrder,
+  isOrderTerminalStatus,
+  isOrderArchived,
+  archiveOrderPreservingStatus,
+  unarchiveOrderRestoringStatus,
+  isCarrierWaybillStatusLocked,
+  canManagerUnlockCarrierStatus,
+} from "../utils/orderActionRules";
 import { recordWebhookDeliveryLog } from "../services/webhookDispatcherService";
 import { printHTMLDirectly, printPdfBlob } from "../utils/printHelper";
 import { exportHTMLToPDF } from "../utils/pdfHelper";
@@ -150,29 +175,15 @@ import { OrderSlideOverDrawer } from "./OrderSlideOverDrawer";
 import { OrderWhatsAppChatModal } from "./OrderWhatsAppChatModal";
 import { ConfirmationModal } from "./ConfirmationModal";
 import { whatsappService } from "../utils/whatsappService";
-import { bostaService } from "../utils/bostaService";
+import { bostaService, resolveBostaLocationIdForBrand, resolveBostaBrandMatch } from "../utils/bostaService";
+import { buildBostaAwbPdfBlobWithBrand, resolveOrderBrandName, resolveConfiguredDefaultBrandName } from "../utils/bostaAwbBrandStamper";
 import { turboService } from "../utils/turboService";
 import { getShippingAdapter, ShippingAdapter } from "../utils/shippingAdapters";
 import { BostaTrackingModal } from "./BostaTrackingModal";
+import { extractTrackingSummary, resolveOrderAttemptsInfo, getOrderCarrierExceptionAlert } from "../utils/trackingHelpers";
 import { inAppConfirm, inAppAlert, inAppToast } from "../utils/inAppAlert";
 import { BulkOrderSettlementModal } from "./BulkOrderSettlementModal";
-import {
-  AreaChart,
-  Area,
-  LineChart,
-  Line,
-  BarChart,
-  Bar,
-  PieChart,
-  Pie,
-  Cell,
-  XAxis,
-  YAxis,
-  CartesianGrid,
-  Tooltip,
-  Legend,
-  ResponsiveContainer,
-} from "recharts";
+import { OrdersAnalyticsDashboard } from "./OrdersAnalyticsDashboard";
 import * as XLSX from "xlsx";
 
 const containerVariants = {
@@ -206,37 +217,12 @@ const PAYMENT_STATUSES: PaymentStatus[] = [
 const getCustomerDisplayName = (name?: string | null): string =>
   String(name || "").replace(/\s*[-–—]+\s*$/u, "").trim();
 
-const getConfirmationProvider = (settings: Settings): 'Confirm It' | 'Akked' | 'WhatsApp API' | null => {
-  if (isConfirmItEnabled(settings)) return 'Confirm It';
-
-  const connectedPlatforms = settings.connectedPlatforms || [];
-  const platformConfigs = (settings as any).platformConfigs || {};
-  const akkedLinked = Boolean(
-    settings.akkedIntegration?.isActive && settings.akkedIntegration?.apiKey
-  ) || Boolean(
-    connectedPlatforms.includes('akked') &&
-    (platformConfigs.akked?.apiKey || platformConfigs.akked?.isActive !== false)
-  ) || Boolean(
-    (settings.storeWebhooks || []).some((webhook: any) =>
-      webhook?.isActive !== false && String(webhook?.url || '').toLowerCase().includes('akked')
-    )
-  );
-  if (akkedLinked) return 'Akked';
-
-  const whatsappLinked = Boolean(
-    settings.whatsappConfig?.isActive ||
-    settings.whatsappConfig?.accessToken ||
-    settings.whatsappConfig?.token ||
-    settings.whatsappConfig?.isConnected ||
-    settings.whatsappConfig?.phoneNumberId
-  );
-  if (whatsappLinked) return 'WhatsApp API';
-  return null;
-};
+const getConfirmationProvider = (settings: Settings): 'Confirm It' | 'Akked' | 'WhatsApp API' | null =>
+  getActiveConfirmationProvider(settings);
 
 const getConfirmationStatusMeta = (order: Order, settings: Settings): {
   key: 'pending' | 'confirmed' | 'cancelled' | 'help' | 'failed' | 'unsent';
-  provider: 'Confirm It' | 'Akked' | 'WhatsApp API';
+  provider: 'Confirm It' | 'Akked' | 'WhatsApp API' | 'التأكيد';
   label: string;
   className: string;
   title: string;
@@ -247,6 +233,7 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
   const confirmedVia = String(orderAny.confirmedVia || '').toLowerCase();
   const cancelledVia = String(orderAny.cancelledVia || '').toLowerCase();
   const providerKey = provider.toLowerCase();
+  const normalizedRemote = normalizeConfirmItStatus(sync?.remoteStatus);
   const whatsappLogs = Array.isArray(orderAny.whatsappLogs)
     ? orderAny.whatsappLogs
     : Array.isArray(orderAny.whatsapp_logs)
@@ -263,7 +250,7 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
       title: 'العميل طلب المساعدة عبر Confirm It',
     };
   }
-  if (confirmedVia.includes(providerKey) || (provider === 'Confirm It' && sync?.remoteStatus === 'confirmed') || order.status === 'مؤكد') {
+  if (confirmedVia.includes(providerKey) || (provider === 'Confirm It' && normalizedRemote === 'confirmed')) {
     return {
       key: 'confirmed',
       provider,
@@ -272,7 +259,7 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
       title: `تم تأكيد الطلب عبر ${provider}`,
     };
   }
-  if (cancelledVia.includes(providerKey) || (provider === 'Confirm It' && sync?.remoteStatus === 'cancelled') || order.status === 'ملغي') {
+  if (cancelledVia.includes(providerKey) || (provider === 'Confirm It' && normalizedRemote === 'cancelled')) {
     return {
       key: 'cancelled',
       provider,
@@ -282,7 +269,7 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
     };
   }
   if (
-    (provider === 'Confirm It' && (sync?.status === 'failed' || sync?.remoteStatus === 'unreachable')) ||
+    (provider === 'Confirm It' && (sync?.status === 'failed' || normalizedRemote === 'unreachable')) ||
     (provider === 'WhatsApp API' && lastWhatsAppLog?.status === 'failed')
   ) {
     return {
@@ -294,15 +281,42 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
     };
   }
   if (
-    (provider === 'Confirm It' && (sync?.status === 'sent' || sync?.status === 'already_exists' || sync?.remoteStatus === 'pending')) ||
+    (provider === 'Confirm It' && (sync?.status === 'sent' || sync?.status === 'already_exists' || normalizedRemote === 'pending')) ||
     (provider === 'WhatsApp API' && lastWhatsAppLog?.status === 'sent')
   ) {
+    if (order.status === 'ملغي') {
+      return {
+        key: 'cancelled',
+        provider,
+        label: 'ملغي يدوياً (بانتظار الرد سابقاً)',
+        className: 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+        title: `أُرسل الطلب إلى ${provider} ثم أُلغي يدوياً قبل رد العميل`,
+      };
+    }
     return {
       key: 'pending',
       provider,
       label: 'بانتظار التأكيد',
       className: 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-700',
       title: `تم إرسال الطلب إلى ${provider} وبانتظار رد العميل`,
+    };
+  }
+  if (order.status === 'مؤكد') {
+    return {
+      key: 'confirmed',
+      provider: 'التأكيد',
+      label: 'تم التأكيد يدوياً',
+      className: 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700',
+      title: 'تم تأكيد الطلب يدوياً من لوحة التحكم',
+    };
+  }
+  if (order.status === 'ملغي') {
+    return {
+      key: 'cancelled',
+      provider: 'التأكيد',
+      label: 'ملغي قبل التأكيد',
+      className: 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+      title: `تم إلغاء الطلب قبل الشحن ولم يُؤكَّد عبر ${provider}`,
     };
   }
   return {
@@ -513,11 +527,15 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   const confirmItAutoSyncEnabled = isConfirmItEnabled(settings);
   const confirmItHasPendingOrders = hasPendingConfirmItOrders(orders);
   const onRefreshRef = useRef(onRefresh);
+  const setOrdersRef = useRef(setOrders);
   const activeStoreIdRef = useRef(activeStore?.id);
   onRefreshRef.current = onRefresh;
+  setOrdersRef.current = setOrders;
   activeStoreIdRef.current = activeStore?.id;
   const [confirmItRefreshVersion, setConfirmItRefreshVersion] = useState(0);
   const confirmItForceSyncRef = useRef(false);
+  const confirmItInitialSyncedStoreRef = useRef<string | null>(null);
+  const confirmItAuthWarnedRef = useRef<string | null>(null);
   const [searchTerm, setSearchTerm] = useState("");
   useEffect(() => {
     if (defaultShowAdd) {
@@ -739,33 +757,130 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     const storeId = activeStore?.id;
     const token = getCfAuthToken();
     if (!storeId || !token || !confirmItAutoSyncEnabled || !confirmItHasPendingOrders) return;
-    if (typeof navigator !== "undefined" && !navigator.onLine) return;
-    const force = confirmItForceSyncRef.current;
+
+    const runConfirmItSync = async (options: { force?: boolean; cooldownMs?: number } = {}) => {
+      if (typeof navigator !== "undefined" && !navigator.onLine) return;
+      const latestToken = getCfAuthToken();
+      if (!latestToken) return;
+      await withConfirmItAutoSyncLock(storeId, async () => {
+        try {
+          const response = await fetch("/api/v1/confirmit/sync-statuses", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${latestToken}`,
+            },
+            body: JSON.stringify({ storeId }),
+          });
+          const data = await response.json().catch(() => ({}));
+          if (!response.ok || !data?.success) {
+            if (data?.requiresAuth || response.status === 401) {
+              if (confirmItAuthWarnedRef.current !== storeId) {
+                confirmItAuthWarnedRef.current = storeId;
+                inAppToast(
+                  "مزامنة حالات Confirm It تحتاج ربط حساب Confirm It أو رابط Webhook من صفحة التطبيقات -> Confirm It.",
+                  "warning"
+                );
+              }
+              return;
+            }
+            throw new Error(data?.error || `HTTP ${response.status}`);
+          }
+          confirmItAuthWarnedRef.current = null;
+          if (activeStoreIdRef.current !== storeId) return;
+
+          const patches: any[] = Array.isArray(data.syncedOrders) && data.syncedOrders.length > 0
+            ? data.syncedOrders
+            : Array.isArray(data.updatedOrders)
+            ? data.updatedOrders
+            : [];
+          if (patches.length > 0) {
+            const patchById = new Map(patches.map((p: any) => [String(p.id), p]));
+            setOrdersRef.current((prev) => {
+              let anyChanged = false;
+              const next = prev.map((order) => {
+                const patch = patchById.get(String(order.id));
+                if (!patch) return order;
+                const sameRemote =
+                  order.confirmItSync?.remoteStatus === patch.confirmItSync?.remoteStatus &&
+                  Boolean(order.confirmItSync?.helpRequested) === Boolean(patch.confirmItSync?.helpRequested) &&
+                  order.status === (patch.status ?? order.status) &&
+                  order.waybillNumber === (patch.waybillNumber ?? order.waybillNumber) &&
+                  order.bostaTrackingNumber === (patch.bostaTrackingNumber ?? order.bostaTrackingNumber) &&
+                  (patch.shippingAndInsuranceDeducted === undefined || order.shippingAndInsuranceDeducted === patch.shippingAndInsuranceDeducted) &&
+                  (patch.inspectionFeeDeducted === undefined || order.inspectionFeeDeducted === patch.inspectionFeeDeducted) &&
+                  (patch.returnFeeDeducted === undefined || order.returnFeeDeducted === patch.returnFeeDeducted);
+                if (sameRemote) return order;
+                anyChanged = true;
+                const orderAny = order as any;
+                return {
+                  ...order,
+                  status: patch.status ?? order.status,
+                  confirmItSync: patch.confirmItSync ?? order.confirmItSync,
+                  confirmedAt: patch.confirmedAt ?? order.confirmedAt,
+                  ...(patch.confirmedVia !== undefined ? { confirmedVia: patch.confirmedVia } : orderAny.confirmedVia !== undefined ? { confirmedVia: orderAny.confirmedVia } : {}),
+                  ...(patch.cancelledAt !== undefined ? { cancelledAt: patch.cancelledAt } : orderAny.cancelledAt !== undefined ? { cancelledAt: orderAny.cancelledAt } : {}),
+                  ...(patch.cancelledVia !== undefined ? { cancelledVia: patch.cancelledVia } : orderAny.cancelledVia !== undefined ? { cancelledVia: orderAny.cancelledVia } : {}),
+                  cancellationReason: patch.cancellationReason ?? order.cancellationReason,
+                  notes: patch.notes ?? order.notes,
+                  internalNotes: patch.internalNotes ?? order.internalNotes,
+                  auditLogs: patch.auditLogs ?? order.auditLogs,
+                  confirmationLogs: patch.confirmationLogs ?? order.confirmationLogs,
+                  waybillNumber: patch.waybillNumber ?? order.waybillNumber,
+                  bostaTrackingNumber: patch.bostaTrackingNumber ?? order.bostaTrackingNumber,
+                  bostaDeliveryId: patch.bostaDeliveryId ?? order.bostaDeliveryId,
+                  ...(patch.shippingAndInsuranceDeducted !== undefined ? { shippingAndInsuranceDeducted: patch.shippingAndInsuranceDeducted } : {}),
+                  ...(patch.inspectionFeeDeducted !== undefined ? { inspectionFeeDeducted: patch.inspectionFeeDeducted } : {}),
+                  ...(patch.returnFeeDeducted !== undefined ? { returnFeeDeducted: patch.returnFeeDeducted } : {}),
+                  ...(patch.shippingPointsRefundedAt !== undefined ? { shippingPointsRefundedAt: patch.shippingPointsRefundedAt } : {}),
+                  updatedAt: patch.updatedAt ?? order.updatedAt,
+                } as Order;
+              });
+              return anyChanged ? next : prev;
+            });
+          } else if (Number(data.updatedCount || 0) > 0) {
+            await onRefreshRef.current?.();
+          }
+        } catch (error) {
+          console.warn("[CONFIRM-IT-AUTO-SYNC] Status refresh failed:", error);
+        }
+      }, options);
+    };
+
+    // Always force-pull once on fresh page load / browser refresh so F5 immediately reflects WhatsApp replies.
+    const isInitialMountForStore = confirmItInitialSyncedStoreRef.current !== storeId;
+    if (isInitialMountForStore) {
+      confirmItInitialSyncedStoreRef.current = storeId;
+    }
+    const force = confirmItForceSyncRef.current || isInitialMountForStore;
     confirmItForceSyncRef.current = false;
-    const syncStatuses = async () => withConfirmItAutoSyncLock(storeId, async () => {
-      try {
-        const response = await fetch("/api/v1/confirmit/sync-statuses", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            Authorization: `Bearer ${token}`,
-          },
-          body: JSON.stringify({ storeId }),
-        });
-        const data = await response.json().catch(() => ({}));
-        if (!response.ok || !data?.success) {
-          throw new Error(data?.error || `HTTP ${response.status}`);
-        }
-        // Only fetch the store again when the server actually persisted changes.
-        if (Number(data.updatedCount || 0) > 0 && activeStoreIdRef.current === storeId) {
-          await onRefreshRef.current?.();
-        }
-      } catch (error) {
-        console.warn("[CONFIRM-IT-AUTO-SYNC] Status refresh failed:", error);
+    void runConfirmItSync({ force, cooldownMs: 15_000 });
+
+    // Auto-pull when the user returns from WhatsApp / Confirm It tab.
+    const handleTabReturn = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+        void runConfirmItSync({ cooldownMs: 15_000 });
       }
-    }, { force });
-    // Refresh-only: one pull per store per minute, with atomic cross-tab exclusion where supported.
-    void syncStatuses();
+    };
+    const handleWindowFocus = () => {
+      void runConfirmItSync({ cooldownMs: 15_000 });
+    };
+
+    // Live background polling every 30s while the Orders tab is visible and pending orders exist.
+    const intervalId = window.setInterval(() => {
+      if (typeof document === "undefined" || document.visibilityState === "visible") {
+        void runConfirmItSync({ cooldownMs: 25_000 });
+      }
+    }, 30_000);
+
+    document.addEventListener("visibilitychange", handleTabReturn);
+    window.addEventListener("focus", handleWindowFocus);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", handleTabReturn);
+      window.removeEventListener("focus", handleWindowFocus);
+    };
   }, [activeStore?.id, confirmItAutoSyncEnabled, confirmItHasPendingOrders, confirmItRefreshVersion]);
 
   const handleManualRefresh = async () => {
@@ -869,11 +984,17 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   const [displayDensity, setDisplayDensity] = useState<'comfortable' | 'compact'>(() => {
     return (localStorage.getItem('orders_display_density') as 'comfortable' | 'compact') || 'comfortable';
   });
-  const [smartActionFilter, setSmartActionFilter] = useState<'all' | 'high_risk' | 'pending_bosta' | 'pending_compensation' | 'pending_confirmation' | 'uncollected_cod'>('all');
+  const [smartActionFilter, setSmartActionFilter] = useState<'all' | 'high_risk' | 'pending_bosta' | 'pending_compensation' | 'pending_confirmation' | 'uncollected_cod' | 'carrier_exception'>('all');
+  const [unlockedWaybillOrderIds, setUnlockedWaybillOrderIds] = useState<Set<string>>(new Set());
+  const canUnlockWaybillStatus = useMemo(
+    () => canManagerUnlockCarrierStatus(currentUser, activeStore),
+    [currentUser, activeStore]
+  );
   
   // Real Bosta Shipping Integration States
   const [bostaTrackingOrder, setBostaTrackingOrder] = useState<Order | null>(null);
   const [bostaTrackingNumber, setBostaTrackingNumber] = useState<string | null>(null);
+  const [bostaModalInitialTab, setBostaModalInitialTab] = useState<'tracking' | 'notify' | 'manage'>('tracking');
   const [isBostaLoading, setIsBostaLoading] = useState<string | null>(null);
   const [confirmItLoadingId, setConfirmItLoadingId] = useState<string | null>(null);
   const [sentWhatsAppOrders, setSentWhatsAppOrders] = useState<Set<string>>(new Set());
@@ -985,6 +1106,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   };
 
   const handleSendToConfirmIt = async (order: Order) => {
+    if (!canSendOrderConfirmation(order)) {
+      inAppToast("لا يمكن إرسال هذا الطلب للتأكيد (مستورد أو معتمد من الشحن أو تجاوز مرحلة التأكيد).", "warning");
+      return;
+    }
     if (!activeStore?.id) {
       inAppToast("تعذر تحديد المتجر الحالي.", "error");
       return;
@@ -1066,9 +1191,17 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   };
 
   const handleSendWhatsAppAPI = async (order: Order, templateId: string, silent = false) => {
-    const isWaConfigured = settings.whatsappConfig?.isActive || settings.whatsappConfig?.accessToken || settings.whatsappConfig?.token || settings.whatsappConfig?.isConnected || settings.whatsappConfig?.phoneNumberId;
+    if (templateId === 'confirm' && !canSendOrderConfirmation(order)) {
+      if (!silent) inAppToast('لا يمكن إرسال رسالة تأكيد لهذا الطلب لأنه مستورد من الشيت أو تجاوز مرحلة التأكيد.', 'warning');
+      return;
+    }
+    if (templateId === 'shipping' && !getOrderCarrierActions(order).canSendCarrierTrackingNotification) {
+      if (!silent) inAppToast('إرسال إشعار التتبع متاح فقط للشحنات النشطة غير المقفولة أو المنتهية.', 'warning');
+      return;
+    }
+    const isWaConfigured = isWhatsAppApiEnabled(settings);
     if (!isWaConfigured) {
-      if (!silent) alert('نظام الواتساب API غير مفعل. يرجى تفعيله من صفحة الواتساب.');
+      if (!silent) inAppToast('نظام Meta WhatsApp API غير مفعل حالياً.', 'warning');
       return;
     }
 
@@ -1137,6 +1270,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
   // Unified Shipping Adapter Handler
   const handleSendToShipping = async (order: Order, preferredCarrier?: string) => {
+    if (!getOrderCarrierActions(order).canDispatchToCarrier) {
+      inAppToast('لا يمكن إرسال هذا الطلب لشركة الشحن لأنه معتمد من الشيت أو منتهٍ أو لديه بوليصة بالفعل.', 'warning');
+      return;
+    }
     const carrierToUse = preferredCarrier || order.shippingCompany;
     const adapter = getShippingAdapter(carrierToUse);
     if (!adapter) {
@@ -1179,9 +1316,64 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
     setIsBostaLoading(order.id);
     try {
-      const orderToSend = preferredCarrier && order.shippingCompany !== carrierName
-        ? { ...order, shippingCompany: carrierName }
-        : order;
+      const enrichedItems = Array.isArray(order.items)
+        ? order.items.map((item) => {
+            const matchedProduct = (settings.products || []).find(
+              (p) => p.id === item.productId || p.name === item.name
+            );
+            if (!matchedProduct) return item;
+            const allProductImages = Array.from(
+              new Set([matchedProduct.thumbnail, ...(matchedProduct.images || [])].filter(Boolean))
+            ) as string[];
+            const resolvedShippingImages =
+              Array.isArray(item.shippingImages) && item.shippingImages.length > 0
+                ? item.shippingImages
+                : Array.isArray(matchedProduct.shippingImages) && matchedProduct.shippingImages.length > 0
+                ? matchedProduct.shippingImages
+                : matchedProduct.thumbnail
+                ? [matchedProduct.thumbnail]
+                : allProductImages.slice(0, 1);
+            return {
+              ...item,
+              shippingImages: resolvedShippingImages,
+              thumbnail: resolvedShippingImages[0] || item.thumbnail || matchedProduct.thumbnail || matchedProduct.images?.[0],
+              images: resolvedShippingImages.length > 0 ? resolvedShippingImages : ((item as any).images || matchedProduct.images),
+            };
+          })
+        : order.items;
+      const orderBrandLabel = resolveOrderBrandName(
+        order,
+        settings?.bostaConfig?.bostaBrands,
+        activeStore?.name || settings?.storeName,
+        settings?.bostaConfig
+      );
+      const matchedBostaBrand = resolveBostaBrandMatch(
+        orderBrandLabel,
+        settings?.bostaConfig?.bostaBrands,
+        order.bostaBrandId || settings?.bostaConfig?.defaultBrandId
+      );
+      const resolvedBrandLocId =
+        matchedBostaBrand?.returnLocationId ||
+        resolveBostaLocationIdForBrand(
+          orderBrandLabel,
+          settings?.bostaConfig?.businessLocations
+        );
+      const baseOrderWithImages = {
+        ...order,
+        items: enrichedItems,
+        ...(orderBrandLabel ? {
+          subSenderName: order.subSenderName || orderBrandLabel,
+          storeName: (order as any).storeName || orderBrandLabel
+        } : {}),
+        ...(matchedBostaBrand?._id ? { bostaBrandId: matchedBostaBrand._id } : {}),
+        ...(resolvedBrandLocId ? {
+          bostaBusinessLocationId: resolvedBrandLocId,
+          bostaReturnLocationId: order.bostaReturnLocationId || resolvedBrandLocId
+        } : {}),
+      };
+      const orderToSend = preferredCarrier && baseOrderWithImages.shippingCompany !== carrierName
+        ? { ...baseOrderWithImages, shippingCompany: carrierName }
+        : baseOrderWithImages;
 
       const res = await adapter.createShipment(orderToSend, config);
       if (res.success && res.waybillNumber) {
@@ -1218,18 +1410,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         const finalUpdatedOrder = { ...financialUpdatedOrder, stockDeducted };
 
         if (newTransactions.length > 0) {
-          setWallet((prev) => {
-            let newBalance = prev.balance || 0;
-            newTransactions.forEach((t) => {
-              if (t.type === "إيداع") newBalance += t.amount;
-              else if (t.type === "سحب") newBalance -= t.amount;
-            });
-            return {
-              ...prev,
-              balance: newBalance,
-              transactions: [...newTransactions, ...prev.transactions],
-            };
-          });
+          setWallet((prev) => appendWalletTransactions(prev, newTransactions));
         }
 
         setOrders((prev) =>
@@ -1239,7 +1420,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         addAuditLog(order.id, `إنشاء بوليصة ${carrierName} وتغيير الحالة تلقائياً`, `تم إنشاء البوليصة رقم ${trackingNum} بنجاح وتم تغيير حالة الطلب تلقائياً إلى "تم الإرسال"`);
 
         // Auto-send tracking link via WhatsApp API if configured
-        if (carrierName === 'بوسطة' && settings?.bostaConfig?.autoSendWhatsAppTracking && settings?.whatsappConfig?.isActive) {
+        if (carrierName === 'بوسطة' && settings?.bostaConfig?.autoSendWhatsAppTracking && isWhatsAppApiEnabled(settings)) {
           try {
             const trackingMsg = bostaService.formatTrackingMessage(
               order,
@@ -1264,7 +1445,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           } catch (waErr) {
             console.error('Error auto-sending Bosta tracking link via WhatsApp:', waErr);
           }
-        } else if (settings.whatsappConfig?.isActive && settings.whatsappConfig?.autoSendOnStatusChange) {
+        } else if (isWhatsAppApiEnabled(settings) && settings.whatsappConfig?.autoSendOnStatusChange) {
           try {
             handleSendWhatsAppAPI(finalUpdatedOrder, 'shipping', true);
           } catch (waErr) {
@@ -1304,9 +1485,9 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
 
   const handleCancelShipping = async (order: Order) => {
-    if (isSheetReconciledOrder(order)) {
+    if (isSheetReconciledOrder(order) || isOrderTerminalStatus(order)) {
       inAppToast(
-        "هذا الطلب معتمد آلياً من شركة الشحن وحالته مقفولة ولا يمكن إلغاء البوليصة يدوياً من هنا",
+        "لا يمكن إلغاء البوليصة لطلب معتمد من الشيت أو في حالة نهائية (مسلّم/مرتجع/ملغي)",
         "warning"
       );
       return;
@@ -1397,18 +1578,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         };
 
         if (newTransactions.length > 0) {
-          setWallet((prev) => {
-            let newBalance = prev.balance || 0;
-            newTransactions.forEach((t) => {
-              if (t.type === "إيداع") newBalance += t.amount;
-              else if (t.type === "سحب") newBalance -= t.amount;
-            });
-            return {
-              ...prev,
-              balance: newBalance,
-              transactions: [...newTransactions, ...prev.transactions],
-            };
-          });
+          setWallet((prev) => appendWalletTransactions(prev, newTransactions));
         }
 
         setOrders((prev) =>
@@ -1429,9 +1599,9 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   const handleCancelBostaDelivery = handleCancelShipping;
 
   const handleSyncShippingStatus = async (order: Order) => {
-    if (isSheetReconciledOrder(order)) {
+    if (isSheetReconciledOrder(order) || isOrderTerminalStatus(order)) {
       inAppToast(
-        "هذا الطلب حالته معتمدة ومقفولة آلياً من شركة الشحن ولا يمكن تعديلها يدوياً",
+        "هذا الطلب حالته معتمدة أو منتهية ولا يحتاج إلى مزامنة يدوية",
         "warning"
       );
       return;
@@ -1479,13 +1649,76 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
            else if (["picked", "out", "transit", "تم الارسال", "في الطريق", "مع المندوب", "مقبولة", "مقبول", "جارى التوصيل", "تم الشحن"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "تم_الارسال";
         }
 
-        const displayStatus = res.statusArabic || res.status || "تم جلب التحديث بنجاح";
+        const isTurboCarrier = carrierName === 'تربو';
+        const trackingPayload = res.data || {
+          status: res.status,
+          statusArabic: res.statusArabic,
+          timeline: res.timeline,
+        };
+        const syncedSummary = extractTrackingSummary(trackingPayload, order, isTurboCarrier);
+        const rawCode =
+          trackingPayload?.state?.code ??
+          trackingPayload?.status_code ??
+          trackingPayload?.statusCode ??
+          null;
+        const syncedAttempts = Math.max(
+          Number(order.deliveryAttempts) || 0,
+          syncedSummary.attemptsCount || 0
+        );
+        const syncedExceptionReason = !isTurboCarrier
+          ? (syncedSummary.translatedExceptionReason || syncedSummary.exceptionReason || undefined)
+          : undefined;
+        const syncedPromiseDate = !isTurboCarrier
+          ? (syncedSummary.deliveryPromiseDate || undefined)
+          : undefined;
+        const hasCarrierMetaUpdate =
+          syncedAttempts !== (Number(order.deliveryAttempts) || 0) ||
+          Boolean(syncedSummary.bostaDeliveryId && syncedSummary.bostaDeliveryId !== order.bostaDeliveryId) ||
+          Boolean(!isTurboCarrier && syncedSummary.status.raw && syncedSummary.status.raw !== (order as any).bostaStatus) ||
+          Boolean(syncedExceptionReason && syncedExceptionReason !== order.bostaReason) ||
+          Boolean(syncedPromiseDate && syncedPromiseDate !== order.bostaPromiseDate);
+
+        const displayStatus = res.statusArabic || res.status || syncedSummary.status.arabic || "تم جلب التحديث بنجاح";
 
         if (newStatus && newStatus !== order.status) {
-          updateOrderStatus(order.id, newStatus);
-          inAppToast(`تم تحديث حالة الطلب تلقائياً إلى "${newStatus}" بناءً على تحديثات ${carrierName} (${displayStatus})`, "success");
+          await updateOrderStatus(order.id, newStatus);
+        }
+
+        if (hasCarrierMetaUpdate) {
+          const nowSyncIso = new Date().toISOString();
+          setOrders((prev) =>
+            prev.map((o) =>
+              o.id === order.id
+                ? {
+                    ...o,
+                    deliveryAttempts: syncedAttempts,
+                    ...(syncedSummary.bostaDeliveryId && !o.bostaDeliveryId
+                      ? { bostaDeliveryId: syncedSummary.bostaDeliveryId }
+                      : {}),
+                    ...(!isTurboCarrier && syncedSummary.status.raw
+                      ? {
+                          bostaStatus: syncedSummary.status.raw,
+                          ...(Number.isFinite(Number(rawCode)) ? { bostaStatusCode: Number(rawCode) } : {}),
+                        }
+                      : {}),
+                    ...(syncedExceptionReason ? { bostaReason: syncedExceptionReason } : {}),
+                    ...(syncedPromiseDate ? { bostaPromiseDate: syncedPromiseDate } : {}),
+                    ...(isTurboCarrier && Number.isFinite(Number(rawCode))
+                      ? { turboStatus: Number(rawCode) }
+                      : {}),
+                    updatedAt: nowSyncIso,
+                  }
+                : o
+            )
+          );
+        }
+
+        if (newStatus && newStatus !== order.status) {
+          inAppToast(`تم تحديث حالة الطلب تلقائياً إلى "${newStatus}" بناءً على تحديثات ${carrierName} (${displayStatus}) · محاولات التوصيل: ${syncedAttempts}/3`, "success");
+        } else if (syncedAttempts !== (Number(order.deliveryAttempts) || 0)) {
+          inAppToast(`تم تحديث عدد محاولات التوصيل من ${carrierName} إلى ${syncedAttempts}/3 (${displayStatus})`, "success");
         } else {
-          inAppAlert(`حالة الشحنة الحالية في ${carrierName} هي: ${displayStatus} (الطلب متزامن بالفعل)`, { type: "info" });
+          inAppAlert(`حالة الشحنة الحالية في ${carrierName} هي: ${displayStatus} · محاولات التوصيل: ${syncedAttempts}/3 (الطلب متزامن بالفعل)`, { type: "info" });
         }
       } else {
         await inAppAlert(`فشل جلب التحديثات من ${carrierName}: ${res.error || 'تعذر العثور على بيانات التتبع للشحنة'}`, { type: "error" });
@@ -1499,7 +1732,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
   const handleSyncBostaStatus = handleSyncShippingStatus;
 
-  const handlePrintShippingAwb = async (order: Order) => {
+  const handlePrintShippingAwb = async (order: Order, awbTypeOverride?: 'A4' | 'A6') => {
     const isTurbo = Boolean(
       (order.shippingCompany && (
         order.shippingCompany.toLowerCase().includes('turbo') ||
@@ -1597,20 +1830,32 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       }
       setIsBostaLoading(order.id);
       try {
-        const res = await bostaService.getAwb(trackingNum, settings?.bostaConfig?.apiKey, settings?.bostaConfig?.environment === 'staging');
+        const orderBrandName = resolveOrderBrandName(
+          order,
+          settings?.bostaConfig?.bostaBrands,
+          activeStore?.name || settings?.storeName,
+          settings?.bostaConfig
+        );
+        const resolvedAwbType: 'A4' | 'A6' = awbTypeOverride || settings?.bostaConfig?.defaultAwbType || 'A4';
+        const res = await bostaService.getAwb(
+          trackingNum,
+          settings?.bostaConfig?.apiKey,
+          settings?.bostaConfig?.environment === 'staging',
+          orderBrandName,
+          settings?.bostaConfig?.businessId,
+          resolvedAwbType,
+          settings?.bostaConfig?.defaultAwbLang || 'ar'
+        );
         if (res.success && res.data) {
-          const cleanBase64 = res.data.startsWith('data:application/pdf;base64,')
-            ? res.data.replace('data:application/pdf;base64,', '')
-            : res.data;
-          const byteCharacters = atob(cleanBase64);
-          const byteNumbers = new Array(byteCharacters.length);
-          for (let i = 0; i < byteCharacters.length; i++) {
-            byteNumbers[i] = byteCharacters.charCodeAt(i);
-          }
-          const byteArray = new Uint8Array(byteNumbers);
-          const blob = new Blob([byteArray], { type: 'application/pdf' });
+          const blob = await buildBostaAwbPdfBlobWithBrand(
+            res.data,
+            orderBrandName,
+            [order],
+            settings?.bostaConfig?.bostaBrands,
+            settings?.bostaConfig
+          );
           const blobUrl = URL.createObjectURL(blob);
-          printPdfBlob(blobUrl, `bosta-awb-${trackingNum}.pdf`);
+          printPdfBlob(blobUrl, `bosta-awb-${resolvedAwbType}-${trackingNum}.pdf`);
         } else {
           await inAppAlert(res.error || 'فشل تحميل بوليصة الشحن من بوسطة', { type: 'error' });
         }
@@ -1625,22 +1870,40 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     handlePrintShippingLabel(order);
   };
 
-  const handlePrintBostaAwb = async (deliveryIdOrTracking: string) => {
+  const handlePrintBostaAwb = async (deliveryIdOrTracking: string, awbTypeOverride?: 'A4' | 'A6') => {
     try {
-      const res = await bostaService.getAwb(deliveryIdOrTracking, settings?.bostaConfig?.apiKey, settings?.bostaConfig?.environment === 'staging');
+      const matchedOrder = orders.find(
+        (o) =>
+          o.bostaTrackingNumber === deliveryIdOrTracking ||
+          o.waybillNumber === deliveryIdOrTracking ||
+          o.bostaDeliveryId === deliveryIdOrTracking
+      );
+      const orderBrandName = resolveOrderBrandName(
+        matchedOrder,
+        settings?.bostaConfig?.bostaBrands,
+        activeStore?.name || settings?.storeName,
+        settings?.bostaConfig
+      );
+      const resolvedAwbType: 'A4' | 'A6' = awbTypeOverride || settings?.bostaConfig?.defaultAwbType || 'A4';
+      const res = await bostaService.getAwb(
+        deliveryIdOrTracking,
+        settings?.bostaConfig?.apiKey,
+        settings?.bostaConfig?.environment === 'staging',
+        orderBrandName,
+        settings?.bostaConfig?.businessId,
+        resolvedAwbType,
+        settings?.bostaConfig?.defaultAwbLang || 'ar'
+      );
       if (res.success && res.data) {
-        const cleanBase64 = res.data.startsWith('data:application/pdf;base64,')
-          ? res.data.replace('data:application/pdf;base64,', '')
-          : res.data;
-        const byteCharacters = atob(cleanBase64);
-        const byteNumbers = new Array(byteCharacters.length);
-        for (let i = 0; i < byteCharacters.length; i++) {
-          byteNumbers[i] = byteCharacters.charCodeAt(i);
-        }
-        const byteArray = new Uint8Array(byteNumbers);
-        const blob = new Blob([byteArray], { type: 'application/pdf' });
+        const blob = await buildBostaAwbPdfBlobWithBrand(
+          res.data,
+          orderBrandName,
+          matchedOrder ? [matchedOrder] : orders,
+          settings?.bostaConfig?.bostaBrands,
+          settings?.bostaConfig
+        );
         const blobUrl = URL.createObjectURL(blob);
-        printPdfBlob(blobUrl, `bosta-awb-${deliveryIdOrTracking}.pdf`);
+        printPdfBlob(blobUrl, `bosta-awb-${resolvedAwbType}-${deliveryIdOrTracking}.pdf`);
       } else {
         alert(res.error || 'فشل تحميل بوليصة الشحن من بوسطة');
       }
@@ -1651,7 +1914,11 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
   const handleBulkSendOrdersToBosta = async (selectedOrderIds: string[]) => {
     if (!selectedOrderIds.length) return;
-    const targets = orders.filter((o) => selectedOrderIds.includes(o.id));
+    const targets = orders.filter((o) => selectedOrderIds.includes(o.id) && getOrderCarrierActions(o).canDispatchToCarrier);
+    if (!targets.length) {
+      await inAppAlert('لا توجد طلبات مؤهلة للإرسال إلى بوسطة ضمن التحديد (تم استبعاد الطلبات المعتمدة من الشيت أو المنتهية أو التي لديها بوالص بالفعل).', { type: 'warning' });
+      return;
+    }
     const outOfCoverageTargets = targets.filter((o) =>
       findBostaOutOfCoverageMatches(
         {
@@ -1687,7 +1954,61 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
     for (const order of targets) {
       try {
-        const res = await bostaService.createDelivery(order, settings?.bostaConfig);
+        const orderBrandLabel = resolveOrderBrandName(
+          order,
+          settings?.bostaConfig?.bostaBrands,
+          activeStore?.name || settings?.storeName,
+          settings?.bostaConfig
+        );
+        const matchedBostaBrand = resolveBostaBrandMatch(
+          orderBrandLabel,
+          settings?.bostaConfig?.bostaBrands,
+          order.bostaBrandId || settings?.bostaConfig?.defaultBrandId
+        );
+        const resolvedBrandLocId =
+          matchedBostaBrand?.returnLocationId ||
+          resolveBostaLocationIdForBrand(
+            orderBrandLabel,
+            settings?.bostaConfig?.businessLocations
+          );
+        const enrichedOrder = {
+          ...order,
+          ...(orderBrandLabel ? {
+            subSenderName: order.subSenderName || orderBrandLabel,
+            storeName: (order as any).storeName || orderBrandLabel
+          } : {}),
+          ...(matchedBostaBrand?._id ? { bostaBrandId: matchedBostaBrand._id } : {}),
+          ...(resolvedBrandLocId ? {
+            bostaBusinessLocationId: resolvedBrandLocId,
+            bostaReturnLocationId: order.bostaReturnLocationId || resolvedBrandLocId
+          } : {}),
+          items: Array.isArray(order.items)
+            ? order.items.map((item) => {
+                const matchedProduct = (settings.products || []).find(
+                  (p) => p.id === item.productId || p.name === item.name
+                );
+                if (!matchedProduct) return item;
+                const allProductImages = Array.from(
+                  new Set([matchedProduct.thumbnail, ...(matchedProduct.images || [])].filter(Boolean))
+                ) as string[];
+                const resolvedShippingImages =
+                  Array.isArray(item.shippingImages) && item.shippingImages.length > 0
+                    ? item.shippingImages
+                    : Array.isArray(matchedProduct.shippingImages) && matchedProduct.shippingImages.length > 0
+                    ? matchedProduct.shippingImages
+                    : matchedProduct.thumbnail
+                    ? [matchedProduct.thumbnail]
+                    : allProductImages.slice(0, 1);
+                return {
+                  ...item,
+                  shippingImages: resolvedShippingImages,
+                  thumbnail: resolvedShippingImages[0] || item.thumbnail || matchedProduct.thumbnail || matchedProduct.images?.[0],
+                  images: resolvedShippingImages.length > 0 ? resolvedShippingImages : ((item as any).images || matchedProduct.images),
+                };
+              })
+            : order.items,
+        };
+        const res = await bostaService.createDelivery(enrichedOrder, settings?.bostaConfig);
         if (res.success && res.trackingNumber) {
           const trackingNum = res.trackingNumber;
           const deliveryId = res.deliveryId || trackingNum;
@@ -1720,7 +2041,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           addAuditLog(order.id, 'إنشاء بوليصة بوسطة وتغيير الحالة تلقائياً (جماعي)', `تم إنشاء البوليصة رقم ${trackingNum} بنجاح وتم تغيير حالة الطلب تلقائياً إلى "تم الإرسال"`);
 
           // Auto-send tracking link via WhatsApp API if configured
-          if (settings?.bostaConfig?.autoSendWhatsAppTracking && settings?.whatsappConfig?.isActive) {
+          if (settings?.bostaConfig?.autoSendWhatsAppTracking && isWhatsAppApiEnabled(settings)) {
             try {
               const trackingMsg = bostaService.formatTrackingMessage(
                 order,
@@ -1741,7 +2062,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
             } catch (waErr) {
               console.error('Error auto-sending Bosta bulk tracking WhatsApp:', waErr);
             }
-          } else if (settings.whatsappConfig?.isActive && settings.whatsappConfig?.autoSendOnStatusChange) {
+          } else if (isWhatsAppApiEnabled(settings) && settings.whatsappConfig?.autoSendOnStatusChange) {
             try {
               handleSendWhatsAppAPI(finalUpdatedOrder, 'shipping', true);
             } catch (waErr) {
@@ -1764,18 +2085,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       setSettings((prev) => ({ ...prev, products: currentProducts }));
 
       if (allNewTransactions.length > 0) {
-        setWallet((prev) => {
-          let newBalance = prev.balance || 0;
-          allNewTransactions.forEach((t) => {
-            if (t.type === "إيداع") newBalance += t.amount;
-            else if (t.type === "سحب") newBalance -= t.amount;
-          });
-          return {
-            ...prev,
-            balance: newBalance,
-            transactions: [...allNewTransactions, ...prev.transactions],
-          };
-        });
+        setWallet((prev) => appendWalletTransactions(prev, allNewTransactions));
       }
 
       setOrders((prev) =>
@@ -1796,35 +2106,48 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     );
   };
 
-  const handleBulkPrintBostaAwb = async (selectedOrderIds: string[], awbType: 'A4' | 'A6' = 'A4') => {
-    const targets = orders.filter((o) => selectedOrderIds.includes(o.id) && (o.bostaTrackingNumber || o.waybillNumber || o.bostaDeliveryId));
+  const handleBulkPrintBostaAwb = async (selectedOrderIds: string[], awbType?: 'A4' | 'A6') => {
+    const resolvedAwbType: 'A4' | 'A6' = awbType || settings?.bostaConfig?.defaultAwbType || 'A4';
+    const targets = orders.filter(
+      (o) =>
+        selectedOrderIds.includes(o.id) &&
+        getOrderCarrierActions(o).canPrintShippingWaybill &&
+        (o.bostaTrackingNumber || o.waybillNumber || o.bostaDeliveryId)
+    );
     if (!targets.length) {
-      await inAppAlert('لا توجد طلبات محددة تحتوي على بوليصة شحن لبوسطة. يرجى إرسال الطلبات لبوسطة أولاً لتوليد البوالص.', { type: 'warning' });
+      await inAppAlert('لا توجد طلبات نشطة ومؤهلة لطباعة بوالص بوسطة ضمن التحديد (الطلبات المعتمدة من الشيت أو المنتهية مستبعدة).', { type: 'warning' });
       return;
     }
     const trackingNumbers = targets.map(o => o.bostaTrackingNumber || o.waybillNumber || o.bostaDeliveryId || '').filter(Boolean);
+    const defaultConfiguredBrand = resolveConfiguredDefaultBrandName(
+      settings?.bostaConfig,
+      settings?.bostaConfig?.bostaBrands,
+      activeStore?.name || settings?.storeName
+    );
+    const firstTargetBrand =
+      targets.map(o => resolveOrderBrandName(o, settings?.bostaConfig?.bostaBrands, undefined, settings?.bostaConfig)).find(Boolean) ||
+      defaultConfiguredBrand;
     setIsBulkPrintingBosta(true);
     try {
       const res = await bostaService.getMassAwb(
         trackingNumbers,
         settings?.bostaConfig?.apiKey,
         settings?.bostaConfig?.environment === 'staging',
-        awbType,
-        'ar'
+        resolvedAwbType,
+        settings?.bostaConfig?.defaultAwbLang || 'ar',
+        firstTargetBrand,
+        settings?.bostaConfig?.businessId
       );
       if (res.success && res.data) {
-        const cleanBase64 = res.data.startsWith('data:application/pdf;base64,')
-          ? res.data.replace('data:application/pdf;base64,', '')
-          : res.data;
-        const byteCharacters = atob(cleanBase64);
-        const byteNumbers = new Array(byteCharacters.length);
-        for (let i = 0; i < byteCharacters.length; i++) {
-          byteNumbers[i] = byteCharacters.charCodeAt(i);
-        }
-        const byteArray = new Uint8Array(byteNumbers);
-        const blob = new Blob([byteArray], { type: 'application/pdf' });
+        const blob = await buildBostaAwbPdfBlobWithBrand(
+          res.data,
+          firstTargetBrand,
+          targets,
+          settings?.bostaConfig?.bostaBrands,
+          settings?.bostaConfig
+        );
         const blobUrl = URL.createObjectURL(blob);
-        printPdfBlob(blobUrl, `bosta-mass-awb-${Date.now()}.pdf`);
+        printPdfBlob(blobUrl, `bosta-mass-awb-${resolvedAwbType}-${Date.now()}.pdf`);
       } else {
         await inAppAlert(res.error || 'تعذر تحميل البوالص المجمعة من بوسطة', { type: 'error' });
       }
@@ -1847,12 +2170,13 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     let pendingComp = 0;
     let pendingConfirmation = 0;
     let uncollectedCod = 0;
+    let carrierExceptions = 0;
 
     orders.forEach(o => {
-      if (o.status === 'مؤرشف') return;
+      if (isOrderArchived(o)) return;
 
       // 0. Pending confirmation
-      if (['في_انتظار_المكالمة', 'pending', 'بانتظار_المكالمة', 'جاري_المراجعة'].includes(o.status)) {
+      if (canSendOrderConfirmation(o)) {
         pendingConfirmation++;
       }
 
@@ -1869,7 +2193,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       }
 
       // 2. Pending Bosta
-      if (o.status === 'قيد_التنفيذ' && !o.bostaTrackingNumber) {
+      if (o.status === 'قيد_التنفيذ' && getOrderCarrierActions(o).canDispatchToCarrier) {
         pendingBosta++;
       }
 
@@ -1888,17 +2212,26 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       ) {
         uncollectedCod++;
       }
+
+      // 5. Carrier exception / postponed / urgent 2/3 delivery attempts before return
+      if (getOrderCarrierExceptionAlert(o).hasAlert) {
+        carrierExceptions++;
+      }
     });
 
-    return { highRisk, pendingBosta, pendingComp, pendingConfirmation, uncollectedCod };
+    return { highRisk, pendingBosta, pendingComp, pendingConfirmation, uncollectedCod, carrierExceptions };
   }, [orders]);
 
   const filteredOrders = useMemo(() => {
     let baseFilter;
     if (activeTab === "مؤرشف") {
-      baseFilter = orders.filter((o) => o.status === "مؤرشف");
+      baseFilter = orders.filter((o) => isOrderArchived(o));
+    } else if (activeTab === "canceled_group") {
+      baseFilter = orders.filter((o) => o.status === "ملغي" || isOrderArchived(o));
+    } else if (activeTab === "ملغي") {
+      baseFilter = orders.filter((o) => o.status === "ملغي" && !isOrderArchived(o));
     } else {
-      baseFilter = orders.filter((o) => o.status !== "مؤرشف");
+      baseFilter = orders.filter((o) => !isOrderArchived(o));
     }
 
     const searched = baseFilter.filter((o: Order) => {
@@ -1965,9 +2298,9 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     } else if (activeTab === "pending_compensation") {
       tabFiltered = searched.filter((o) => o.compensationStatus === "pending" && !(o.flexShipFeePaidByCustomer || (o.enableFlexShip && o.flexShipFeePaidByCustomer)));
     } else if (activeTab === "canceled_group") {
-      tabFiltered = searched.filter((o) => ["ملغي", "مؤرشف"].includes(o.status));
+      tabFiltered = searched.filter((o) => o.status === "ملغي" || isOrderArchived(o));
     } else if (activeTab === "مؤرشف") {
-      tabFiltered = searched.filter((o) => o.status === "مؤرشف");
+      tabFiltered = searched.filter((o) => isOrderArchived(o));
     } else if (activeTab !== "الجميع") {
       tabFiltered = searched.filter((o) => o.status === activeTab);
     }
@@ -1997,6 +2330,8 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         !o.codPayoutBatchId &&
         (isOrderDeliveredStatus(o) || o.paymentStatus === 'مدفوع')
       );
+    } else if (smartActionFilter === 'carrier_exception') {
+      tabFiltered = tabFiltered.filter(o => getOrderCarrierExceptionAlert(o).hasAlert);
     }
 
     return tabFiltered.sort(
@@ -2013,383 +2348,8 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
   const anyFlexShipEnabled = useMemo(() => {
     if (!settings) return false;
-    return filteredOrders.some((o) => {
-      const compFees = settings.companySpecificFees?.[o.shippingCompany];
-      const useCustom = compFees?.useCustomFees ?? false;
-      return o.enableFlexShip !== undefined
-        ? o.enableFlexShip
-        : useCustom
-          ? (compFees?.enableFlexShip ?? false)
-          : (settings.enableFlexShip ?? false);
-    });
+    return filteredOrders.some((o) => getEffectiveFlexShipConfig(o, settings).enabled);
   }, [filteredOrders, settings]);
-
-  const filteredMetrics = useMemo(() => {
-    let salesTotal = 0;
-    let expectedCollection = 0;
-    let shippingExpenses = 0;
-    let productCostTotal = 0;
-    let flexFeesTotal = 0;
-    let netProfitTotal = 0;
-    let successCount = 0;
-    let returnCount = 0;
-    let pendingConfirmationCount = 0;
-    let confirmedCount = 0;
-    let inProgressCount = 0;
-    let shippedCount = 0;
-    let totalCount = filteredOrders.length;
-
-    if (!settings)
-      return {
-        salesTotal,
-        expectedCollection,
-        shippingExpenses,
-        productCostTotal,
-        flexFeesTotal,
-        netProfitTotal,
-        returnRate: 0,
-        pendingConfirmationCount: 0,
-        confirmedCount: 0,
-        inProgressCount: 0,
-        shippedCount: 0,
-        successCount: 0,
-        totalCount: 0
-      };
-
-    filteredOrders.forEach((o) => {
-      const safeProductPrice = Number(o.productPrice) || 0;
-      const safeShippingFee = Number(o.shippingFee) || 0;
-      const safeTax = Number(o.tax) || 0;
-      const safeDiscount = Number(o.discount) || 0;
-      const safeAdvance = Number(o.advancePayment) || 0;
-
-      const compFees = settings.companySpecificFees?.[o.shippingCompany];
-      const useCustom = compFees?.useCustomFees ?? false;
-      const insuranceRate = useCustom
-        ? (compFees?.insuranceFeePercent ?? 0)
-        : settings.enableInsurance
-          ? settings.insuranceFeePercent
-          : 0;
-      const isPosOrder =
-        o.channel === "pos" || o.shippingCompany === "كاشير - بيع مباشر";
-
-      const insuranceFee = isPosOrder
-        ? 0
-        : (o.isInsured ?? true)
-          ? calculateInsuranceFee(o, insuranceRate, settings)
-          : 0;
-      const isBostaSheetImport = o.platform === "bosta_sheet_import";
-      const isAllInclusiveSheet = isAllInclusiveSheetOrder(o);
-      const inspectionFee =
-        !isPosOrder && (o.includeInspectionFee ?? !isAllInclusiveSheet)
-          ? useCustom
-            ? (compFees?.inspectionFee ?? 0)
-            : settings.enableInspection
-              ? settings.inspectionFee
-              : 0
-          : 0;
-      const bostaVatFee = isPosOrder
-        ? 0
-        : calculateBostaVat(o, insuranceFee, settings);
-
-      const computedTotal =
-        safeProductPrice +
-        safeShippingFee +
-        safeTax -
-        safeDiscount -
-        safeAdvance +
-        inspectionFee;
-      const orderTotal =
-        o.totalAmountOverride != null
-          ? Number(o.totalAmountOverride)
-          : isBostaSheetImport && o.totalPrice != null
-            ? Number(o.totalPrice)
-            : computedTotal;
-
-      const totalCarrierExpenses = isPosOrder
-        ? 0
-        : safeShippingFee + insuranceFee + bostaVatFee;
-
-      const isFlexShipEnabled =
-        !isPosOrder &&
-        (o.enableFlexShip !== undefined
-          ? o.enableFlexShip
-          : useCustom
-            ? (compFees?.enableFlexShip ?? false)
-            : (settings.enableFlexShip ?? false));
-      const flexFeeValue = isFlexShipEnabled
-        ? (o.flexShipFee !== undefined ? o.flexShipFee : (useCustom
-          ? (compFees?.flexShipFee ?? 0)
-          : (settings.flexShipFee ?? 0)))
-        : 0;
-
-      // Use central utility for accurate P&L
-      const { net } = calculateOrderProfitLoss(o, settings);
-
-      const isSuccessful = [
-        "تم_التحصيل",
-        "تم_توصيلها",
-        "تم_التوصيل",
-        "مدفوعة",
-      ].includes(o.status) || o.collectionProcessed === true || o.paymentStatus === "مدفوع";
-
-      const isFailedOrCancelled = [
-        "ملغي",
-        "مرتجع",
-        "مرتجع_جزئي",
-        "مرتجع_بعد_الاستلام",
-        "فشل_التوصيل",
-        "تمت_الاعادة_لشركة_الشحن",
-        "مؤرشف",
-      ].includes(o.status);
-
-      const isUsingOverride = (o.totalAmountOverride !== undefined && o.totalAmountOverride !== null && String(o.totalAmountOverride).trim() !== '') || (o.source === 'synced');
-
-      // Gross revenue from customer perspective
-      const grossCollection = orderTotal;
-      const orderRevenue = isUsingOverride ? (grossCollection + safeAdvance) : (safeProductPrice + safeShippingFee + safeTax - safeDiscount + inspectionFee);
-
-      if (isSuccessful) {
-        salesTotal += orderRevenue;
-        productCostTotal += getOrderProductCost(o, settings);
-      }
-
-      if (!isFailedOrCancelled && !isSuccessful) {
-        expectedCollection += grossCollection;
-      }
-
-      shippingExpenses += totalCarrierExpenses;
-      flexFeesTotal += o.flexShipFee !== undefined ? o.flexShipFee : flexFeeValue;
-      netProfitTotal += net;
-
-      // Status Logic for Funnel
-      if (["قيد_المراجعة", "بانتظار_التأكيد"].includes(o.status)) {
-        pendingConfirmationCount++;
-      }
-      if (!["ملغي", "قيد_المراجعة", "بانتظار_التأكيد"].includes(o.status)) {
-        confirmedCount++;
-      }
-      if (["قيد_التنفيذ", "محول_للمخزن"].includes(o.status)) {
-        inProgressCount++;
-      }
-      if (["تم_الارسال", "قيد_الشحن", "تم_التوصيل", "تم_تحويلها"].includes(o.status)) {
-        shippedCount++;
-      }
-
-      if (
-        o.status === "تم_التحصيل" ||
-        o.status === "تم_توصيلها" ||
-        o.status === "تم_التوصيل" ||
-        o.status === "مدفوعة"
-      ) {
-        successCount++;
-      } else if (
-        [
-          "مرتجع",
-          "فشل_التوصيل",
-          "تمت_الاعادة_لشركة_الشحن",
-          "مرتجع_جزئي",
-          "مرتجع_بعد_الاستلام",
-        ].includes(o.status)
-      ) {
-        returnCount++;
-      }
-    });
-
-    const activeDeliveredOrReturned = successCount + returnCount;
-    const returnRate =
-      activeDeliveredOrReturned > 0
-        ? (returnCount / activeDeliveredOrReturned) * 100
-        : 0;
-
-    return {
-      salesTotal,
-      expectedCollection,
-      shippingExpenses,
-      productCostTotal,
-      flexFeesTotal,
-      netProfitTotal,
-      returnRate,
-      pendingConfirmationCount,
-      confirmedCount,
-      inProgressCount,
-      shippedCount,
-      successCount,
-      totalCount
-    };
-  }, [filteredOrders, settings]);
-
-  // 1. Daily Trend Data
-  const dailyTrendData = useMemo(() => {
-    const dailyMap: Record<
-      string,
-      { dateStr: string; sales: number; profit: number; count: number }
-    > = {};
-
-    filteredOrders.forEach((o) => {
-      if (!o.date) return;
-      const d = new Date(o.date);
-      if (isNaN(d.getTime())) return;
-
-      const key = d.toISOString().split("T")[0];
-      const salesVal = Number(o.productPrice) || 0;
-      const { net } = calculateOrderProfitLoss(o, settings);
-
-      if (!dailyMap[key]) {
-        dailyMap[key] = {
-          dateStr: key,
-          sales: 0,
-          profit: 0,
-          count: 0,
-        };
-      }
-      dailyMap[key].sales += salesVal;
-      dailyMap[key].profit += net;
-      dailyMap[key].count += 1;
-    });
-
-    return Object.values(dailyMap)
-      .sort((a, b) => a.dateStr.localeCompare(b.dateStr))
-      .slice(-15);
-  }, [filteredOrders, settings]);
-
-  // 2. Governorate Breakdown Data
-  const govBreakdownData = useMemo(() => {
-    const govMap: Record<
-      string,
-      { name: string; count: number; sales: number; successCount: number; returnCount: number }
-    > = {};
-
-    filteredOrders.forEach((o) => {
-      const gKey = o.governorate || "unknown";
-      const arabicName =
-        EGYPT_GOVERNORATES[gKey as keyof typeof EGYPT_GOVERNORATES] || gKey;
-      const salesVal = Number(o.productPrice) || 0;
-
-      if (!govMap[gKey]) {
-        govMap[gKey] = {
-          name: arabicName,
-          count: 0,
-          sales: 0,
-          successCount: 0,
-          returnCount: 0,
-        };
-      }
-      govMap[gKey].count += 1;
-      govMap[gKey].sales += salesVal;
-      
-      if (["تم_التحصيل", "تم_توصيلها", "تم_التوصيل", "مدفوعة"].includes(o.status)) {
-        govMap[gKey].successCount += 1;
-      } else if (["مرتجع", "فشل_التوصيل", "تمت_الاعادة_لشركة_الشحن"].includes(o.status)) {
-        govMap[gKey].returnCount += 1;
-      }
-    });
-
-    return Object.values(govMap)
-      .map(item => ({
-        ...item,
-        deliveryRate: item.successCount + item.returnCount > 0 
-          ? (item.successCount / (item.successCount + item.returnCount)) * 100 
-          : 0
-      }))
-      .sort((a, b) => b.count - a.count)
-      .slice(0, 8);
-  }, [filteredOrders]);
-
-  // 3. Top Products Breakdown Data
-  const topProductsData = useMemo(() => {
-    const prodMap: Record<
-      string,
-      { id: string; name: string; count: number; revenue: number; estimatedProfit: number }
-    > = {};
-
-    filteredOrders.forEach((o) => {
-      if (!o.items) return;
-      o.items.forEach((item) => {
-        const pId = item.productId || "unknown";
-        const pName = item.productName || "منتج مجهول";
-        const qty = Number(item.quantity) || 0;
-        const totalRev = (Number(item.price) || 0) * qty;
-
-        // Try to find product cost from settings
-        const productFromSettings = settings?.products?.find(p => p.id === pId);
-        const cost = Number(productFromSettings?.costPrice) || 0;
-        const totalCost = cost * qty;
-
-        if (!prodMap[pId]) {
-          prodMap[pId] = {
-            id: pId,
-            name: pName,
-            count: 0,
-            revenue: 0,
-            estimatedProfit: 0,
-          };
-        }
-        prodMap[pId].count += qty;
-        prodMap[pId].revenue += totalRev;
-        prodMap[pId].estimatedProfit += (totalRev - totalCost);
-      });
-    });
-
-    return Object.values(prodMap)
-      .sort((a, b) => b.revenue - a.revenue)
-      .slice(0, 5);
-  }, [filteredOrders, settings]);
-
-  // 4. Shipping Carriers performance data
-  const carrierPerformanceData = useMemo(() => {
-    const carrierMap: Record<
-      string,
-      {
-        name: string;
-        total: number;
-        delivered: number;
-        returned: number;
-        rate: number;
-        fees: number;
-      }
-    > = {};
-
-    filteredOrders.forEach((o) => {
-      const c = o.shippingCompany || "غير محدد";
-      const isDelivered =
-        o.status === "تم_التحصيل" ||
-        o.status === "تم_توصيلها" ||
-        o.status === "تم_التوصيل" ||
-        o.status === "مدفوعة";
-      const isReturned = [
-        "مرتجع",
-        "فشل_التوصيل",
-        "تمت_الاعادة_لشركة_الشحن",
-        "مرتجع_جزئي",
-        "مرتجع_بعد_الاستلام",
-      ].includes(o.status);
-      const fee = Number(o.shippingFee) || 0;
-
-      if (!carrierMap[c]) {
-        carrierMap[c] = {
-          name: c,
-          total: 0,
-          delivered: 0,
-          returned: 0,
-          rate: 0,
-          fees: 0,
-        };
-      }
-
-      carrierMap[c].total += 1;
-      if (isDelivered) carrierMap[c].delivered += 1;
-      if (isReturned) carrierMap[c].returned += 1;
-      carrierMap[c].fees += fee;
-    });
-
-    Object.values(carrierMap).forEach((item) => {
-      const totalDecided = item.delivered + item.returned;
-      item.rate = totalDecided > 0 ? (item.delivered / totalDecided) * 100 : 0;
-    });
-
-    return Object.values(carrierMap).sort((a, b) => b.total - a.total);
-  }, [filteredOrders]);
 
   // 5. Excel Advanced Exporter
   const handleExportExcel = () => {
@@ -2397,8 +2357,8 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       const dataToExport = filteredOrders.map((o, idx) => {
         const pNames =
           o.items
-            ?.map((it) => `${it.productName} (x${it.quantity})`)
-            .join(" + ") || "منتج غير معروف";
+            ?.map((it) => `${it.name || it.productName || o.productName || "منتج"} (x${it.quantity})`)
+            .join(" + ") || o.productName || "منتج غير مسمى";
         const profit = calculateOrderProfitLoss(o, settings).net;
         return {
           م: idx + 1,
@@ -2458,15 +2418,61 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     }
   };
 
+  const handleToggleArchiveOrder = (targetOrder: Order, reason: 'archived' | 'deleted' = 'archived') => {
+    const nowIso = new Date().toISOString();
+    const currentlyArchived = isOrderArchived(targetOrder);
+    const nextOrder = currentlyArchived
+      ? unarchiveOrderRestoringStatus(targetOrder, nowIso)
+      : archiveOrderPreservingStatus(targetOrder, reason, nowIso);
+
+    const logAction = currentlyArchived
+      ? "استعادة من الأرشيف"
+      : reason === "deleted"
+      ? "نقل إلى الأرشيف (حذف)"
+      : "أرشفة الطلب";
+    const statusLabel = ORDER_STATUS_METADATA[nextOrder.status]?.label || nextOrder.status.replace(/_/g, " ");
+    const logDetails = currentlyArchived
+      ? `تم استعادة الطلب من الأرشيف بنفس حالته (${statusLabel})`
+      : `تم نقل الطلب إلى الأرشيف مع الاحتفاظ بحالته الحالية (${statusLabel})`;
+
+    const newLog: AuditLog = {
+      id: `log_arch_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+      action: logAction,
+      details: logDetails,
+      timestamp: nowIso,
+      userEmail: currentUser?.email || "موظف",
+    };
+
+    const updatedOrder: Order = {
+      ...nextOrder,
+      auditLogs: [...(targetOrder.auditLogs || []), newLog],
+    };
+
+    setOrders((prev) => prev.map((o) => (o.id === targetOrder.id ? updatedOrder : o)));
+    inAppToast(
+      currentlyArchived
+        ? `تم استعادة الطلب #${targetOrder.orderNumber} إلى القائمة النشطة بحالته (${statusLabel}).`
+        : `تم نقل الطلب #${targetOrder.orderNumber} إلى الأرشيف بنفس حالته (${statusLabel}).`,
+      "info"
+    );
+  };
+
   const handleDeleteOrder = (deleteRelated?: boolean) => {
     if (!orderToDelete) {
       console.error("handleDeleteOrder called with no order to delete.");
       return;
     }
 
+    // Soft-delete: if the order is NOT in the archive yet, move it to the archive preserving its status!
+    if (!isOrderArchived(orderToDelete)) {
+      handleToggleArchiveOrder(orderToDelete, "deleted");
+      setOrderToDelete(null);
+      return;
+    }
+
     if (isSheetReconciledOrder(orderToDelete)) {
       inAppToast(
-        "لا يمكن حذف أوردر معتمد ومقفل من شركة الشحن من صفحة الطلبات مباشرة.",
+        "لا يمكن حذف أوردر معتمد ومقفل من شركة الشحن نهائياً؛ يمكنك الإبقاء عليه داخل الأرشيف.",
         "warning"
       );
       setOrderToDelete(null);
@@ -2903,6 +2909,81 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     );
   };
 
+  const appendWalletTransactions = (prev: Wallet, incoming: Transaction[]): Wallet => {
+    if (!incoming || incoming.length === 0) return prev;
+    const existingTxs = prev.transactions || [];
+    const existingIds = new Set(existingTxs.map((t) => t.id));
+    const activeSlotCounts = new Map<string, number>();
+    const revertSlotCounts = new Map<string, number>();
+
+    existingTxs.forEach((tx) => {
+      if (!tx.id) return;
+      if (tx.id.startsWith("revert_")) {
+        const base = tx.id.replace(/^revert_/, "").replace(/_\d{10,}(?:_\d+)?$/, "");
+        const mapped = base.startsWith("insp_") ? base.replace(/^insp_/, "insp_expense_") : base;
+        revertSlotCounts.set(mapped, (revertSlotCounts.get(mapped) || 0) + 1);
+      } else {
+        const clean = tx.id.replace(/_re_\d+.*$/, "").replace(/^collect_heal_/, "collect_");
+        activeSlotCounts.set(clean, (activeSlotCounts.get(clean) || 0) + 1);
+      }
+    });
+
+    const filteredNew: Transaction[] = [];
+    let suffixCounter = 0;
+
+    for (const t of incoming) {
+      if (!t.id) continue;
+      const isRevert = t.id.startsWith("revert_");
+      if (isRevert) {
+        const base = t.id.replace(/^revert_/, "").replace(/_\d{10,}(?:_\d+)?$/, "");
+        const mapped = base.startsWith("insp_") ? base.replace(/^insp_/, "insp_expense_") : base;
+        const revCount = revertSlotCounts.get(mapped) || 0;
+        const actCount = activeSlotCounts.get(mapped) || 0;
+        if (!existingIds.has(t.id)) {
+          existingIds.add(t.id);
+          revertSlotCounts.set(mapped, revCount + 1);
+          filteredNew.push(t);
+        } else if (actCount > revCount) {
+          const nextId = `${t.id}_${Date.now()}_${++suffixCounter}`;
+          existingIds.add(nextId);
+          revertSlotCounts.set(mapped, revCount + 1);
+          filteredNew.push({ ...t, id: nextId });
+        }
+        continue;
+      }
+
+      const baseSlotId = t.id.replace(/^collect_heal_/, "collect_");
+      const actCount = activeSlotCounts.get(baseSlotId) || 0;
+      const revCount = revertSlotCounts.get(baseSlotId) || 0;
+
+      if (
+        !existingIds.has(t.id) &&
+        !(t.id === `collect_${t.orderId}` && existingIds.has(`collect_heal_${t.orderId}`))
+      ) {
+        existingIds.add(t.id);
+        activeSlotCounts.set(baseSlotId, actCount + 1);
+        filteredNew.push(t);
+      } else if (revCount >= actCount && revCount > 0) {
+        const nextId = `${t.id}_re_${Date.now()}_${++suffixCounter}`;
+        existingIds.add(nextId);
+        activeSlotCounts.set(baseSlotId, actCount + 1);
+        filteredNew.push({ ...t, id: nextId });
+      }
+    }
+
+    if (filteredNew.length === 0) return prev;
+    let newBalance = prev.balance || 0;
+    filteredNew.forEach((t) => {
+      if (t.type === "إيداع") newBalance += t.amount;
+      else if (t.type === "سحب") newBalance -= t.amount;
+    });
+    return {
+      ...prev,
+      balance: Math.round(newBalance * 100) / 100,
+      transactions: [...filteredNew, ...existingTxs],
+    };
+  };
+
   const processFinancialsForStatusChange = (
     orderToUpdate: Order,
     newStatus: OrderStatus,
@@ -2912,59 +2993,134 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     const newTransactions: Transaction[] = [];
     const compFees = getCompanySpecificFees(settings, orderToUpdate.shippingCompany);
     const useCustom = compFees?.useCustomFees ?? false;
-    const companyInspectionFee = getEffectiveInspectionFee(orderToUpdate, settings);
-    const isPrepaidPoints = isShippingPointsPaidOrder(orderToUpdate);
+    const isPosOrder = isPosOrDirectOrder(orderToUpdate);
+    const isAllInclusiveSheet = isAllInclusiveSheetOrder(orderToUpdate);
+    const allowInspection =
+      !isPosOrder &&
+      !isAllInclusiveSheet &&
+      (orderToUpdate.includeInspectionFee ?? (orderToUpdate.platform !== "bosta_sheet_import")) &&
+      orderToUpdate.allowOpenShipment !== false;
+    const companyInspectionFee = allowInspection ? getEffectiveInspectionFee(orderToUpdate, settings) : 0;
+    const isPrepaidPoints = isShippingPointsPaidOrder(orderToUpdate) && !orderToUpdate.shippingPointsRefundedAt;
     const prevStatusForCancelCheck = previousStatusOverride || orderToUpdate.status;
     const isCancelledBeforeDispatchPointsRefund =
       newStatus === "ملغي" && canRefundShippingPointsOnCancel(prevStatusForCancelCheck, orderToUpdate);
 
-    if (
-      newStatus === "تم_الارسال" &&
-      !updatedOrderData.shippingAndInsuranceDeducted
-    ) {
+    const dispatchOrSettledStatuses = [
+      "تم_الارسال",
+      "قيد_الشحن",
+      "تم_توصيلها",
+      "تم_التوصيل",
+      "تم_التحصيل",
+      "تم_الاستبدال",
+    ];
+    const postpaidSettledCarrierFeeStatuses = [
+      "تم_التحصيل",
+      "تم_الاستبدال",
+      "مرتجع",
+      "فشل_التوصيل",
+      "مدفوعة",
+    ];
+    const hasCarrierTracking = hasRealCarrierWaybill(orderToUpdate);
+    const hasNegativeSheetPayout =
+      orderToUpdate.codPayoutNetReceived !== undefined &&
+      orderToUpdate.codPayoutNetReceived !== null &&
+      !isNaN(Number(orderToUpdate.codPayoutNetReceived)) &&
+      Number(orderToUpdate.codPayoutNetReceived) < 0;
+    const dispatchedStatusesForCancelCheck = [
+      "تم_الارسال",
+      "قيد_الشحن",
+      "تم_توصيلها",
+      "تم_التوصيل",
+      "تم_التحصيل",
+      "تم_الاستبدال",
+      "مرتجع",
+      "فشل_التوصيل",
+      "مرتجع_جزئي",
+      "مرتجع_بعد_الاستلام",
+      "تمت_الاعادة_لشركة_الشحن",
+      "مدفوعة",
+    ];
+    const wasDispatchedBeforeStatusChange = Boolean(
+      hasCarrierTracking ||
+      hasNegativeSheetPayout ||
+      orderToUpdate.collectionProcessed ||
+      dispatchedStatusesForCancelCheck.includes(String(prevStatusForCancelCheck || ""))
+    );
+    const shouldDeductCarrierNow =
+      !isPosOrder &&
+      !updatedOrderData.shippingAndInsuranceDeducted &&
+      (
+        isPrepaidPoints || isAllInclusiveSheet
+          ? dispatchOrSettledStatuses.includes(newStatus)
+          : postpaidSettledCarrierFeeStatuses.includes(newStatus) ||
+            (newStatus === "ملغي" && wasDispatchedBeforeStatusChange)
+      );
+
+    if (shouldDeductCarrierNow) {
       if (isPrepaidPoints) {
         // Shipping & carrier fees already paid upfront from Shipping Points Wallet
         updatedOrderData.shippingAndInsuranceDeducted = true;
-        if (orderToUpdate.includeInspectionFee && companyInspectionFee > 0) {
+        if (allowInspection && companyInspectionFee > 0) {
           updatedOrderData.inspectionFeeDeducted = true;
         }
+      } else if (isAllInclusiveSheet) {
+        const sheetFee = getBostaSheetActualCarrierFee(orderToUpdate);
+        if (sheetFee > 0) {
+          newTransactions.push({
+            id: `ship_${orderToUpdate.id}`,
+            type: "سحب",
+            amount: sheetFee,
+            date: new Date().toISOString(),
+            note: `مصاريف شحن أوردر #${orderToUpdate.orderNumber} (شامل الضريبة والرسوم)`,
+            category: "shipping",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+        }
+        updatedOrderData.shippingAndInsuranceDeducted = true;
       } else {
         const manualShippingFee = (orderToUpdate.isManualShippingOverride && orderToUpdate.shippingFee !== undefined) ? orderToUpdate.shippingFee : null;
         const standardShippingFee = manualShippingFee !== null ? manualShippingFee : getStandardShippingFee(
           orderToUpdate,
           settings,
         );
-        newTransactions.push({
-          id: `ship_${orderToUpdate.id}`,
-          type: "سحب",
-          amount: standardShippingFee,
-          date: new Date().toISOString(),
-          note: `مصاريف شحن أوردر #${orderToUpdate.orderNumber}`,
-          category: "shipping",
-          status: "completed",
-          orderId: orderToUpdate.id,
-          orderNumber: orderToUpdate.orderNumber,
-        });
+        if (standardShippingFee > 0) {
+          newTransactions.push({
+            id: `ship_${orderToUpdate.id}`,
+            type: "سحب",
+            amount: standardShippingFee,
+            date: new Date().toISOString(),
+            note: `مصاريف شحن أوردر #${orderToUpdate.orderNumber}`,
+            category: "shipping",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+        }
 
         const insuranceRate = getEffectiveInsuranceRate(orderToUpdate, settings);
         let insuranceFee = 0;
-        if (orderToUpdate.isInsured && insuranceRate > 0) {
+        if ((orderToUpdate.isInsured ?? true) && insuranceRate > 0) {
           insuranceFee = calculateInsuranceFee(
             orderToUpdate,
             insuranceRate,
             settings,
           );
-          newTransactions.push({
-            id: `insure_${orderToUpdate.id}`,
-            type: "سحب",
-            amount: insuranceFee,
-            date: new Date().toISOString(),
-            note: `خصم رسوم تأمين أوردر #${orderToUpdate.orderNumber}`,
-            category: "insurance",
-            status: "completed",
-            orderId: orderToUpdate.id,
-            orderNumber: orderToUpdate.orderNumber,
-          });
+          if (insuranceFee > 0) {
+            newTransactions.push({
+              id: `insure_${orderToUpdate.id}`,
+              type: "سحب",
+              amount: insuranceFee,
+              date: new Date().toISOString(),
+              note: `خصم رسوم تأمين أوردر #${orderToUpdate.orderNumber}`,
+              category: "insurance",
+              status: "completed",
+              orderId: orderToUpdate.id,
+              orderNumber: orderToUpdate.orderNumber,
+            });
+          }
         }
 
         const bostaVatAmount = calculateBostaVat(
@@ -2994,7 +3150,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         }
 
         if (
-          orderToUpdate.includeInspectionFee &&
+          allowInspection &&
           companyInspectionFee > 0 &&
           !updatedOrderData.inspectionFeeDeducted &&
           !newTransactions.some(
@@ -3020,9 +3176,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     }
 
     if (newStatus === "ملغي") {
-      if (isCancelledBeforeDispatchPointsRefund) {
+      if (isCancelledBeforeDispatchPointsRefund || !wasDispatchedBeforeStatusChange) {
         updatedOrderData.shippingAndInsuranceDeducted = false;
         updatedOrderData.inspectionFeeDeducted = false;
+        updatedOrderData.returnFeeDeducted = false;
       } else {
         updatedOrderData.shippingAndInsuranceDeducted = true;
       }
@@ -3030,7 +3187,9 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
     if (
       !isCancelledBeforeDispatchPointsRefund &&
-      (newStatus === "مرتجع" || newStatus === "فشل_التوصيل" || (newStatus === "ملغي" && updatedOrderData.shippingAndInsuranceDeducted)) &&
+      !isPrepaidPoints &&
+      !isPosOrder &&
+      (newStatus === "مرتجع" || newStatus === "فشل_التوصيل" || (newStatus === "ملغي" && wasDispatchedBeforeStatusChange)) &&
       !updatedOrderData.returnFeeDeducted
     ) {
       const { applyReturnFee, returnFeeAmount } = getEffectiveReturnShippingFee(
@@ -3100,28 +3259,38 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
     // Handling reversal of collection if it was already processed
     if (orderToUpdate.collectionProcessed && newStatus !== "تم_التحصيل" && newStatus !== "تم_الاستبدال") {
-      const orderPrice = Number(orderToUpdate.productPrice) || 0;
-      const orderShip = Number(orderToUpdate.shippingFee) || 0;
-      const orderDisc = Number(orderToUpdate.discount) || 0;
-      const orderTax = Number((orderToUpdate as any).tax) || 0;
-      const orderAdvance = Number(orderToUpdate.advancePayment) || 0;
-      const orderInsp = (orderToUpdate.includeInspectionFee && (orderToUpdate.inspectionFeePaidByCustomer !== false)) ? companyInspectionFee : 0;
+      const baseAmountToCollect = getOrderCollectionAmount(orderToUpdate, settings, "cod");
 
-      const baseAmountToCollect =
-        orderToUpdate.totalAmountOverride ??
-        (orderPrice + orderShip + orderTax + orderInsp - orderDisc - orderAdvance);
+      if (baseAmountToCollect > 0) {
+        newTransactions.push({
+          id: `revert_collect_${orderToUpdate.id}`,
+          type: "سحب",
+          amount: baseAmountToCollect,
+          date: new Date().toISOString(),
+          note: `عكس عملية تحصيل أوردر #${orderToUpdate.orderNumber} (تغيير الحالة)`,
+          category: "collection",
+          status: "completed",
+          orderId: orderToUpdate.id,
+          orderNumber: orderToUpdate.orderNumber,
+        });
+      }
 
-      newTransactions.push({
-        id: `revert_collect_${orderToUpdate.id}`,
-        type: "سحب",
-        amount: baseAmountToCollect,
-        date: new Date().toISOString(),
-        note: `عكس عملية تحصيل أوردر #${orderToUpdate.orderNumber} (تغيير الحالة)`,
-        category: "collection",
-        status: "completed",
-        orderId: orderToUpdate.id,
-        orderNumber: orderToUpdate.orderNumber,
-      });
+      if (!isPrepaidPoints && !isPosOrder && !isAllInclusiveSheet) {
+        const codFeeToRevert = Number(orderToUpdate.codFee ?? calculateCodFee(orderToUpdate, settings)) || 0;
+        if (codFeeToRevert > 0) {
+          newTransactions.push({
+            id: `revert_cod_${orderToUpdate.id}`,
+            type: "إيداع",
+            amount: codFeeToRevert,
+            date: new Date().toISOString(),
+            note: `إعادة رسوم COD لأوردر #${orderToUpdate.orderNumber} (تغيير الحالة)`,
+            category: "cod",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+        }
+      }
 
       if (Number(orderToUpdate.shippingOverageDeducted || 0) > 0) {
         newTransactions.push({
@@ -3149,93 +3318,111 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       "قيد_التنفيذ",
       "مؤجل",
       "مجدول",
+      "مؤكد",
     ];
+    const isRevertingPreDispatchCancel = newStatus === "ملغي" && !wasDispatchedBeforeStatusChange;
     if (
       orderToUpdate.shippingAndInsuranceDeducted &&
-      preShippingStatuses.includes(newStatus) &&
-      !isPrepaidPoints
+      (preShippingStatuses.includes(newStatus) || isRevertingPreDispatchCancel) &&
+      !isPrepaidPoints &&
+      !isPosOrder
     ) {
-      // 1. Revert shipping fee
-      newTransactions.push({
-        id: `revert_ship_${orderToUpdate.id}`,
-        type: "إيداع",
-        amount: orderToUpdate.shippingFee,
-        date: new Date().toISOString(),
-        note: `إعادة مصاريف شحن أوردر #${orderToUpdate.orderNumber} (تغيير الحالة إلى ${newStatus})`,
-        category: "shipping",
-        status: "completed",
-        orderId: orderToUpdate.id,
-        orderNumber: orderToUpdate.orderNumber,
-      });
-
-      // 2. Revert insurance fee if any
-      const insuranceRate = useCustom
-        ? (compFees?.insuranceFeePercent ?? 0)
-        : settings.enableInsurance
-          ? settings.insuranceFeePercent
-          : 0;
-      let insuranceFee = 0;
-      if (orderToUpdate.isInsured && insuranceRate > 0) {
-        insuranceFee = calculateInsuranceFee(
-          orderToUpdate,
-          insuranceRate,
-          settings,
-        );
-        newTransactions.push({
-          id: `revert_insure_${orderToUpdate.id}`,
-          type: "إيداع",
-          amount: insuranceFee,
-          date: new Date().toISOString(),
-          note: `إعادة رسوم تأمين أوردر #${orderToUpdate.orderNumber} (تغيير الحالة)`,
-          category: "insurance",
-          status: "completed",
-          orderId: orderToUpdate.id,
-          orderNumber: orderToUpdate.orderNumber,
-        });
-      }
-
-      // 3. Revert VAT fee if any
-      const bostaVatAmount = calculateBostaVat(
-        orderToUpdate,
-        insuranceFee,
-        settings,
-      );
-      if (bostaVatAmount > 0) {
-        newTransactions.push({
-          id: `revert_vat_${orderToUpdate.id}`,
-          type: "إيداع",
-          amount: bostaVatAmount,
-          date: new Date().toISOString(),
-          note: `إعادة ضريبة القيمة المضافة لطلب شحن أوردر #${orderToUpdate.orderNumber}`,
-          category: "vat",
-          status: "completed",
-          orderId: orderToUpdate.id,
-          orderNumber: orderToUpdate.orderNumber,
-        });
-      }
-
-      // 4. Revert inspection fee if any
-      if (
-        orderToUpdate.includeInspectionFee &&
-        orderToUpdate.inspectionFeeDeducted
-      ) {
-        const feeAmount = useCustom
-          ? (compFees?.inspectionFee ?? 0)
-          : settings.enableInspection
-            ? settings.inspectionFee
-            : 0;
-        if (feeAmount > 0) {
+      if (isAllInclusiveSheet) {
+        const sheetFeeToRevert = getBostaSheetActualCarrierFee(orderToUpdate);
+        if (sheetFeeToRevert > 0) {
           newTransactions.push({
-            id: `revert_insp_${orderToUpdate.id}`,
+            id: `revert_ship_${orderToUpdate.id}`,
             type: "إيداع",
-            amount: feeAmount,
+            amount: sheetFeeToRevert,
             date: new Date().toISOString(),
-            note: `إعادة رسوم معاينة أوردر #${orderToUpdate.orderNumber} (تغيير الحالة)`,
-            category: "inspection",
+            note: `إعادة مصاريف شحن أوردر #${orderToUpdate.orderNumber} (تغيير الحالة إلى ${newStatus})`,
+            category: "shipping",
             status: "completed",
             orderId: orderToUpdate.id,
             orderNumber: orderToUpdate.orderNumber,
           });
+        }
+      } else {
+        // 1. Revert exact standard shipping fee that was deducted
+        const manualShippingFee = (orderToUpdate.isManualShippingOverride && orderToUpdate.shippingFee !== undefined) ? orderToUpdate.shippingFee : null;
+        const standardShippingFeeToRevert = manualShippingFee !== null ? manualShippingFee : getStandardShippingFee(orderToUpdate, settings);
+        if (standardShippingFeeToRevert > 0) {
+          newTransactions.push({
+            id: `revert_ship_${orderToUpdate.id}`,
+            type: "إيداع",
+            amount: standardShippingFeeToRevert,
+            date: new Date().toISOString(),
+            note: `إعادة مصاريف شحن أوردر #${orderToUpdate.orderNumber} (تغيير الحالة إلى ${newStatus})`,
+            category: "shipping",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+        }
+
+        // 2. Revert insurance fee if any
+        const insuranceRate = getEffectiveInsuranceRate(orderToUpdate, settings);
+        let insuranceFee = 0;
+        if ((orderToUpdate.isInsured ?? true) && insuranceRate > 0) {
+          insuranceFee = calculateInsuranceFee(
+            orderToUpdate,
+            insuranceRate,
+            settings,
+          );
+          if (insuranceFee > 0) {
+            newTransactions.push({
+              id: `revert_insure_${orderToUpdate.id}`,
+              type: "إيداع",
+              amount: insuranceFee,
+              date: new Date().toISOString(),
+              note: `إعادة رسوم تأمين أوردر #${orderToUpdate.orderNumber} (تغيير الحالة)`,
+              category: "insurance",
+              status: "completed",
+              orderId: orderToUpdate.id,
+              orderNumber: orderToUpdate.orderNumber,
+            });
+          }
+        }
+
+        // 3. Revert VAT fee if any
+        const bostaVatAmount = calculateBostaVat(
+          orderToUpdate,
+          insuranceFee,
+          settings,
+        );
+        if (bostaVatAmount > 0) {
+          newTransactions.push({
+            id: `revert_vat_${orderToUpdate.id}`,
+            type: "إيداع",
+            amount: bostaVatAmount,
+            date: new Date().toISOString(),
+            note: `إعادة ضريبة القيمة المضافة لطلب شحن أوردر #${orderToUpdate.orderNumber}`,
+            category: "vat",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+        }
+
+        // 4. Revert inspection fee if any
+        if (
+          allowInspection &&
+          orderToUpdate.inspectionFeeDeducted
+        ) {
+          const feeAmount = companyInspectionFee;
+          if (feeAmount > 0) {
+            newTransactions.push({
+              id: `revert_insp_${orderToUpdate.id}`,
+              type: "إيداع",
+              amount: feeAmount,
+              date: new Date().toISOString(),
+              note: `إعادة رسوم معاينة أوردر #${orderToUpdate.orderNumber} (تغيير الحالة)`,
+              category: "inspection",
+              status: "completed",
+              orderId: orderToUpdate.id,
+              orderNumber: orderToUpdate.orderNumber,
+            });
+          }
         }
       }
 
@@ -3278,17 +3465,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     ) {
       // Order payment processed
       const advancePayment = Number(updatedOrderData.advancePayment) || 0;
-      const orderPrice = Number(updatedOrderData.productPrice) || 0;
-      const orderShip = Number(updatedOrderData.shippingFee) || 0;
-      const orderDisc = Number(updatedOrderData.discount) || 0;
-      const orderTax = Number((updatedOrderData as any).tax) || 0;
-      const orderInsp = (updatedOrderData.includeInspectionFee && (updatedOrderData.inspectionFeePaidByCustomer !== false)) ? getEffectiveInspectionFee(updatedOrderData, settings) : 0;
-
-      const baseAmountToCollect =
-        updatedOrderData.totalAmountOverride ??
-        (updatedOrderData.platform === "bosta_sheet_import" && updatedOrderData.totalPrice != null
-          ? Number(updatedOrderData.totalPrice)
-          : orderPrice + orderShip + orderTax + orderInsp - orderDisc - advancePayment);
+      const baseAmountToCollect = getOrderCollectionAmount(updatedOrderData, settings, "cod");
 
       if (baseAmountToCollect > 0) {
         newTransactions.push({
@@ -3304,8 +3481,26 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         });
       }
 
+      if (!isPrepaidPoints && !isPosOrder && !isAllInclusiveSheet) {
+        const codFee = calculateCodFee(updatedOrderData, settings);
+        if (codFee > 0) {
+          updatedOrderData.codFee = codFee;
+          newTransactions.push({
+            id: `cod_${orderToUpdate.id}`,
+            type: "سحب",
+            amount: codFee,
+            date: new Date().toISOString(),
+            note: `خصم رسوم COD أوردر #${orderToUpdate.orderNumber}`,
+            category: "cod",
+            status: "completed",
+            orderId: orderToUpdate.id,
+            orderNumber: orderToUpdate.orderNumber,
+          });
+        }
+      }
+
       const overageAmt =
-        isPrepaidPoints && !orderToUpdate.shippingPointsRefundedAt
+        isPrepaidPoints
           ? Math.max(0, Number(orderToUpdate.shippingOverageDeducted || 0))
           : 0;
       if (overageAmt > 0) {
@@ -3556,6 +3751,37 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     return { ...currentSettings, employees: updatedEmployees };
   };
 
+  const handleToggleWaybillStatusUnlock = (order: Order) => {
+    if (!canUnlockWaybillStatus) {
+      inAppToast("فك قفل حالة البوليصة متاح لمدير المتجر أو مدير المنصة فقط.", "warning");
+      return;
+    }
+    const isCurrentlyUnlocked = unlockedWaybillOrderIds.has(order.id);
+    setUnlockedWaybillOrderIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(order.id)) next.delete(order.id);
+      else next.add(order.id);
+      return next;
+    });
+    if (!isCurrentlyUnlocked) {
+      const actorName = currentUser?.fullName || currentUser?.email || "مدير المتجر";
+      const waybillRef =
+        order.bostaTrackingNumber ||
+        order.turboTrackingNumber ||
+        order.waybillNumber ||
+        order.bostaDeliveryId ||
+        "";
+      addAuditLog(
+        order.id,
+        "فك قفل حالة البوليصة (صلاحية مدير)",
+        `[تجاوز إداري لقفل البوليصة] قام المدير (${actorName}) بفك قفل التعديل اليدوي لحالة الطلب المرتبط ببوليصة الشحن (${waybillRef}).`
+      );
+      inAppToast(`تم فك قفل حالة الطلب #${order.orderNumber} للتعديل اليدوي بصلاحية المدير.`, "info");
+    } else {
+      inAppToast(`تم إعادة قفل حالة الطلب #${order.orderNumber} وربطها التلقائي بشركة الشحن.`, "info");
+    }
+  };
+
   const updateOrderStatus = async (
     id: string,
     incomingStatus: OrderStatus,
@@ -3567,12 +3793,46 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         : incomingStatus;
     const orderToUpdate = orders.find((o) => o.id === id);
     if (!orderToUpdate) return;
+
+    // Intercept "مؤرشف": archive the order while keeping its current status untouched!
+    if (newStatus === "مؤرشف") {
+      handleToggleArchiveOrder(orderToUpdate, "archived");
+      return;
+    }
+
     if (isSheetReconciledOrder(orderToUpdate)) {
       inAppToast(
         "لا يمكن تعديل حالة طلب معتمد ومقفل من شركة الشحن يدوياً",
         "warning"
       );
       return;
+    }
+
+    const isWaybillLockedOrder = isCarrierWaybillStatusLocked(orderToUpdate);
+    if (isWaybillLockedOrder && !unlockedWaybillOrderIds.has(orderToUpdate.id)) {
+      if (!canUnlockWaybillStatus) {
+        inAppToast(
+          "الحالة مقفولة تلقائياً بعد خروج بوليصة الشحن؛ التعديل اليدوي وفك القفل متاح لمدير المتجر فقط.",
+          "warning"
+        );
+        return;
+      }
+      const waybillRef =
+        orderToUpdate.bostaTrackingNumber ||
+        orderToUpdate.turboTrackingNumber ||
+        orderToUpdate.waybillNumber ||
+        orderToUpdate.bostaDeliveryId ||
+        "";
+      const managerConfirmed = await inAppConfirm(
+        `الطلب #${orderToUpdate.orderNumber} مرتبط ببوليصة شحن نشطة (${waybillRef}) وتُحدَّث حالته آلياً من شركة الشحن.\nهل تريد فك القفل وتعديل الحالة يدوياً بصلاحية المدير؟`,
+        { title: "فك قفل حالة البوليصة (صلاحية مدير)" }
+      );
+      if (!managerConfirmed) return;
+      setUnlockedWaybillOrderIds((prev) => {
+        const next = new Set(prev);
+        next.add(orderToUpdate.id);
+        return next;
+      });
     }
 
     if (newStatus === "تم_الارسال" && !orderToUpdate.waybillNumber) {
@@ -3685,6 +3945,12 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       status: newStatus,
       updatedAt: nowIso,
       statusUpdatedAt: nowIso,
+      ...(isWaybillLockedOrder
+        ? {
+            waybillStatusUnlockedBy: currentUser?.fullName || currentUser?.email || "مدير المتجر",
+            waybillStatusUnlockedAt: nowIso,
+          }
+        : {}),
       ...(shouldRefundPoints && refundPointsAmount > 0
         ? {
             shippingPointsRefundedAt: nowIso,
@@ -3766,35 +4032,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     }
 
     if (newTransactions.length > 0) {
-      setWallet((prev) => {
-        const existingTxs = prev.transactions || [];
-        const existingIds = new Set(existingTxs.map((t) => t.id));
-        const reversedIds = new Set(
-          existingTxs
-            .filter((t) => t.id?.startsWith("revert_"))
-            .map((t) => t.id.replace(/^revert_/, ""))
-        );
-        const filteredNew = newTransactions.filter((t) => {
-          if (!existingIds.has(t.id)) {
-            existingIds.add(t.id);
-            return true;
-          }
-          // Allow re-posting only if it's a reversal or a previously reverted order action
-          if (t.id.startsWith("revert_")) return false;
-          const baseKey = t.id.replace(/^(ship_diff_|insp_expense_|collect_heal_|flexship_company_|ship_|insure_|vat_|collect_|cod_|return_|flexship_)/, "");
-          return reversedIds.has(baseKey) || reversedIds.has(`${t.id.split("_")[0]}_${baseKey}`);
-        });
-        let newBalance = prev.balance || 0;
-        filteredNew.forEach((t) => {
-          if (t.type === "إيداع") newBalance += t.amount;
-          else if (t.type === "سحب") newBalance -= t.amount;
-        });
-        return {
-          ...prev,
-          balance: newBalance,
-          transactions: [...filteredNew, ...existingTxs],
-        };
-      });
+      setWallet((prev) => appendWalletTransactions(prev, newTransactions));
     }
 
     setOrders((prevOrders) =>
@@ -3802,16 +4040,18 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     );
     addAuditLog(
       id,
-      "تغيير الحالة",
-      `تغيير حالة الطلب من ${orderToUpdate.status} إلى ${newStatus}`,
+      isWaybillLockedOrder ? "تغيير الحالة (تجاوز إداري لقفل البوليصة)" : "تغيير الحالة",
+      isWaybillLockedOrder
+        ? `[تجاوز إداري لقفل البوليصة] قام المدير (${currentUser?.fullName || currentUser?.email || "مدير المتجر"}) بتغيير حالة الطلب يدوياً من ${orderToUpdate.status} إلى ${newStatus} بعد خروج البوليصة`
+        : `تغيير حالة الطلب من ${orderToUpdate.status} إلى ${newStatus}`,
     );
 
     // Trigger WhatsApp notification prompt
     if (orderToUpdate.customerPhone && orderToUpdate.status !== newStatus) {
       setAutoWhatsappData({ order: updatedOrderData, newStatus });
       
-      // Auto WhatsApp API send
-      if (settings.whatsappConfig?.isActive && settings.whatsappConfig?.autoSendOnStatusChange) {
+      // Auto WhatsApp API send (only when WhatsApp API is active)
+      if (isWhatsAppApiEnabled(settings) && settings.whatsappConfig?.autoSendOnStatusChange) {
         if (newStatus === 'تم_الارسال') {
           handleSendWhatsAppAPI(updatedOrderData, 'shipping', true);
         } else if (newStatus === 'في_انتظار_المكالمة' || newStatus === 'جاري_المراجعة') {
@@ -3870,18 +4110,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     const updatedOrderData = { ...financialUpdatedOrder, stockDeducted };
 
     if (newTransactions.length > 0) {
-      setWallet((prev) => {
-        let newBalance = prev.balance || 0;
-        newTransactions.forEach((t) => {
-          if (t.type === "إيداع") newBalance += t.amount;
-          else if (t.type === "سحب") newBalance -= t.amount;
-        });
-        return {
-          ...prev,
-          balance: newBalance,
-          transactions: [...newTransactions, ...prev.transactions],
-        };
-      });
+      setWallet((prev) => appendWalletTransactions(prev, newTransactions));
     }
 
     setOrders((prevOrders) =>
@@ -4006,34 +4235,138 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     const isMaintenance =
       order.orderType === "maintenance" ||
       (order.status as string) === "سحب_للصيانة";
-    if (
-      (order.status !== "تم_توصيلها" && !isMaintenance) ||
-      order.collectionProcessed
-    )
-      return;
+    const isEligibleStatus =
+      isMaintenance ||
+      order.status === "تم_توصيلها" ||
+      order.status === "تم_التوصيل" ||
+      order.status === "تم_الارسال" ||
+      order.status === "قيد_الشحن" ||
+      order.status === "تم_التحصيل";
+    if (!isEligibleStatus || order.collectionProcessed) return;
 
-    const compFees = settings.companySpecificFees?.[order.shippingCompany];
-    const useCustom = compFees?.useCustomFees ?? false;
-    const inspectionFee = useCustom
-      ? compFees!.inspectionFee
-      : settings.enableInspection
-        ? settings.inspectionFee
-        : 0;
+    const isPosOrder = isPosOrDirectOrder(order);
+    const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
+    const isPrepaidShipping =
+      isShippingPointsPaidOrder(order) && !order.shippingPointsRefundedAt;
+
+    const updatedOrderData: Order = {
+      ...order,
+      status: isMaintenance ? order.status : ("تم_التحصيل" as OrderStatus),
+      paymentStatus: "مدفوع" as PaymentStatus,
+      inspectionFeePaidByCustomer: customerPaidInspection,
+      collectionProcessed: true,
+      shippingAndInsuranceDeducted: true,
+    };
 
     const newTransactions: Transaction[] = [];
-    const basePrice = isMaintenance
-      ? Number((order as any).maintenanceCost) || order.productPrice || 0
-      : (Number(order.productPrice) || 0);
 
-    const safeTax = Number((order as any).tax) || 0;
-    const safeAdvance = Number(order.advancePayment) || 0;
+    // Ensure carrier deductions are recorded if the order skipped "تم_الارسال"
+    if (!order.shippingAndInsuranceDeducted && !isPrepaidShipping && !isPosOrder) {
+      if (isAllInclusiveSheet) {
+        const sheetFee = getBostaSheetActualCarrierFee(order);
+        if (sheetFee > 0) {
+          newTransactions.push({
+            id: `ship_${order.id}`,
+            type: "سحب",
+            amount: sheetFee,
+            date: new Date().toISOString(),
+            note: `مصاريف شحن أوردر #${order.orderNumber} (شامل الضريبة والرسوم)`,
+            category: "shipping",
+            status: "completed",
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+          });
+        }
+      } else {
+        const manualShippingFee =
+          order.isManualShippingOverride && order.shippingFee !== undefined
+            ? order.shippingFee
+            : null;
+        const standardShippingFee =
+          manualShippingFee !== null
+            ? manualShippingFee
+            : getStandardShippingFee(order, settings);
+        if (standardShippingFee > 0) {
+          newTransactions.push({
+            id: `ship_${order.id}`,
+            type: "سحب",
+            amount: standardShippingFee,
+            date: new Date().toISOString(),
+            note: `مصاريف شحن أوردر #${order.orderNumber}`,
+            category: "shipping",
+            status: "completed",
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+          });
+        }
 
-    // Always use actual order shipping/discount for base collect amount if not overridden
-    const baseAmountToCollect =
-      order.totalAmountOverride ??
-      (order.platform === "bosta_sheet_import" && order.totalPrice != null
-        ? Number(order.totalPrice)
-        : basePrice + order.shippingFee + safeTax + (((order.inspectionFeePaidByCustomer !== false) && order.includeInspectionFee !== false) ? inspectionFee : 0) - (order.discount || 0) - safeAdvance);
+        const insuranceRate = getEffectiveInsuranceRate(order, settings);
+        let insuranceFee = 0;
+        if ((order.isInsured ?? true) && insuranceRate > 0) {
+          insuranceFee = calculateInsuranceFee(order, insuranceRate, settings);
+          if (insuranceFee > 0) {
+            newTransactions.push({
+              id: `insure_${order.id}`,
+              type: "سحب",
+              amount: insuranceFee,
+              date: new Date().toISOString(),
+              note: `خصم رسوم تأمين أوردر #${order.orderNumber}`,
+              category: "insurance",
+              status: "completed",
+              orderId: order.id,
+              orderNumber: order.orderNumber,
+            });
+          }
+        }
+
+        const bostaVatAmount = calculateBostaVat(order, insuranceFee, settings);
+        if (bostaVatAmount > 0) {
+          newTransactions.push({
+            id: `vat_${order.id}`,
+            type: "سحب",
+            amount: bostaVatAmount,
+            date: new Date().toISOString(),
+            note: `خصم ضريبة القيمة المضافة لطلب شحن أوردر #${order.orderNumber}`,
+            category: "vat",
+            status: "completed",
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+          });
+        }
+
+        const allowInspection =
+          (order.includeInspectionFee ?? order.platform !== "bosta_sheet_import") &&
+          order.allowOpenShipment !== false;
+        const companyInspectionFee = allowInspection
+          ? getEffectiveInspectionFee(order, settings)
+          : 0;
+        if (
+          allowInspection &&
+          companyInspectionFee > 0 &&
+          !order.inspectionFeeDeducted
+        ) {
+          newTransactions.push({
+            id: `insp_expense_${order.id}`,
+            type: "سحب",
+            amount: companyInspectionFee,
+            date: new Date().toISOString(),
+            note: `خصم رسوم معاينة أوردر #${order.orderNumber}`,
+            category: "inspection",
+            status: "completed",
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+          });
+          updatedOrderData.inspectionFeeDeducted = true;
+        }
+      }
+    }
+
+    const safeAdvance = Number(updatedOrderData.advancePayment) || 0;
+    const baseAmountToCollect = getOrderCollectionAmount(
+      updatedOrderData,
+      settings,
+      "cod",
+    );
 
     const txnNote = isMaintenance
       ? `رصيد من سداد أوردر صيانة #${order.orderNumber}`
@@ -4053,9 +4386,12 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       });
     }
 
-    const isPrepaidShipping = isShippingPointsPaidOrder(order) && !order.shippingPointsRefundedAt;
-    const codFee = !isPrepaidShipping ? calculateCodFee(order, settings) : 0;
+    const codFee =
+      !isPrepaidShipping && !isPosOrder && !isAllInclusiveSheet
+        ? calculateCodFee(updatedOrderData, settings)
+        : 0;
     if (codFee > 0) {
+      updatedOrderData.codFee = codFee;
       newTransactions.push({
         id: `cod_${order.id}`,
         type: "سحب",
@@ -4068,7 +4404,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         orderNumber: order.orderNumber,
       });
     }
-    const overageAmt = isPrepaidShipping ? Math.max(0, Number(order.shippingOverageDeducted || 0)) : 0;
+
+    const overageAmt = isPrepaidShipping
+      ? Math.max(0, Number(order.shippingOverageDeducted || 0))
+      : 0;
     if (overageAmt > 0) {
       newTransactions.push({
         id: `ship_diff_${order.id}`,
@@ -4083,34 +4422,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       });
     }
 
-    const updatedOrderData = {
-      ...order,
-      status: isMaintenance ? order.status : ("تم_التحصيل" as OrderStatus),
-      paymentStatus: "مدفوع" as PaymentStatus,
-      inspectionFeePaidByCustomer: customerPaidInspection,
-      collectionProcessed: true,
-    };
-
-    setWallet((prev) => {
-      const existingTxs = prev.transactions || [];
-      const existingIds = new Set(existingTxs.map((t) => t.id));
-      const filteredNew = newTransactions.filter((t) => {
-        if (existingIds.has(t.id)) return false;
-        if (t.id === `collect_${order.id}` && existingIds.has(`collect_heal_${order.id}`)) return false;
-        existingIds.add(t.id);
-        return true;
-      });
-      let newBalance = prev.balance || 0;
-      filteredNew.forEach((t) => {
-        if (t.type === "إيداع") newBalance += t.amount;
-        else if (t.type === "سحب") newBalance -= t.amount;
-      });
-      return {
-        ...prev,
-        balance: newBalance,
-        transactions: [...filteredNew, ...existingTxs],
-      };
-    });
+    setWallet((prev) => appendWalletTransactions(prev, newTransactions));
     setOrders((prevOrders) =>
       prevOrders.map((o) => (o.id === order.id ? updatedOrderData : o)),
     );
@@ -4135,25 +4447,94 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
     if (
       newPaymentStatus === "مدفوع" &&
+      !order.collectionProcessed &&
       (order.status === "تم_توصيلها" ||
         order.status === "تم_التوصيل" ||
+        order.status === "تم_الارسال" ||
+        order.status === "قيد_الشحن" ||
+        order.status === "تم_التحصيل" ||
         isMaintenance)
     ) {
-      const compFees = settings.companySpecificFees?.[order.shippingCompany];
-      const useCustom = compFees?.useCustomFees ?? false;
-      const inspectionFee = useCustom
-        ? (compFees?.inspectionFee ?? settings.inspectionFee)
-        : settings.inspectionFee;
+      const inspectionFee = getEffectiveInspectionFee(order, settings);
+      const allowInspection =
+        (order.includeInspectionFee ?? order.platform !== "bosta_sheet_import") &&
+        order.allowOpenShipment !== false;
 
-      if (order.includeInspectionFee && inspectionFee && inspectionFee > 0) {
+      if (allowInspection && inspectionFee > 0) {
         setPendingInspectionConfirm({
           order,
           newPaymentStatus,
           inspectionFee,
         });
       } else {
-        handleCollectAction(updatedOrder, false);
+        handleCollectAction(updatedOrder, order.inspectionFeePaidByCustomer !== false);
       }
+    } else if (newPaymentStatus !== "مدفوع" && order.collectionProcessed) {
+      const isPrepaidShipping =
+        isShippingPointsPaidOrder(order) && !order.shippingPointsRefundedAt;
+      const isPosOrder = isPosOrDirectOrder(order);
+      const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
+      const baseAmountToCollect = getOrderCollectionAmount(order, settings, "cod");
+      const revertTxs: Transaction[] = [];
+
+      if (baseAmountToCollect > 0) {
+        revertTxs.push({
+          id: `revert_collect_${order.id}`,
+          type: "سحب",
+          amount: baseAmountToCollect,
+          date: new Date().toISOString(),
+          note: `عكس عملية تحصيل أوردر #${order.orderNumber} (إلغاء حالة الدفع)`,
+          category: "collection",
+          status: "completed",
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+        });
+      }
+      if (!isPrepaidShipping && !isPosOrder && !isAllInclusiveSheet) {
+        const codFeeToRevert = Number(order.codFee ?? calculateCodFee(order, settings)) || 0;
+        if (codFeeToRevert > 0) {
+          revertTxs.push({
+            id: `revert_cod_${order.id}`,
+            type: "إيداع",
+            amount: codFeeToRevert,
+            date: new Date().toISOString(),
+            note: `إعادة رسوم COD لأوردر #${order.orderNumber} (إلغاء حالة الدفع)`,
+            category: "cod",
+            status: "completed",
+            orderId: order.id,
+            orderNumber: order.orderNumber,
+          });
+        }
+      }
+      if (Number(order.shippingOverageDeducted || 0) > 0) {
+        revertTxs.push({
+          id: `revert_ship_diff_${order.id}`,
+          type: "إيداع",
+          amount: Number(order.shippingOverageDeducted),
+          date: new Date().toISOString(),
+          note: `إعادة خصم فرق وزن/حجم شركة الشحن أوردر #${order.orderNumber} (إلغاء حالة الدفع)`,
+          category: "shipping",
+          status: "completed",
+          orderId: order.id,
+          orderNumber: order.orderNumber,
+        });
+      }
+
+      if (revertTxs.length > 0) {
+        setWallet((prev) => appendWalletTransactions(prev, revertTxs));
+      }
+      setOrders((prevOrders) =>
+        prevOrders.map((o) =>
+          o.id === order.id
+            ? {
+                ...o,
+                paymentStatus: newPaymentStatus,
+                collectionProcessed: false,
+                shippingOverageDeducted: undefined,
+              }
+            : o,
+        ),
+      );
     } else {
       updateOrderField(order.id, "paymentStatus", newPaymentStatus);
     }
@@ -4366,12 +4747,47 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     if (selectedOrders.length === 0) return;
 
     const selectedOrderObjs = orders.filter((o) => selectedOrders.includes(o.id));
+    const unarchivedOrders = selectedOrderObjs.filter((o) => !isOrderArchived(o));
+
+    // If any selected orders are not yet archived, move them to the archive preserving their status
+    if (unarchivedOrders.length > 0) {
+      const targetIds = new Set(unarchivedOrders.map((o) => o.id));
+      confirmAction({
+        title: "نقل الطلبات المحددة إلى الأرشيف",
+        message: `سيتم نقل ${unarchivedOrders.length} طلب إلى قسم (طلبات مؤرشفة) مع الاحتفاظ بحالة كل طلب وحساباته كما هي، ويمكنك استعادتها في أي وقت.`,
+        type: "warning",
+        confirmText: "نقل إلى الأرشيف",
+        onConfirm: () => {
+          const nowIso = new Date().toISOString();
+          setOrders((prev) =>
+            prev.map((o) => {
+              if (!targetIds.has(o.id)) return o;
+              const nextOrder = archiveOrderPreservingStatus(o, "deleted", nowIso);
+              const statusLabel = ORDER_STATUS_METADATA[nextOrder.status]?.label || nextOrder.status;
+              const newLog: AuditLog = {
+                id: `log_bulk_del_arch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                action: "نقل إلى الأرشيف (حذف جماعي)",
+                details: `تم نقل الطلب إلى الأرشيف مع الاحتفاظ بحالته (${statusLabel})`,
+                timestamp: nowIso,
+                userEmail: currentUser?.email || "موظف",
+              };
+              return { ...nextOrder, auditLogs: [...(o.auditLogs || []), newLog] };
+            })
+          );
+          inAppToast(`تم نقل ${unarchivedOrders.length} طلب إلى الأرشيف بنفس حالتها.`, "info");
+          setSelectedOrders([]);
+          setConfirmation((prev) => ({ ...prev, isOpen: false }));
+        },
+      });
+      return;
+    }
+
     const deletableOrders = selectedOrderObjs.filter((o) => !isSheetReconciledOrder(o));
     const protectedCount = selectedOrderObjs.length - deletableOrders.length;
 
     if (deletableOrders.length === 0) {
       inAppToast(
-        "جميع الطلبات المحددة معتمدة من شركة الشحن ومقفولة ولا يمكن حذفها من صفحة الطلبات مباشرة.",
+        "جميع الطلبات المحددة معتمدة من شركة الشحن ومقفولة ولا يمكن حذفها نهائياً.",
         "warning"
       );
       return;
@@ -4380,11 +4796,11 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     const deletableIds = new Set(deletableOrders.map((o) => o.id));
 
     confirmAction({
-      title: "حذف جماعي",
+      title: "حذف جماعي نهائي من الأرشيف",
       message:
         protectedCount > 0
-          ? `هل أنت متأكد من حذف ${deletableOrders.length} طلبات نهائياً؟ (سيتم تخطي ${protectedCount} طلبات معتمدة ومحمية من شركة الشحن ولن تُحذف).`
-          : `هل أنت متأكد من حذف ${deletableOrders.length} طلبات نهائياً؟ هذا الإجراء سيقوم بإزالة بياناتهم وعكس حركات المحفظة ورد المخزون.`,
+          ? `هل أنت متأكد من حذف ${deletableOrders.length} طلبات نهائياً من الأرشيف؟ (سيتم تخطي ${protectedCount} طلبات معتمدة ومحمية من شركة الشحن ولن تُحذف).`
+          : `هل أنت متأكد من حذف ${deletableOrders.length} طلبات نهائياً من الأرشيف؟ هذا الإجراء سيقوم بإزالة بياناتهم وعكس حركات المحفظة ورد المخزون.`,
       type: "danger",
       confirmText: "حذف نهائي",
       onConfirm: () => {
@@ -4646,12 +5062,52 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     }
 
     const selectedOrderObjs = orders.filter((o) => selectedOrders.includes(o.id));
-    const editableOrders = selectedOrderObjs.filter((o) => !isSheetReconciledOrder(o));
+
+    // If bulk archiving, archive all selected orders while preserving each order's current status
+    if (newStatus === "مؤرشف") {
+      if (selectedOrderObjs.length === 0) return;
+      const targetIds = new Set(selectedOrderObjs.map((o) => o.id));
+      confirmAction({
+        title: "أرشفة الطلبات المحددة",
+        message: `سيتم نقل ${selectedOrderObjs.length} طلب إلى الأرشيف مع الاحتفاظ بحالة كل طلب كما هي دون تغيير.`,
+        type: "warning",
+        confirmText: "أرشفة بنفس الحالة",
+        onConfirm: () => {
+          const nowIso = new Date().toISOString();
+          setOrders((prev) =>
+            prev.map((o) => {
+              if (!targetIds.has(o.id)) return o;
+              const nextOrder = archiveOrderPreservingStatus(o, "archived", nowIso);
+              const statusLabel = ORDER_STATUS_METADATA[nextOrder.status]?.label || nextOrder.status;
+              const newLog: AuditLog = {
+                id: `log_bulk_arch_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+                action: "أرشفة الطلب (جماعي)",
+                details: `تم أرشفة الطلب مع الاحتفاظ بحالته (${statusLabel})`,
+                timestamp: nowIso,
+                userEmail: currentUser?.email || "موظف",
+              };
+              return { ...nextOrder, auditLogs: [...(o.auditLogs || []), newLog] };
+            })
+          );
+          inAppToast(`تم أرشفة ${selectedOrderObjs.length} طلب مع الاحتفاظ بحالتها.`, "info");
+          setSelectedOrders([]);
+          if (selectElement) selectElement.value = "default";
+          setConfirmation((prev) => ({ ...prev, isOpen: false }));
+        },
+      });
+      return;
+    }
+
+    const editableOrders = selectedOrderObjs.filter(
+      (o) =>
+        !isSheetReconciledOrder(o) &&
+        (!isCarrierWaybillStatusLocked(o) || unlockedWaybillOrderIds.has(o.id))
+    );
     const protectedCount = selectedOrderObjs.length - editableOrders.length;
 
     if (editableOrders.length === 0) {
       inAppToast(
-        "جميع الطلبات المحددة معتمدة ومقفولة من شركة الشحن ولا يمكن تعديلها يدوياً.",
+        "جميع الطلبات المحددة مقفولة (بوليصة شحن نشطة أو معتمدة من شركة الشحن). فك قفل البوليصة متاح لمدير المتجر من صف الطلب.",
         "warning"
       );
       if (selectElement) selectElement.value = "default";
@@ -4731,18 +5187,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
         // Update Both states once
         if (allNewTransactions.length > 0) {
-          setWallet((prev) => {
-            let newBalance = prev.balance || 0;
-            allNewTransactions.forEach((t) => {
-              if (t.type === "إيداع") newBalance += t.amount;
-              else if (t.type === "سحب") newBalance -= t.amount;
-            });
-            return {
-              ...prev,
-              balance: newBalance,
-              transactions: [...allNewTransactions, ...prev.transactions],
-            };
-          });
+          setWallet((prev) => appendWalletTransactions(prev, allNewTransactions));
         }
         setSettings((prev) => {
           let nextSettings = { ...prev, products: currentProducts };
@@ -4781,8 +5226,11 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   };
 
   const handleBulkPrintLabels = () => {
-    const selected = orders.filter((o) => selectedOrders.includes(o.id));
-    if (selected.length === 0) return;
+    const selected = orders.filter((o) => selectedOrders.includes(o.id) && getOrderCarrierActions(o).canPrintShippingWaybill);
+    if (selected.length === 0) {
+      inAppToast("لا توجد طلبات مؤهلة لطباعة بوالص الشحن (الطلبات المعتمدة من الشيت أو المنتهية مستبعدة).", "warning");
+      return;
+    }
 
     const html = selected
       .map((o) => generateShippingLabelHTML(o, activeStore?.name || "متجري", settings))
@@ -4950,7 +5398,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   };
 
   const quickStats = useMemo(() => {
-    const nonArchivedOrders = orders.filter((o) => o.status !== "مؤرشف");
+    const nonArchivedOrders = orders.filter((o) => !isOrderArchived(o));
     return {
       allActive: nonArchivedOrders.length,
       processingGroup: nonArchivedOrders.filter((o) =>
@@ -4966,13 +5414,16 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       failed: nonArchivedOrders.filter((o) =>
         ["مرتجع", "فشل_التوصيل"].includes(o.status),
       ).length,
-      canceled: orders.filter((o) => ["ملغي", "مؤرشف"].includes(o.status)).length,
+      canceled: orders.filter((o) => o.status === "ملغي" || isOrderArchived(o)).length,
     };
   }, [orders]);
 
   const uncompensatedFailedOrders = useMemo(() => {
-    return orders.filter(o => 
-      ['مرتجع', 'فشل_التوصيل', 'فشل_التوصيل_معالجة', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'ملغي', 'جاري_الاسترجاع'].includes(o.status) &&
+    return orders.filter(o =>
+      (
+        ['مرتجع', 'فشل_التوصيل', 'فشل_التوصيل_معالجة', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'جاري_الاسترجاع'].includes(o.status) ||
+        isCancelledOrderWithShippingLoss(o)
+      ) &&
       (o as any).compensationStatus !== 'compensated'
     );
   }, [orders]);
@@ -5250,8 +5701,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       {mainSection === 'orders' && (
         <div className="space-y-4 animate-in fade-in slide-in-from-top-2 duration-300">
           {/* Smart Action Center Banner */}
-          {(smartActionCounts.pendingConfirmation > 0 || smartActionCounts.highRisk > 0 || smartActionCounts.pendingBosta > 0 || smartActionCounts.pendingComp > 0 || smartActionCounts.uncollectedCod > 0) && (
-            <div className="bg-slate-50 dark:bg-slate-900/40 border border-slate-200/80 dark:border-slate-800 rounded-[2rem] p-5 space-y-3.5 shadow-xs">
+          <div className="bg-slate-50 dark:bg-slate-900/40 border border-slate-200/80 dark:border-slate-800 rounded-[2rem] p-5 space-y-3.5 shadow-xs">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex items-center gap-2">
                   <div className="w-2 h-2 rounded-full bg-amber-500 animate-pulse" />
@@ -5269,7 +5719,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                   {smartActionFilter !== 'all' && (
                     <button 
                       onClick={() => setSmartActionFilter('all')}
-                      className="text-[11px] font-black text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300"
+                      className="text-[11px] font-black text-indigo-600 hover:text-indigo-500 dark:text-indigo-400 dark:hover:text-indigo-300 cursor-pointer"
                     >
                       إلغاء التصفية الذكية ×
                     </button>
@@ -5277,6 +5727,49 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                 </div>
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {/* Always-visible Carrier Exceptions / Stalled Shipments Card */}
+                <button
+                  type="button"
+                  onClick={() => setSmartActionFilter(smartActionFilter === 'carrier_exception' ? 'all' : 'carrier_exception')}
+                  className={`flex items-start gap-3 p-3.5 rounded-2xl text-right transition-all border cursor-pointer ${
+                    smartActionFilter === 'carrier_exception'
+                      ? 'bg-rose-500/15 border-rose-500 text-rose-800 dark:text-rose-300 shadow-sm ring-2 ring-rose-500/30'
+                      : smartActionCounts.carrierExceptions > 0
+                        ? 'bg-rose-50/70 dark:bg-rose-950/30 border-rose-300 dark:border-rose-800/80 hover:border-rose-400'
+                        : 'bg-white dark:bg-slate-950/40 border-slate-200 dark:border-slate-800 hover:border-rose-300 dark:hover:border-rose-900/30'
+                  }`}
+                >
+                  <div className={`p-2 rounded-xl mt-0.5 shrink-0 ${
+                    smartActionCounts.carrierExceptions > 0
+                      ? 'bg-rose-500/15 text-rose-600'
+                      : 'bg-amber-500/10 text-amber-600'
+                  }`}>
+                    <AlertCircle size={16} className={smartActionCounts.carrierExceptions > 0 ? "animate-pulse" : ""} />
+                  </div>
+                  <div className="space-y-0.5 flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                        <span>⚠️ شحنات متعثرة / تحتاج إجراء اليوم</span>
+                        {smartActionCounts.carrierExceptions > 0 && (
+                          <span className="w-1.5 h-1.5 rounded-full bg-rose-500 animate-ping" />
+                        )}
+                      </span>
+                      <span className={`px-2 py-0.5 text-[10px] font-black rounded-full tabular-nums ${
+                        smartActionCounts.carrierExceptions > 0
+                          ? 'bg-rose-600 text-white'
+                          : 'bg-slate-200 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                      }`}>
+                        {smartActionCounts.carrierExceptions}
+                      </span>
+                    </div>
+                    <p className="text-[10px] font-bold text-slate-500 dark:text-slate-400 line-clamp-1">
+                      {smartActionCounts.carrierExceptions > 0
+                        ? 'شحنات مؤجلة أو متعثرة أو بمحاولتين (2/3) قبل تحولها لمرتجع'
+                        : 'فلتر الشحنات المتعثرة والمؤجلة والإنذار المبكر قبل المرتجع'}
+                    </p>
+                  </div>
+                </button>
+
                 {/* 0. Pending Confirmation Card (New Orders) */}
                 {smartActionCounts.pendingConfirmation > 0 && (
                   <button
@@ -5406,7 +5899,6 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                 )}
               </div>
             </div>
-          )}
 
           <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3.5">
             {[
@@ -5555,773 +6047,14 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
 
       {/* Sales Analytics Dashboard (Rendered when mainSection === 'analytics') */}
       {mainSection === 'analytics' && (
-        <div className="w-full mt-4 animate-in fade-in slide-in-from-bottom-4 duration-500">
-          <div className="bg-gradient-to-br from-white to-slate-50 dark:from-slate-900 dark:to-slate-900/50 p-6 sm:p-8 rounded-[2.5rem] border border-slate-200 dark:border-slate-800 shadow-xl shadow-slate-200/20 dark:shadow-none space-y-6 text-right relative overflow-hidden">
-                <div className="absolute top-0 right-0 w-64 h-64 bg-indigo-500/5 dark:bg-indigo-500/10 rounded-full blur-3xl pointer-events-none -mr-32 -mt-32"></div>
-                <div className="absolute bottom-0 left-0 w-48 h-48 bg-emerald-500/5 dark:bg-emerald-500/10 rounded-full blur-3xl pointer-events-none -ml-24 -mb-24"></div>
-
-                <div className="flex justify-between items-center border-b border-slate-200/60 dark:border-slate-800/60 pb-4 relative z-10">
-                  <div className="flex items-center gap-2">
-                    <span className="px-3 py-1 bg-indigo-100 dark:bg-indigo-500/20 text-indigo-600 dark:text-indigo-400 text-[10px] font-black rounded-full uppercase tracking-wider">
-                      حي ومباشر
-                    </span>
-                  </div>
-                  <h4 className="text-lg font-black text-slate-800 dark:text-white flex items-center gap-2 flex-row-reverse">
-                    <div className="p-1.5 bg-indigo-100 dark:bg-indigo-500/20 rounded-lg">
-                      <Calculator
-                        className="text-indigo-600 dark:text-indigo-400"
-                        size={18}
-                      />
-                    </div>
-                    لوحة التحليلات المتقدمة
-                  </h4>
-                </div>
-
-                {/* Advanced Analytics Sub-Tabs Dashboard Selector */}
-                <div className="flex flex-row-reverse items-center gap-1.5 overflow-x-auto no-scrollbar border-b border-slate-200/40 dark:border-slate-800/40 pb-3 relative z-10 text-xs">
-                  {[
-                    { id: "summary", name: "الملخص المالي", icon: Calculator },
-                    {
-                      id: "chart",
-                      name: "أداء المبيعات والربح",
-                      icon: TrendingUp,
-                    },
-                    { id: "govs", name: "المحافظات الساخنة", icon: MapPin },
-                    {
-                      id: "products",
-                      name: "المنتجات الرائجة",
-                      icon: ShoppingBag,
-                    },
-                    { id: "carriers", name: "شركات الشحن", icon: Truck },
-                  ].map((tab) => {
-                    const IconComp = tab.icon;
-                    const isActive = analyticsTab === tab.id;
-                    return (
-                      <button
-                        key={tab.id}
-                        onClick={() => setAnalyticsTab(tab.id as any)}
-                        className={`flex items-center gap-1.5 px-3.5 py-2 rounded-2xl transition-all whitespace-nowrap font-bold flex-row-reverse border select-none ${
-                          isActive
-                            ? "bg-indigo-600 text-white border-indigo-600 shadow-md shadow-indigo-500/25"
-                            : "bg-white/40 dark:bg-slate-800/40 text-slate-600 dark:text-slate-350 border-slate-200/50 dark:border-slate-800/50 hover:bg-slate-100 dark:hover:bg-slate-800"
-                        }`}
-                      >
-                        <IconComp size={13} />
-                        <span>{tab.name}</span>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* TAB 1: SUMMARY TAB */}
-                {analyticsTab === "summary" && (
-                  <div className="space-y-6 animate-in fade-in slide-in-from-bottom-2 duration-300">
-                    {/* Smart AI Insights Panel */}
-                    <div className="bg-indigo-600/5 dark:bg-indigo-500/10 border border-indigo-200/50 dark:border-indigo-500/20 p-5 rounded-3xl relative overflow-hidden group">
-                      <div className="absolute top-0 right-0 p-3 opacity-20 group-hover:scale-110 transition-transform">
-                        <Sparkles size={40} className="text-indigo-600 dark:text-indigo-400" />
-                      </div>
-                      <div className="relative z-10">
-                        <h5 className="text-sm font-black text-indigo-700 dark:text-indigo-400 mb-2 flex items-center gap-2 flex-row-reverse">
-                          <Brain size={16} />
-                          رؤى ذكية من النظام
-                        </h5>
-                        <div className="space-y-2 text-right">
-                          <p className="text-xs font-bold text-slate-700 dark:text-slate-300 leading-relaxed">
-                            {filteredMetrics.returnRate > 15 ? (
-                              <span className="flex items-center gap-1.5 flex-row-reverse text-rose-600 dark:text-rose-400">
-                                <AlertTriangle size={12} />
-                                تنبيه: معدل المرتجعات ({filteredMetrics.returnRate.toFixed(1)}%) يتجاوز المتوسط الآمن. ننصح بتحسين وصف المنتجات أو التواصل مع العملاء قبل الشحن.
-                              </span>
-                            ) : (
-                              <span className="flex items-center gap-1.5 flex-row-reverse text-emerald-600 dark:text-emerald-400">
-                                <CheckCircle size={12} />
-                                أداء ممتاز: معدل المرتجعات مستقر وضمن الحدود الطبيعية.
-                              </span>
-                            )}
-                          </p>
-                          <p className="text-[11px] text-slate-500 dark:text-slate-400">
-                            استناداً إلى <span className="font-black text-slate-700 dark:text-white">{filteredMetrics.totalCount}</span> طلب مفلتر، 
-                            تم شحن <span className="font-black text-indigo-600 dark:text-indigo-400">{filteredMetrics.shippedCount}</span> طلب، 
-                            بينما <span className="font-black text-amber-600 dark:text-amber-400">{filteredMetrics.pendingConfirmationCount}</span> في انتظار التأكيد.
-                          </p>
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Performance Metrics Funnel */}
-                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4 relative z-10">
-                      {[
-                        { label: "إجمالي الطلبات", value: filteredMetrics.totalCount, color: "slate", icon: Hash },
-                        { label: "تم التأكيد", value: filteredMetrics.confirmedCount, color: "blue", icon: CheckCircle2 },
-                        { label: "قيد الشحن", value: filteredMetrics.shippedCount, color: "indigo", icon: Truck },
-                        { label: "تم التوصيل", value: filteredMetrics.successCount, color: "emerald", icon: PackageCheck }
-                      ].map((step, idx) => (
-                        <div key={idx} className="bg-white/40 dark:bg-slate-800/40 border border-slate-200/50 dark:border-slate-800/50 p-4 rounded-2xl flex flex-col items-center justify-center text-center group hover:scale-[1.02] transition-all">
-                          <div className={`p-2 rounded-xl bg-${step.color}-50 dark:bg-${step.color}-500/10 text-${step.color}-600 dark:text-${step.color}-400 mb-2`}>
-                            <step.icon size={18} />
-                          </div>
-                          <span className="text-[10px] font-bold text-slate-400 uppercase tracking-tighter mb-1">{step.label}</span>
-                          <span className={`text-xl font-black text-${step.color}-600 dark:text-${step.color}-400 tabular-nums`}>
-                            {step.value}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-
-                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6 text-right relative z-10">
-                      <div className="bg-white/60 dark:bg-slate-900/60 backdrop-blur-md p-5 rounded-3xl border border-slate-200/50 dark:border-slate-800/50 shadow-sm hover:shadow-md transition-all group">
-                        <div className="flex items-center justify-between mb-3 flex-row-reverse">
-                          <div className="p-2 bg-blue-50 dark:bg-blue-500/10 rounded-xl text-blue-600 dark:text-blue-400">
-                            <ShoppingBag size={18} />
-                          </div>
-                          <p className="text-[11px] text-slate-400 font-bold tracking-wide">
-                            إجمالي المبيعات المفلترة
-                          </p>
-                        </div>
-                        <p className="text-2xl font-black text-slate-800 dark:text-white tabular-nums tracking-tight">
-                          {filteredMetrics.salesTotal.toLocaleString(
-                            undefined,
-                            {
-                              minimumFractionDigits: 0,
-                              maximumFractionDigits: 2,
-                            },
-                          )}{" "}
-                          <span className="text-sm font-bold text-slate-400">
-                            ج.م
-                          </span>
-                        </p>
-                      </div>
-
-                      <div className="bg-white/60 dark:bg-slate-900/60 backdrop-blur-md p-5 rounded-3xl border border-slate-200/50 dark:border-slate-800/50 shadow-sm hover:shadow-md transition-all group">
-                        <div className="flex items-center justify-between mb-3 flex-row-reverse">
-                          <div className="p-2 bg-indigo-50 dark:bg-indigo-500/10 rounded-xl text-indigo-600 dark:text-indigo-400">
-                            <Receipt size={18} />
-                          </div>
-                          <p className="text-[11px] text-slate-400 font-bold tracking-wide">
-                            المطلوب تحصيله
-                          </p>
-                        </div>
-                        <p className="text-2xl font-black text-indigo-600 dark:text-indigo-400 tabular-nums tracking-tight">
-                          {filteredMetrics.expectedCollection.toLocaleString(
-                            undefined,
-                            {
-                              minimumFractionDigits: 0,
-                              maximumFractionDigits: 2,
-                            },
-                          )}{" "}
-                          <span className="text-sm font-bold text-indigo-400/50">
-                            ج.م
-                          </span>
-                        </p>
-                      </div>
-
-                      <div className="bg-white/60 dark:bg-slate-900/60 backdrop-blur-md p-5 rounded-3xl border border-slate-200/50 dark:border-slate-800/50 shadow-sm hover:shadow-md transition-all group">
-                        <div className="flex items-center justify-between mb-3 flex-row-reverse">
-                          <div className="p-2 bg-amber-50 dark:bg-amber-500/10 rounded-xl text-amber-600 dark:text-amber-400">
-                            <Truck size={18} />
-                          </div>
-                          <p className="text-[11px] text-slate-400 font-bold tracking-wide">
-                            تكاليف الشحن المقدرة
-                          </p>
-                        </div>
-                        <p className="text-2xl font-black text-slate-700 dark:text-slate-200 tabular-nums tracking-tight">
-                          {filteredMetrics.shippingExpenses.toLocaleString(
-                            undefined,
-                            { maximumFractionDigits: 2 },
-                          )}{" "}
-                          <span className="text-sm font-bold text-slate-400">
-                            ج.م
-                          </span>
-                        </p>
-                      </div>
-
-                      <div className="bg-white/60 dark:bg-slate-900/60 backdrop-blur-md p-5 rounded-3xl border border-slate-200/50 dark:border-slate-800/50 shadow-sm hover:shadow-md transition-all group relative overflow-hidden">
-                        <div
-                          className={`absolute inset-0 opacity-10 ${filteredMetrics.netProfitTotal >= 0 ? "bg-emerald-500" : "bg-rose-500"}`}
-                        ></div>
-                        <div className="flex items-center justify-between mb-3 flex-row-reverse relative z-10">
-                          <div
-                            className={`p-2 rounded-xl ${filteredMetrics.netProfitTotal >= 0 ? "bg-emerald-50 dark:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400" : "bg-rose-50 dark:bg-rose-500/20 text-rose-650 dark:text-rose-400"}`}
-                          >
-                            {filteredMetrics.netProfitTotal >= 0 ? (
-                              <TrendingUp size={18} />
-                            ) : (
-                              <TrendingDown size={18} />
-                            )}
-                          </div>
-                          <p className="text-[11px] text-slate-500 font-bold tracking-wide">
-                            الصافي الربحي
-                          </p>
-                        </div>
-                        <p
-                          className={`text-2xl font-black tabular-nums tracking-tight relative z-10 ${filteredMetrics.netProfitTotal >= 0 ? "text-emerald-600 dark:text-emerald-400" : "text-rose-600"}`}
-                        >
-                          {filteredMetrics.netProfitTotal.toLocaleString(
-                            undefined,
-                            { maximumFractionDigits: 2 },
-                          )}{" "}
-                          <span className="text-sm font-bold opacity-50">
-                            ج.م
-                          </span>
-                        </p>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-4 pt-4 border-t border-slate-200/60 dark:border-slate-800/60 relative z-10">
-                      <div className="bg-slate-100/50 dark:bg-slate-800/50 backdrop-blur-md p-4 rounded-2xl flex justify-between items-center flex-row-reverse">
-                        <span className="font-bold flex items-center gap-1.5 flex-row-reverse">
-                          <Percent size={14} className="text-rose-500" />
-                          معدل مرتجعات المفلتر (الفعلية)
-                        </span>
-                        <span className="font-black text-rose-600 dark:text-rose-400 tabular-nums">
-                          {filteredMetrics.returnRate.toFixed(1)}%
-                        </span>
-                      </div>
-                      <div className="bg-white dark:bg-slate-900/80 p-3 px-4 rounded-xl border border-slate-200 dark:border-slate-800 flex justify-between items-center flex-row-reverse text-slate-600 dark:text-slate-350">
-                        <span className="font-bold flex items-center gap-1.5 flex-row-reverse">
-                          <Briefcase size={14} className="text-slate-400" />
-                          إجمالي تكلفة البضائع المعروضة
-                        </span>
-                        <span className="font-black text-slate-700 dark:text-slate-300 tabular-nums">
-                          {filteredMetrics.productCostTotal.toLocaleString(
-                            undefined,
-                            {
-                              minimumFractionDigits: 0,
-                              maximumFractionDigits: 2,
-                            },
-                          )}{" "}
-                          ج.م
-                        </span>
-                      </div>
-                    </div>
-                  </div>
-                )}
-
-                {/* TAB 2: CHART TIMELINE TAB */}
-                {analyticsTab === "chart" && (
-                  <div className="space-y-4 relative z-10 w-full animate-in fade-in slide-in-from-bottom-2 duration-300 text-right">
-                    <div className="flex justify-between items-center flex-row-reverse">
-                      <div>
-                        <h5 className="text-sm font-black text-slate-800 dark:text-white">
-                          منحنى المبيعات وصافي الأرباح اليومي
-                        </h5>
-                        <p className="text-[10px] text-slate-400">
-                          آخر 15 يوماً من سجل المبيعات المفلترة
-                        </p>
-                      </div>
-                    </div>
-                    {dailyTrendData.length === 0 ? (
-                      <div className="p-12 text-center bg-white/40 dark:bg-slate-800/25 border border-dashed border-slate-200 dark:border-slate-800 rounded-3xl text-slate-450 font-bold">
-                        لا توجد بيانات كافية لعرض المخطط البياني في النطاق
-                        الحالي. يرجى تعديل تاريخ التصفية أو اختيار نطاق أوسع.
-                      </div>
-                    ) : (
-                      <div className="bg-white/80 dark:bg-slate-900/80 p-5 rounded-3xl border border-slate-150 dark:border-slate-800 shadow-sm">
-                        <div className="h-64 sm:h-80 w-full" dir="ltr">
-                          <ResponsiveContainer width="100%" height="100%">
-                            <AreaChart
-                              data={dailyTrendData}
-                              margin={{
-                                top: 10,
-                                right: 10,
-                                left: -20,
-                                bottom: 0,
-                              }}
-                            >
-                              <defs>
-                                <linearGradient
-                                  id="colorSales"
-                                  x1="0"
-                                  y1="0"
-                                  x2="0"
-                                  y2="1"
-                                >
-                                  <stop
-                                    offset="5%"
-                                    stopColor="#6366f1"
-                                    stopOpacity={0.35}
-                                  />
-                                  <stop
-                                    offset="95%"
-                                    stopColor="#6366f1"
-                                    stopOpacity={0}
-                                  />
-                                </linearGradient>
-                                <linearGradient
-                                  id="colorProfit"
-                                  x1="0"
-                                  y1="0"
-                                  x2="0"
-                                  y2="1"
-                                >
-                                  <stop
-                                    offset="5%"
-                                    stopColor="#10b981"
-                                    stopOpacity={0.35}
-                                  />
-                                  <stop
-                                    offset="95%"
-                                    stopColor="#10b981"
-                                    stopOpacity={0}
-                                  />
-                                </linearGradient>
-                              </defs>
-                              <CartesianGrid
-                                strokeDasharray="3 3"
-                                stroke="#f1f5f9"
-                                className="dark:hidden"
-                              />
-                              <CartesianGrid
-                                strokeDasharray="3 3"
-                                stroke="#334155"
-                                className="hidden dark:block"
-                                opacity={0.3}
-                              />
-                              <XAxis
-                                dataKey="dateStr"
-                                tick={{ fontSize: 10, fill: "#94a3b8" }}
-                                stroke="#94a3b8"
-                                tickLine={false}
-                              />
-                              <YAxis
-                                tick={{ fontSize: 10, fill: "#94a3b8" }}
-                                stroke="#94a3b8"
-                                tickLine={false}
-                              />
-                              <Tooltip
-                                contentStyle={{
-                                  backgroundColor: "#1e293b",
-                                  border: "none",
-                                  borderRadius: "12px",
-                                  color: "#fff",
-                                  fontSize: "11px",
-                                  textAlign: "right",
-                                }}
-                                labelStyle={{
-                                  fontWeight: "bold",
-                                  marginBottom: "4px",
-                                  color: "#94a3b8",
-                                }}
-                              />
-                              <Legend
-                                wrapperStyle={{
-                                  fontSize: "10px",
-                                  paddingTop: "10px",
-                                }}
-                              />
-                              <Area
-                                type="monotone"
-                                name="المبيعات (ج.م)"
-                                dataKey="sales"
-                                stroke="#6366f1"
-                                strokeWidth={3}
-                                fillOpacity={1}
-                                fill="url(#colorSales)"
-                              />
-                              <Area
-                                type="monotone"
-                                name="الربح الصافي (ج.م)"
-                                dataKey="profit"
-                                stroke="#10b981"
-                                strokeWidth={3}
-                                fillOpacity={1}
-                                fill="url(#colorProfit)"
-                              />
-                            </AreaChart>
-                          </ResponsiveContainer>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* TAB 3: GOVERNORATES HOTSPOTS */}
-                {analyticsTab === "govs" && (
-                  <div className="space-y-4 relative z-10 animate-in fade-in slide-in-from-bottom-2 duration-300 text-right">
-                    <div className="flex justify-between items-center flex-row-reverse">
-                      <div>
-                        <h5 className="text-sm font-black text-slate-800 dark:text-white">
-                          توزيع الطلبيات حسب المحافظات
-                        </h5>
-                        <p className="text-[10px] text-slate-400">
-                          تحليل جغرافي لأعلى 8 محافظات تحقيقاً للمبيعات والطلب
-                        </p>
-                      </div>
-                    </div>
-                    {govBreakdownData.length === 0 ? (
-                      <div className="p-12 text-center bg-white/40 dark:bg-slate-800/25 border border-dashed border-slate-200 dark:border-slate-800 rounded-3xl text-slate-450 font-bold">
-                        لا توجد شحنات مسجلة جغرافياً لتحليل أداء المحافظات.
-                      </div>
-                    ) : (
-                      <div className="space-y-6">
-                        {/* Delivery Rate per Gov Heatmap alternative */}
-                        <div className="bg-emerald-600/5 dark:bg-emerald-500/10 border border-emerald-200/50 dark:border-emerald-500/20 p-5 rounded-3xl">
-                          <h6 className="text-xs font-black text-emerald-700 dark:text-emerald-400 mb-4 flex items-center gap-2 flex-row-reverse">
-                            <Percent size={14} />
-                            تحليل كفاءة التوصيل حسب المنطقة
-                          </h6>
-                          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-                            {govBreakdownData.map((gov, idx) => (
-                              <div key={idx} className="bg-white/40 dark:bg-slate-900/40 p-3 rounded-xl border border-slate-200 dark:border-slate-800">
-                                <div className="flex justify-between items-center flex-row-reverse mb-1.5">
-                                  <span className="text-[10px] font-black text-slate-700 dark:text-slate-200 truncate max-w-[80px]">{gov.name}</span>
-                                  <span className={`text-[10px] font-black ${gov.deliveryRate > 80 ? 'text-emerald-600' : 'text-amber-600'}`}>
-                                    {Math.round(gov.deliveryRate)}%
-                                  </span>
-                                </div>
-                                <div className="h-1 bg-slate-200 dark:bg-slate-800 rounded-full overflow-hidden">
-                                  <div 
-                                    className={`h-full transition-all duration-1000 ${gov.deliveryRate > 80 ? 'bg-emerald-500' : 'bg-amber-500'}`}
-                                    style={{ width: `${gov.deliveryRate}%` }}
-                                  />
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-                          <div className="bg-white/80 dark:bg-slate-900/80 p-5 rounded-3xl border border-slate-150 dark:border-slate-800 shadow-sm">
-                            <h6 className="text-xs font-bold text-slate-500 mb-3 text-right">
-                              حجم المبيعات لكل محافظة (ج.م)
-                            </h6>
-                            <div className="h-60 w-full" dir="ltr">
-                              <ResponsiveContainer width="100%" height="100%">
-                                <BarChart
-                                  data={govBreakdownData}
-                                  margin={{
-                                    top: 10,
-                                    right: 10,
-                                    left: -20,
-                                    bottom: 0,
-                                  }}
-                                >
-                                  <CartesianGrid
-                                    strokeDasharray="3 3"
-                                    stroke="#f1f5f9"
-                                    className="dark:hidden"
-                                  />
-                                  <CartesianGrid
-                                    strokeDasharray="3 3"
-                                    stroke="#334155"
-                                    className="hidden dark:block"
-                                    opacity={0.3}
-                                  />
-                                  <XAxis
-                                    dataKey="name"
-                                    tick={{ fontSize: 10, fill: "#94a3b8" }}
-                                    tickLine={false}
-                                  />
-                                  <YAxis
-                                    tick={{ fontSize: 10, fill: "#94a3b8" }}
-                                    tickLine={false}
-                                  />
-                                  <Tooltip
-                                    contentStyle={{
-                                      backgroundColor: "#1e293b",
-                                      border: "none",
-                                      borderRadius: "12px",
-                                      color: "#fff",
-                                      fontSize: "11px",
-                                    }}
-                                  />
-                                  <Bar
-                                    name="المبيعات (ج.م)"
-                                    dataKey="sales"
-                                    fill="#06b6d4"
-                                    radius={[6, 6, 0, 0]}
-                                  />
-                                </BarChart>
-                              </ResponsiveContainer>
-                            </div>
-                          </div>
-
-                          <div className="bg-white/80 dark:bg-slate-900/80 p-5 rounded-3xl border border-slate-150 dark:border-slate-800 shadow-sm">
-                            <h6 className="text-xs font-bold text-slate-500 mb-3 text-right">
-                              عدد الطلبات المحققة حسب المحافظة
-                            </h6>
-                            <div className="h-60 w-full" dir="ltr">
-                              <ResponsiveContainer width="100%" height="100%">
-                                <BarChart
-                                  data={govBreakdownData}
-                                  margin={{
-                                    top: 10,
-                                    right: 10,
-                                    left: -20,
-                                    bottom: 0,
-                                  }}
-                                >
-                                  <CartesianGrid
-                                    strokeDasharray="3 3"
-                                    stroke="#f1f5f9"
-                                    className="dark:hidden"
-                                  />
-                                  <CartesianGrid
-                                    strokeDasharray="3 3"
-                                    stroke="#334155"
-                                    className="hidden dark:block"
-                                    opacity={0.3}
-                                  />
-                                  <XAxis
-                                    dataKey="name"
-                                    tick={{ fontSize: 10, fill: "#94a3b8" }}
-                                    tickLine={false}
-                                  />
-                                  <YAxis
-                                    tick={{ fontSize: 10, fill: "#94a3b8" }}
-                                    tickLine={false}
-                                  />
-                                  <Tooltip
-                                    contentStyle={{
-                                      backgroundColor: "#1e293b",
-                                      border: "none",
-                                      borderRadius: "12px",
-                                      color: "#fff",
-                                      fontSize: "11px",
-                                    }}
-                                  />
-                                  <Bar
-                                    name="عدد الطلبيات"
-                                    dataKey="count"
-                                    fill="#4f46e5"
-                                    radius={[6, 6, 0, 0]}
-                                  />
-                                </BarChart>
-                              </ResponsiveContainer>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* TAB 4: TRENDING PRODUCTS */}
-                {analyticsTab === "products" && (
-                  <div className="space-y-4 relative z-10 animate-in fade-in slide-in-from-bottom-2 duration-300 text-right">
-                    <div className="flex justify-between items-center flex-row-reverse">
-                      <div>
-                        <h5 className="text-sm font-black text-slate-800 dark:text-white">
-                          قائمة المنتجات الأكثر مبيعاً ورواجاً
-                        </h5>
-                        <p className="text-[10px] text-slate-400">
-                          المنتجات الأعلى طلباً وكمية من قبل عملائك
-                        </p>
-                      </div>
-                    </div>
-                    {topProductsData.length === 0 ? (
-                      <div className="p-12 text-center bg-white/40 dark:bg-slate-800/25 border border-dashed border-slate-200 dark:border-slate-800 rounded-3xl text-slate-450 font-bold">
-                        لا توجد مبيعات تفصيلية لمنتجات مسجلة في تصفية نتائج هذه
-                        الطلبات.
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-5">
-                        <div className="bg-white/80 dark:bg-slate-900/80 p-5 rounded-3xl border border-slate-150 dark:border-slate-800 shadow-sm space-y-3">
-                          <h6 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2">
-                            أعلى المنتجات مبيعاً بالكمية
-                          </h6>
-                          <div className="space-y-3 max-h-[260px] overflow-y-auto pr-1">
-                            {topProductsData.map((p, index) => (
-                              <div
-                                key={p.id}
-                                className="flex justify-between items-center flex-row-reverse bg-slate-50/50 dark:bg-slate-800/30 p-3.5 rounded-2xl border border-slate-200 dark:border-slate-800/60"
-                              >
-                                <div className="flex items-center gap-3 flex-row-reverse">
-                                  <span className="flex items-center justify-center w-6 h-6 rounded-lg bg-indigo-500/10 text-indigo-600 dark:text-indigo-455 font-black text-xs">
-                                    {index + 1}
-                                  </span>
-                                  <div className="text-right">
-                                    <p className="text-xs font-black text-slate-700 dark:text-slate-200 line-clamp-1">
-                                      {p.name}
-                                    </p>
-                                    <div className="flex items-center gap-2 flex-row-reverse">
-                                      <p className="text-[9px] text-slate-400">
-                                        الإيراد: {p.revenue.toLocaleString()} ج.م
-                                      </p>
-                                      <div className="w-1 h-1 bg-slate-300 rounded-full" />
-                                      <p className="text-[9px] text-emerald-500 font-bold">
-                                        الربح التقريبي: {p.estimatedProfit.toLocaleString()} ج.م
-                                      </p>
-                                    </div>
-                                  </div>
-                                </div>
-                                <div className="text-left font-black text-slate-800 dark:text-white shrink-0 pl-1">
-                                  <span className="text-indigo-600 dark:text-indigo-400 text-sm">
-                                    {p.count}
-                                  </span>{" "}
-                                  <span className="text-[10px] text-slate-400">
-                                    قطعة
-                                  </span>
-                                </div>
-                              </div>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div className="bg-white/80 dark:bg-slate-900/80 p-5 rounded-3xl border border-slate-150 dark:border-slate-800 shadow-sm space-y-3 flex flex-col justify-between">
-                          <div>
-                            <h6 className="text-[11px] font-bold text-slate-400 uppercase tracking-wider mb-2">
-                              المساهمة المالية للمنتجات في الإيرادات
-                            </h6>
-                          </div>
-                          <div
-                            className="flex-1 flex items-center justify-center min-h-[160px]"
-                            dir="ltr"
-                          >
-                            <ResponsiveContainer width="100%" height={180}>
-                              <PieChart>
-                                <Pie
-                                  data={topProductsData}
-                                  cx="50%"
-                                  cy="50%"
-                                  innerRadius={45}
-                                  outerRadius={65}
-                                  paddingAngle={5}
-                                  dataKey="revenue"
-                                >
-                                  {topProductsData.map((entry, index) => (
-                                    <Cell
-                                      key={`cell-${index}`}
-                                      fill={
-                                        [
-                                          "#6366f1",
-                                          "#10b981",
-                                          "#f59e0b",
-                                          "#ec4899",
-                                          "#06b6d4",
-                                        ][index % 5]
-                                      }
-                                    />
-                                  ))}
-                                </Pie>
-                                <Tooltip
-                                  formatter={(v) => `${v} ج.م`}
-                                  contentStyle={{ fontSize: "10px" }}
-                                />
-                              </PieChart>
-                            </ResponsiveContainer>
-                          </div>
-                          <div className="flex flex-wrap justify-center gap-1.5 pt-2">
-                            {topProductsData.map((p, idx) => (
-                              <span
-                                key={p.id}
-                                className="text-[9px] font-bold flex items-center gap-1 bg-slate-100 dark:bg-slate-800/55 py-1 px-2 rounded-lg border border-slate-200/40 dark:border-slate-700/40 text-slate-600 dark:text-slate-300"
-                              >
-                                <span
-                                  className="w-1.5 h-1.5 rounded-full"
-                                  style={{
-                                    backgroundColor: [
-                                      "#6366f1",
-                                      "#10b981",
-                                      "#f59e0b",
-                                      "#ec4899",
-                                      "#06b6d4",
-                                    ][idx % 5],
-                                  }}
-                                ></span>
-                                {p.name.substring(0, 10)}..
-                              </span>
-                            ))}
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* TAB 5: CARRIERS PERFORMANCE COMPARISON */}
-                {analyticsTab === "carriers" && (
-                  <div className="space-y-4 relative z-10 animate-in fade-in slide-in-from-bottom-2 duration-300">
-                    <div className="flex justify-between items-center flex-row-reverse text-right">
-                      <div>
-                        <h5 className="text-sm font-black text-slate-800 dark:text-white">
-                          أداء وكفاءة شركات الشحن والتوصيل
-                        </h5>
-                        <p className="text-[10px] text-slate-400">
-                          مراقبة معدلات التوصيل الفعلي والرسوم والمصاريف لكل
-                          شركة
-                        </p>
-                      </div>
-                    </div>
-                    {carrierPerformanceData.length === 0 ? (
-                      <div className="p-12 text-center bg-white/40 dark:bg-slate-800/25 border border-dashed border-slate-200 dark:border-slate-800 rounded-3xl text-slate-450 font-bold">
-                        لم يتم شحن أي طلبيات عبر شركات اللوجستيات حتى الآن في
-                        الفئة المحددة.
-                      </div>
-                    ) : (
-                      <div className="grid grid-cols-1 gap-4 max-h-[400px] overflow-y-auto pr-1 pb-4">
-                        {carrierPerformanceData.map((item, index) => {
-                          const deliveryRate = item.rate;
-                          const isHighPerformance = deliveryRate > 85;
-                          const isLowPerformance = deliveryRate < 50;
-
-                          return (
-                            <div
-                              key={index}
-                              className="bg-white/80 dark:bg-slate-900/80 p-5 rounded-[2rem] border border-slate-150 dark:border-slate-800 shadow-sm relative overflow-hidden group hover:border-indigo-200 dark:hover:border-indigo-900/50 transition-all"
-                            >
-                              <div className="absolute top-0 right-0 p-2 opacity-[0.03] group-hover:opacity-10 transition-opacity">
-                                <Truck size={80} />
-                              </div>
-                              
-                              <div className="flex flex-col md:flex-row-reverse md:items-center justify-between gap-6 relative z-10">
-                                <div className="flex items-center gap-4 flex-row-reverse text-right">
-                                  <div className={`p-4 rounded-2xl ${isHighPerformance ? 'bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600' : 'bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400'}`}>
-                                    <Truck size={24} />
-                                  </div>
-                                  <div>
-                                    <h6 className="text-sm font-black text-slate-800 dark:text-white flex items-center gap-2 flex-row-reverse">
-                                      {item.name || "غير محدد"}
-                                      {isHighPerformance && (
-                                        <span className="bg-emerald-100 dark:bg-emerald-500/20 text-emerald-600 dark:text-emerald-400 text-[8px] px-1.5 py-0.5 rounded-full border border-emerald-200 dark:border-emerald-800 flex items-center gap-1">
-                                          <ShieldCheck size={10} /> موثوقة
-                                        </span>
-                                      )}
-                                    </h6>
-                                    <p className="text-[10px] text-slate-400 font-bold">
-                                      {item.total} شحنة بنطاق البحث
-                                    </p>
-                                  </div>
-                                </div>
-
-                                <div className="flex-1 md:px-8">
-                                  <div className="flex justify-between items-center flex-row-reverse mb-2">
-                                    <span className="text-[10px] font-black text-slate-500 uppercase tracking-wider">معدل الانجاز</span>
-                                    <span className={`text-xs font-black tabular-nums ${deliveryRate > 80 ? 'text-emerald-600' : deliveryRate > 60 ? 'text-amber-600' : 'text-rose-600'}`}>
-                                      {deliveryRate.toFixed(1)}%
-                                    </span>
-                                  </div>
-                                  <div className="h-2 bg-slate-100 dark:bg-slate-800 rounded-full overflow-hidden flex flex-row-reverse">
-                                    <div
-                                      className={`h-full transition-all duration-1000 ${deliveryRate > 80 ? 'bg-emerald-500' : deliveryRate > 60 ? 'bg-amber-500' : 'bg-rose-500'}`}
-                                      style={{ width: `${deliveryRate}%` }}
-                                    />
-                                  </div>
-                                  <div className="flex justify-between items-center flex-row-reverse mt-2">
-                                    <span className="text-[9px] text-emerald-500 font-bold">{item.delivered} ناجحة</span>
-                                    <span className="text-[9px] text-rose-400 font-bold">{item.returned} مرتجعات</span>
-                                  </div>
-                                </div>
-
-                                <div className="bg-slate-50 dark:bg-slate-800/40 p-4 rounded-2xl text-center md:text-left min-w-[120px] border border-slate-200 dark:border-slate-800/60">
-                                  <p className="text-[9px] font-bold text-slate-400 mb-1 uppercase tracking-tighter">متوسط التكلفة</p>
-                                  <p className="text-sm font-black text-slate-800 dark:text-white tabular-nums">
-                                    {(item.fees / (item.total || 1)).toLocaleString(undefined, { maximumFractionDigits: 0 })}
-                                    <span className="text-[10px] font-bold text-slate-400 mr-1">ج.م</span>
-                                  </p>
-                                </div>
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    )}
-                  </div>
-                )}
-              </div>
-            </div>
-          )}
+        <OrdersAnalyticsDashboard
+          orders={filteredOrders}
+          settings={settings}
+          activeTab={analyticsTab}
+          onTabChange={setAnalyticsTab}
+          onExportExcel={handleExportExcel}
+        />
+      )}
 
       {/* Floating Smart Search & Actions Toolbar (Rendered when mainSection === 'orders') */}
       {mainSection === 'orders' && (
@@ -6521,7 +6254,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
               <option value="default" className="text-slate-900">
                 تغيير الحالة لـ...
               </option>
-              {ORDER_STATUSES.map((s) => (
+              {ORDER_STATUSES.filter((s) => s !== "مؤرشف").map((s) => (
                 <option key={s} value={s} className="text-slate-900">
                   {ORDER_STATUS_METADATA[s]?.label || s}
                 </option>
@@ -6561,15 +6294,41 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
               <Truck size={18} className={isBulkSendingBosta ? "animate-spin" : ""} />{" "}
               <span className="hidden sm:block">{isBulkSendingBosta ? "جاري الإرسال..." : "إرسال لبوسطة"}</span>
             </button>
-            <button
-              onClick={() => handleBulkPrintBostaAwb(selectedOrders, 'A4')}
-              disabled={isBulkPrintingBosta}
-              className="p-2 sm:px-4 flex items-center gap-2 hover:bg-indigo-500/25 hover:text-indigo-300 border border-indigo-500/30 transition-all bg-indigo-600/20 text-indigo-400 rounded-xl text-xs font-black disabled:opacity-50"
-              title="طباعة البوالص المجمعة لبوسطة (Bosta Mass AWB)"
-            >
-              <Printer size={18} className={isBulkPrintingBosta ? "animate-spin" : ""} />{" "}
-              <span className="hidden sm:block">{isBulkPrintingBosta ? "جاري تجهيز البوالص..." : "بوالص بوسطة A4/A6"}</span>
-            </button>
+            <div className="flex items-center gap-1 bg-indigo-600/20 border border-indigo-500/30 rounded-xl p-0.5">
+              <button
+                onClick={() => handleBulkPrintBostaAwb(selectedOrders)}
+                disabled={isBulkPrintingBosta}
+                className="p-2 sm:px-3 flex items-center gap-1.5 hover:bg-indigo-500/25 hover:text-indigo-200 transition-all text-indigo-300 rounded-lg text-xs font-black disabled:opacity-50"
+                title="طباعة البوالص المجمعة لبوسطة بالمقاس الافتراضي"
+              >
+                <Printer size={16} className={isBulkPrintingBosta ? "animate-spin" : ""} />{" "}
+                <span className="hidden sm:block">{isBulkPrintingBosta ? "جاري التجهيز..." : "بوالص بوسطة"}</span>
+              </button>
+              <button
+                onClick={() => handleBulkPrintBostaAwb(selectedOrders, 'A6')}
+                disabled={isBulkPrintingBosta}
+                className={`px-2 py-1.5 rounded-lg text-[10px] font-black transition ${
+                  (settings?.bostaConfig?.defaultAwbType || 'A4') === 'A6'
+                    ? 'bg-indigo-500 text-white shadow'
+                    : 'text-indigo-300 hover:bg-indigo-500/30'
+                }`}
+                title="طباعة حرارية طولية A6 (100×150 مم)"
+              >
+                A6
+              </button>
+              <button
+                onClick={() => handleBulkPrintBostaAwb(selectedOrders, 'A4')}
+                disabled={isBulkPrintingBosta}
+                className={`px-2 py-1.5 rounded-lg text-[10px] font-black transition ${
+                  (settings?.bostaConfig?.defaultAwbType || 'A4') === 'A4'
+                    ? 'bg-indigo-500 text-white shadow'
+                    : 'text-indigo-300 hover:bg-indigo-500/30'
+                }`}
+                title="طباعة ورق عادي عريض A4"
+              >
+                A4
+              </button>
+            </div>
             <button
               onClick={() => setShowBulkSettlementModal(true)}
               className="p-2 sm:px-4 flex items-center gap-2 hover:bg-emerald-500/25 hover:text-emerald-300 border border-emerald-500/30 transition-all bg-emerald-600/30 text-emerald-300 rounded-xl text-xs font-black shadow-md cursor-pointer"
@@ -6651,6 +6410,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                     }
                     onEdit={() => handleEditOrder(order)}
                     onDelete={() => setOrderToDelete(order)}
+                    onToggleArchive={() => handleToggleArchiveOrder(order, "archived")}
                     onPrintInvoice={() => handlePrintInvoice(order)}
                     onPrintLabel={() => handlePrintShippingLabel(order)}
                     onCollect={(inspectionPaid) =>
@@ -6676,16 +6436,25 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                     customerHistory={customerHistoryMap[order.id]}
                     onSendToBosta={() => handleSendToShipping(order)}
                     onCancelBostaDelivery={() => handleCancelShipping(order)}
-                    onPrintBostaAwb={() => handlePrintShippingAwb(order)}
+                    onPrintBostaAwb={(awbType) => handlePrintShippingAwb(order, awbType)}
                     onTrackBosta={() => {
+                      setBostaModalInitialTab('tracking');
                       setBostaTrackingOrder(order);
-                      setBostaTrackingNumber(order.turboTrackingNumber || order.bostaTrackingNumber || order.waybillNumber || null);
+                      setBostaTrackingNumber(order.turboTrackingNumber || order.bostaTrackingNumber || order.waybillNumber || order.bostaDeliveryId || null);
+                    }}
+                    onEditBostaWaybill={() => {
+                      setBostaModalInitialTab('manage');
+                      setBostaTrackingOrder(order);
+                      setBostaTrackingNumber(order.bostaTrackingNumber || order.waybillNumber || order.bostaDeliveryId || null);
                     }}
                     onSyncBosta={() => handleSyncShippingStatus(order)}
                     isBostaLoading={isBostaLoading === order.id}
                     onSendToConfirmIt={() => handleSendToConfirmIt(order)}
                     isConfirmItLoading={confirmItLoadingId === order.id}
                     displayDensity={displayDensity}
+                    isWaybillStatusUnlocked={unlockedWaybillOrderIds.has(order.id)}
+                    canUnlockWaybillStatus={canUnlockWaybillStatus}
+                    onToggleWaybillStatusUnlock={() => handleToggleWaybillStatusUnlock(order)}
                   />
                 ))}
               </tbody>
@@ -6731,6 +6500,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                 }
                 onEdit={() => handleEditOrder(order)}
                 onDelete={() => setOrderToDelete(order)}
+                onToggleArchive={() => handleToggleArchiveOrder(order, "archived")}
                 onPrintInvoice={() => handlePrintInvoice(order)}
                 onPrintLabel={() => handlePrintShippingLabel(order)}
                 onCollect={(inspectionPaid) =>
@@ -6748,13 +6518,24 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                 customerHistory={customerHistoryMap[order.id]}
                 onSendToBosta={() => handleSendToShipping(order)}
                 onCancelBostaDelivery={() => handleCancelShipping(order)}
-                onPrintBostaAwb={() => handlePrintShippingAwb(order)}
+                onPrintBostaAwb={(awbType) => handlePrintShippingAwb(order, awbType)}
                 onTrackBosta={() => {
+                  setBostaModalInitialTab('tracking');
                   setBostaTrackingOrder(order);
-                  setBostaTrackingNumber(order.turboTrackingNumber || order.bostaTrackingNumber || order.waybillNumber || null);
+                  setBostaTrackingNumber(order.turboTrackingNumber || order.bostaTrackingNumber || order.waybillNumber || order.bostaDeliveryId || null);
+                }}
+                onEditBostaWaybill={() => {
+                  setBostaModalInitialTab('manage');
+                  setBostaTrackingOrder(order);
+                  setBostaTrackingNumber(order.bostaTrackingNumber || order.waybillNumber || order.bostaDeliveryId || null);
                 }}
                 onSyncBosta={() => handleSyncShippingStatus(order)}
                 isBostaLoading={isBostaLoading === order.id}
+                onSendToConfirmIt={() => handleSendToConfirmIt(order)}
+                isConfirmItLoading={confirmItLoadingId === order.id}
+                isWaybillStatusUnlocked={unlockedWaybillOrderIds.has(order.id)}
+                canUnlockWaybillStatus={canUnlockWaybillStatus}
+                onToggleWaybillStatusUnlock={() => handleToggleWaybillStatusUnlock(order)}
               />
             ))}
           </div>
@@ -7235,6 +7016,8 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
             setDetailsInitialTab('details');
           }}
           onSendWhatsAppAPI={(templateId) => handleSendWhatsAppAPI(showDetailsModal, templateId)}
+          onSendToConfirmIt={() => handleSendToConfirmIt(showDetailsModal)}
+          isConfirmItLoading={confirmItLoadingId === showDetailsModal.id}
           onAddTransaction={(type, amount, note, category) => {
             const newTx: Transaction = {
               id: `adj-${Date.now()}`,
@@ -7274,15 +7057,21 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       )}
       {orderToDelete && (
         <ConfirmationModal
-          title={`حذف الطلب #${orderToDelete.orderNumber} نهائياً؟`}
+          title={
+            !isOrderArchived(orderToDelete)
+              ? `نقل الطلب #${orderToDelete.orderNumber} إلى الأرشيف؟`
+              : `حذف الطلب #${orderToDelete.orderNumber} نهائياً من الأرشيف؟`
+          }
           description={
-            orderToDelete.quotationNumber
-              ? `هل أنت متأكد من حذف طلب العميل "${orderToDelete.customerName}"؟\n\n• سيتم مسح جميع عمليات الطلب من محفظة المتجر وإعادة ضبط الرصيد تلقائياً.${
+            !isOrderArchived(orderToDelete)
+              ? `سيتم نقل طلب العميل "${orderToDelete.customerName}" إلى قسم (طلبات مؤرشفة) مع الاحتفاظ بحالته الحالية (${ORDER_STATUS_METADATA[orderToDelete.status]?.label || orderToDelete.status.replace(/_/g, " ")}) وجميع بياناته وحركاته كما هي.\n\n• يمكنك استعادة الطلب من الأرشيف في أي وقت، أو حذفه نهائياً من داخل الأرشيف.`
+              : orderToDelete.quotationNumber
+              ? `هل أنت متأكد من حذف طلب العميل "${orderToDelete.customerName}" نهائياً من الأرشيف؟\n\n• سيتم مسح جميع عمليات الطلب من محفظة المتجر وإعادة ضبط الرصيد تلقائياً.${
                   orderToDelete.stockDeducted
                     ? `\n• سيتم رد الكميات المسحوبة (${(orderToDelete.items || []).reduce((s, i) => s + (Number(i.quantity) || 0), 0)} قطعة) إلى المخزون الموحّد.`
                     : ''
                 }\n• هذا الطلب تم تحويله من عرض السعر #${orderToDelete.quotationNumber} وسيعود العرض لحالة (معمد ومقبول).`
-              : `هل أنت متأكد من حذف طلب العميل "${orderToDelete.customerName}"؟\n\n• سيتم مسح جميع عمليات الطلب من محفظة المتجر وإعادة ضبط الرصيد تلقائياً.${
+              : `هل أنت متأكد من حذف طلب العميل "${orderToDelete.customerName}" نهائياً من الأرشيف؟\n\n• سيتم مسح جميع عمليات الطلب من محفظة المتجر وإعادة ضبط الرصيد تلقائياً.${
                   orderToDelete.stockDeducted
                     ? `\n• سيتم رد الكميات المسحوبة (${(orderToDelete.items || []).reduce((s, i) => s + (Number(i.quantity) || 0), 0)} قطعة) إلى المخزون الموحّد.`
                     : '\n• هذا الطلب لم يخصم من المخزون.'
@@ -7291,7 +7080,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           onConfirm={handleDeleteOrder}
           onCancel={() => setOrderToDelete(null)}
           checkboxLabel={
-            orderToDelete.orderType === "maintenance"
+            isOrderArchived(orderToDelete) && orderToDelete.orderType === "maintenance"
               ? "حذف طلب الصيانة المرتبط أيضاً"
               : undefined
           }
@@ -7626,7 +7415,9 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           onClose={() => {
             setBostaTrackingNumber(null);
             setBostaTrackingOrder(null);
+            setBostaModalInitialTab('tracking');
           }}
+          initialTab={bostaModalInitialTab}
           trackingNumber={bostaTrackingNumber}
           orderNumber={bostaTrackingOrder ? String(bostaTrackingOrder.orderNumber || bostaTrackingOrder.id) : undefined}
           customerName={bostaTrackingOrder?.customerName}
@@ -7636,6 +7427,17 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           turboApiKey={settings?.turboConfig?.apiToken || settings?.turboConfig?.authenticationKey}
           turboConfig={settings?.turboConfig}
           apiKey={settings?.bostaConfig?.apiKey}
+          order={bostaTrackingOrder}
+          bostaConfig={settings?.bostaConfig}
+          isStaging={settings?.bostaConfig?.environment === 'staging'}
+          storeName={settings?.storeName}
+          onSyncOrderStatus={handleSyncShippingStatus}
+          onPrintAwb={handlePrintShippingAwb}
+          onCancelShipment={handleCancelShipping}
+          onOrderUpdated={(updated) => {
+            setOrders((prev) => prev.map((o) => (o.id === updated.id ? updated : o)));
+            setBostaTrackingOrder(updated);
+          }}
         />
       )}
     </motion.div>
@@ -7723,6 +7525,7 @@ const OrderCard = ({
   onPaymentChange,
   onEdit,
   onDelete,
+  onToggleArchive,
   onPrintInvoice,
   onPrintLabel,
   onCollect,
@@ -7740,9 +7543,15 @@ const OrderCard = ({
   onCancelBostaDelivery,
   onPrintBostaAwb,
   onTrackBosta,
+  onEditBostaWaybill,
   onSyncBosta,
   isBostaLoading,
+  onSendToConfirmIt,
+  isConfirmItLoading,
   isWhatsAppSent,
+  isWaybillStatusUnlocked,
+  canUnlockWaybillStatus,
+  onToggleWaybillStatusUnlock,
 }: {
   order: Order;
   isSelected: boolean;
@@ -7751,6 +7560,7 @@ const OrderCard = ({
   onPaymentChange: (status: PaymentStatus) => void;
   onEdit: () => void;
   onDelete: () => void;
+  onToggleArchive?: () => void;
   onPrintInvoice: () => void;
   onPrintLabel: () => void;
   onCollect: (inspectionPaid: boolean) => void;
@@ -7773,17 +7583,31 @@ const OrderCard = ({
   };
   onSendToBosta?: () => void;
   onCancelBostaDelivery?: () => void;
-  onPrintBostaAwb?: () => void;
+  onPrintBostaAwb?: (awbType?: 'A4' | 'A6') => void;
   onTrackBosta?: () => void;
+  onEditBostaWaybill?: () => void;
   onSyncBosta?: () => void;
   isBostaLoading?: boolean;
+  onSendToConfirmIt?: () => void;
+  isConfirmItLoading?: boolean;
   isWhatsAppSent?: boolean;
+  isWaybillStatusUnlocked?: boolean;
+  canUnlockWaybillStatus?: boolean;
+  onToggleWaybillStatusUnlock?: () => void;
 }) => {
   const navigate = useNavigate();
 
-  const isConfirmed = order.status === 'قيد_التنفيذ' || order.status === 'تم_الارسال' || order.status === 'قيد_الشحن' || order.status === 'تم_توصيلها' || order.status === 'تم_التوصيل' || order.status === 'تم_التحصيل' || order.status === 'مدفوعة';
-  const isCancelled = order.status === 'ملغي' || order.status === 'مرتجع' || order.status === 'مرتجع_جزئي' || order.status === 'فشل_التوصيل' || order.status === 'مرتجع_بعد_الاستلام' || order.status === 'تمت_الاعادة_لشركة_الشحن';
-  const isWaiting = (isWhatsAppSent || (order.notes && order.notes.includes('[واتساب] تم إرسال رسالة تأكيد'))) && !isConfirmed && !isCancelled;
+  const activeConfirmProvider = getConfirmationProvider(settings);
+  const confirmItRemoteStatus = normalizeConfirmItStatus(order.confirmItSync?.remoteStatus);
+  const showConfirmBadge = shouldShowConfirmationBadge(order);
+  const allowSendConfirmation = canSendOrderConfirmation(order);
+  const carrierActions = getOrderCarrierActions(order);
+  const isConfirmed = showConfirmBadge && (order.status === 'مؤكد' || order.status === 'قيد_التنفيذ' || confirmItRemoteStatus === 'confirmed');
+  const isCancelled = showConfirmBadge && confirmItRemoteStatus === 'cancelled';
+  const isConfirmItWaiting = allowSendConfirmation && activeConfirmProvider === 'Confirm It' && ['sent', 'already_exists'].includes(String(order.confirmItSync?.status || '')) && !['confirmed', 'cancelled', 'unreachable'].includes(confirmItRemoteStatus);
+  const isWaiting = allowSendConfirmation && (activeConfirmProvider === 'Confirm It'
+    ? isConfirmItWaiting
+    : Boolean(isWhatsAppSent || (order.notes && order.notes.includes('[واتساب] تم إرسال رسالة تأكيد'))));
 
   const statusInfo = ORDER_STATUS_METADATA[order.status] || {
     label: order.status,
@@ -8009,15 +7833,39 @@ const OrderCard = ({
           title={
             isSheetReconciledOrder(order)
               ? "الحالة مقفولة — هذا الأوردر معتمد آلياً من شركة الشحن ولا يمكن تعديل حالته يدوياً"
-              : undefined
+              : isCarrierWaybillStatusLocked(order) && !isWaybillStatusUnlocked
+                ? "الحالة مقفولة تلقائياً بعد خروج بوليصة الشحن — تتحدث آلياً من شركة الشحن"
+                : undefined
           }
         >
           <div className="w-1.5 h-1.5 bg-white rounded-full animate-pulse"></div>
           <span>{statusInfo.label}</span>
-          {isSheetReconciledOrder(order) && (
+          {(isSheetReconciledOrder(order) || (isCarrierWaybillStatusLocked(order) && !isWaybillStatusUnlocked)) && (
             <Lock size={11} className="opacity-90 shrink-0" />
           )}
         </div>
+        {!isSheetReconciledOrder(order) && isCarrierWaybillStatusLocked(order) && canUnlockWaybillStatus && onToggleWaybillStatusUnlock && (
+          <button
+            type="button"
+            onClick={(e) => {
+              e.stopPropagation();
+              onToggleWaybillStatusUnlock();
+            }}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-xl text-[10px] font-black border transition-all cursor-pointer ${
+              isWaybillStatusUnlocked
+                ? "bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800"
+                : "bg-slate-100 text-slate-600 border-slate-200 hover:bg-amber-50 hover:text-amber-700 hover:border-amber-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+            }`}
+            title={
+              isWaybillStatusUnlocked
+                ? "إعادة قفل الحالة وربطها التلقائي بشركة الشحن"
+                : "فك قفل البوليصة للتعديل اليدوي (صلاحية مدير فقط)"
+            }
+          >
+            {isWaybillStatusUnlocked ? <Lock size={11} /> : <Unlock size={11} />}
+            <span>{isWaybillStatusUnlocked ? "قفل البوليصة" : "فك القفل (للمدير)"}</span>
+          </button>
+        )}
         {order.compensationStatus === 'compensated' && (
           <div className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black bg-indigo-50/60 dark:bg-indigo-950/40 text-indigo-600 dark:text-indigo-400 border border-indigo-200 dark:border-indigo-850 whitespace-nowrap shadow-sm">
             <CheckCircle2 size={12} />
@@ -8029,6 +7877,74 @@ const OrderCard = ({
             <ShipmentTypeBadge type={order.shipmentType} />
           )}
         <PosSourceBadge order={order} />
+        {isSheetImportedOrder(order) && (
+          <div
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800 whitespace-nowrap shadow-sm"
+            title="طلب مستورد مباشرة من شيت شركة الشحن للتسوية"
+          >
+            <FileSpreadsheet size={12} />
+            <span>مستورد من الشيت</span>
+          </div>
+        )}
+        {showConfirmBadge && activeConfirmProvider && (() => {
+          const confirmStatus = getConfirmationStatusMeta(order, settings);
+          const ConfirmIcon = confirmStatus.key === 'confirmed'
+            ? CheckCircle2
+            : confirmStatus.key === 'cancelled'
+            ? XCircle
+            : confirmStatus.key === 'help' || confirmStatus.key === 'failed'
+            ? AlertTriangle
+            : Clock;
+          return (
+            <div
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black border whitespace-nowrap ${confirmStatus.className}`}
+              title={confirmStatus.title}
+            >
+              <ConfirmIcon size={12} />
+              <span>{confirmStatus.provider}: {confirmStatus.label}</span>
+            </div>
+          );
+        })()}
+        {(() => {
+          const exceptionAlert = getOrderCarrierExceptionAlert(order);
+          if (!exceptionAlert.hasAlert) return null;
+          return (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onTrackBosta?.();
+              }}
+              className={`w-full text-right mt-1 p-3 rounded-2xl border text-[11px] font-black transition-all flex flex-col gap-1 ${
+                exceptionAlert.isUrgentBeforeReturn
+                  ? 'bg-rose-50/90 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+                  : 'bg-amber-50/90 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+              }`}
+              title="اضغط لفتح التتبع المباشر ومتابعة العميل أو تعديل البوليصة الحية"
+            >
+              {exceptionAlert.isUrgentBeforeReturn && (
+                <div className="flex items-center justify-between gap-2 text-rose-600 dark:text-rose-400">
+                  <span className="px-2 py-0.5 rounded-md bg-rose-600 text-white text-[9px] font-black">
+                    إنذار قبل المرتجع ({exceptionAlert.attemptsCount}/{exceptionAlert.maxAttempts})
+                  </span>
+                  <span className="text-[10px] font-black">تواصل مع العميل قبل المحاولة الثالثة!</span>
+                </div>
+              )}
+              {exceptionAlert.reasonText && (
+                <div className="flex items-center justify-end gap-1.5">
+                  <span className="truncate">سبب التعثر/التأجيل: {exceptionAlert.reasonText}</span>
+                  <AlertTriangle size={13} className="shrink-0" />
+                </div>
+              )}
+              {exceptionAlert.promiseDateText && (
+                <div className="flex items-center justify-end gap-1.5 text-indigo-700 dark:text-indigo-300 text-[10px]">
+                  <span>المحاولة القادمة: {exceptionAlert.promiseDateText}</span>
+                  <Clock size={12} className="shrink-0" />
+                </div>
+              )}
+            </button>
+          );
+        })()}
       </div>
 
       {/* Profile Section */}
@@ -8082,7 +7998,7 @@ const OrderCard = ({
               اتصال
             </p>
             <div className="flex items-center gap-2 justify-end">
-              {getConfirmationProvider(settings) === 'WhatsApp API' && (
+              {allowSendConfirmation && activeConfirmProvider === 'WhatsApp API' && (
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -8092,6 +8008,19 @@ const OrderCard = ({
                   title="تأكيد الطلب آلياً (WhatsApp API)"
                 >
                   <CheckCircle2 size={16} />
+                </button>
+              )}
+              {allowSendConfirmation && activeConfirmProvider === 'Confirm It' && onSendToConfirmIt && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isConfirmItLoading) onSendToConfirmIt();
+                  }}
+                  disabled={isConfirmItLoading}
+                  className="p-2 bg-emerald-600 text-white rounded-xl hover:scale-110 transition-transform shadow-md shadow-emerald-600/20 disabled:opacity-50"
+                  title={isConfirmItWaiting ? "بانتظار رد العميل عبر Confirm It" : "إرسال تأكيد الطلب عبر Confirm It"}
+                >
+                  {isConfirmItLoading ? <Loader2 size={16} className="animate-spin" /> : isConfirmItWaiting ? <Clock size={16} /> : <CheckCircle2 size={16} />}
                 </button>
               )}
               <a
@@ -8300,7 +8229,7 @@ const OrderCard = ({
 
       {/* Card Actions Overlay */}
       <div className="flex items-center gap-3 opacity-0 group-hover:opacity-100 transition-all translate-y-2 group-hover:translate-y-0 duration-300">
-        {!isConfirmed && !isCancelled && (
+        {allowSendConfirmation && activeConfirmProvider === 'WhatsApp API' && (
           <button
             onClick={() => {
               if (!isWaiting) onSendWhatsAppAPI('confirm');
@@ -8310,9 +8239,26 @@ const OrderCard = ({
                 ? "bg-slate-300 text-slate-500 cursor-not-allowed shadow-none dark:bg-slate-700"
                 : "bg-emerald-600 hover:bg-emerald-700 hover:scale-[1.02] active:scale-[0.98] shadow-emerald-600/20"
             }`}
-            title={isWaiting ? "بانتظار رد العميل ⏳" : "تأكيد الطلب آلياً"}
+            title={isWaiting ? "بانتظار رد العميل ⏳" : "تأكيد الطلب آلياً (WhatsApp API)"}
           >
             {isWaiting ? "بانتظار الرد" : "تأكيد"} {isWaiting ? <Clock size={14} /> : <MessageSquare size={14} />}
+          </button>
+        )}
+        {allowSendConfirmation && activeConfirmProvider === 'Confirm It' && onSendToConfirmIt && (
+          <button
+            onClick={() => {
+              if (!isConfirmItLoading) onSendToConfirmIt();
+            }}
+            disabled={isConfirmItLoading}
+            className={`flex-1 flex items-center justify-center gap-2 py-3 text-white rounded-2xl text-xs font-black transition-all shadow-lg disabled:opacity-60 ${
+              isConfirmItWaiting
+                ? "bg-sky-600 hover:bg-sky-700 shadow-sky-600/20"
+                : "bg-emerald-600 hover:bg-emerald-700 hover:scale-[1.02] active:scale-[0.98] shadow-emerald-600/20"
+            }`}
+            title={isConfirmItWaiting ? "بانتظار رد العميل عبر Confirm It ⏳" : "إرسال تأكيد الطلب عبر Confirm It"}
+          >
+            {isConfirmItLoading ? "جاري الإرسال" : isConfirmItWaiting ? "بانتظار التأكيد" : "تأكيد (Confirm It)"}{" "}
+            {isConfirmItLoading ? <Loader2 size={14} className="animate-spin" /> : isConfirmItWaiting ? <Clock size={14} /> : <CheckCircle2 size={14} />}
           </button>
         )}
         {isConfirmed && (
@@ -8321,7 +8267,7 @@ const OrderCard = ({
           </div>
         )}
         {isCancelled && (
-          <div className="flex-1 flex items-center justify-center gap-2 py-3 bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 rounded-2xl text-xs font-black" title="طلب ملغي ❌">
+          <div className="flex-1 flex items-center justify-center gap-2 py-3 bg-rose-50 dark:bg-rose-900/20 text-rose-600 dark:text-rose-400 rounded-2xl text-xs font-black" title="ملغي عبر التأكيد ❌">
             ملغي <XCircle size={14} />
           </div>
         )}
@@ -8343,34 +8289,38 @@ const OrderCard = ({
             <MoreVertical size={18} />
           </button>
           <div className="absolute bottom-full left-0 mb-3 w-52 bg-white dark:bg-slate-900 rounded-[2rem] shadow-2xl border border-slate-200 dark:border-slate-800 p-2 hidden group-hover/more-card:block z-20">
-            <button
-              onClick={() => {
-                if (
-                  order.source === "synced" &&
-                  order.waybillNumber?.startsWith("http")
-                ) {
-                  window.open(order.waybillNumber, "_blank");
-                } else {
-                  onPrintLabel();
-                }
-              }}
-              className="w-full text-right px-4 py-3 text-xs font-black text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-2xl flex items-center justify-end gap-3 transition-colors"
-            >
-              بوليصة شحن <LayoutList size={16} />{" "}
-              {order.source === "synced" &&
-                order.waybillNumber?.startsWith("http") && (
-                  <ExternalLink size={12} className="text-blue-500 mr-auto" />
-                )}
-            </button>
-            <button
-              onClick={(e) => {
-                e.stopPropagation();
-                onStartExchange();
-              }}
-              className="w-full text-right px-4 py-3 text-xs font-black text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-2xl flex items-center justify-end gap-3 transition-colors"
-            >
-              إنشاء بوليصة استبدال <RefreshCcw size={16} />
-            </button>
+            {carrierActions.canPrintShippingWaybill && (
+              <button
+                onClick={() => {
+                  if (
+                    order.source === "synced" &&
+                    order.waybillNumber?.startsWith("http")
+                  ) {
+                    window.open(order.waybillNumber, "_blank");
+                  } else {
+                    onPrintLabel();
+                  }
+                }}
+                className="w-full text-right px-4 py-3 text-xs font-black text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-2xl flex items-center justify-end gap-3 transition-colors"
+              >
+                بوليصة شحن <LayoutList size={16} />{" "}
+                {order.source === "synced" &&
+                  order.waybillNumber?.startsWith("http") && (
+                    <ExternalLink size={12} className="text-blue-500 mr-auto" />
+                  )}
+              </button>
+            )}
+            {carrierActions.canStartExchangeOrReturn && (
+              <button
+                onClick={(e) => {
+                  e.stopPropagation();
+                  onStartExchange();
+                }}
+                className="w-full text-right px-4 py-3 text-xs font-black text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-2xl flex items-center justify-end gap-3 transition-colors"
+              >
+                إنشاء بوليصة استبدال <RefreshCcw size={16} />
+              </button>
+            )}
             <button
               onClick={onShowAudit}
               className="w-full text-right px-4 py-3 text-xs font-black text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800 rounded-2xl flex items-center justify-end gap-3 transition-colors"
@@ -8383,21 +8333,41 @@ const OrderCard = ({
             >
               تعيين موظف <UserIcon size={16} />
             </button>
-            <div className="h-[1px] bg-slate-100 dark:bg-slate-800 my-1 mx-2" />
-            <button
-              onClick={() => onSendWhatsAppAPI('confirm')}
-              className="w-full text-right px-4 py-3 text-xs font-black text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
-            >
-              تأكيد عبر واتساب API <CheckCircle2 size={16} />
-            </button>
-            <button
-              onClick={() => onSendWhatsAppAPI('shipping')}
-              className="w-full text-right px-4 py-3 text-xs font-black text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
-            >
-              تتبع عبر واتساب API <Truck size={16} />
-            </button>
-            <div className="h-[1px] bg-slate-100 dark:bg-slate-800 my-1 mx-2" />
-            {(() => {
+            {activeConfirmProvider === 'WhatsApp API' && (allowSendConfirmation || carrierActions.canSendCarrierTrackingNotification) && (
+              <>
+                <div className="h-[1px] bg-slate-100 dark:bg-slate-800 my-1 mx-2" />
+                {allowSendConfirmation && (
+                  <button
+                    onClick={() => onSendWhatsAppAPI('confirm')}
+                    className="w-full text-right px-4 py-3 text-xs font-black text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
+                  >
+                    تأكيد عبر واتساب API <CheckCircle2 size={16} />
+                  </button>
+                )}
+                {carrierActions.canSendCarrierTrackingNotification && (
+                  <button
+                    onClick={() => onSendWhatsAppAPI('shipping')}
+                    className="w-full text-right px-4 py-3 text-xs font-black text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
+                  >
+                    تتبع عبر واتساب API <Truck size={16} />
+                  </button>
+                )}
+              </>
+            )}
+            {isConfirmItEnabled(settings) && onSendToConfirmIt && allowSendConfirmation && (
+              <>
+                <div className="h-[1px] bg-slate-100 dark:bg-slate-800 my-1 mx-2" />
+                <button
+                  onClick={() => onSendToConfirmIt()}
+                  disabled={isConfirmItLoading}
+                  className="w-full text-right px-4 py-3 text-xs font-black text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors disabled:opacity-50"
+                >
+                  {isConfirmItLoading ? "جاري الإرسال لـ Confirm It..." : "تأكيد عبر Confirm It"}
+                  {isConfirmItLoading ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
+                </button>
+              </>
+            )}
+            {(carrierActions.hasShipment || carrierActions.canDispatchToCarrier) && (() => {
               const isTurbo = Boolean(
                 (order.shippingCompany && (
                   order.shippingCompany.toLowerCase().includes('turbo') ||
@@ -8413,75 +8383,125 @@ const OrderCard = ({
                 )) || order.bostaDeliveryId || order.bostaTrackingNumber
               );
               const activeCarrierName = isTurbo ? 'تربو (Turbo)' : isBosta ? 'بوسطة (Bosta)' : (order.shippingCompany || 'شركة الشحن');
-              const hasShipment = Boolean(
-                order.turboTrackingNumber ||
-                order.bostaDeliveryId ||
-                order.bostaTrackingNumber ||
-                (order.waybillNumber && !order.waybillNumber.startsWith('http'))
-              );
 
-              return !hasShipment ? (
-                <button
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onSendToBosta?.();
-                  }}
-                  disabled={isBostaLoading}
-                  className="w-full text-right px-4 py-3 text-xs font-black text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors disabled:opacity-50"
-                >
-                  {isBostaLoading
-                    ? `جاري الإرسال لـ ${activeCarrierName}...`
-                    : `إرسال إلى ${activeCarrierName} وتوليد البوليصة`}
-                  <Truck size={16} className={isBostaLoading ? "animate-spin" : ""} />
-                </button>
-              ) : (
+              return (
                 <>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onPrintBostaAwb?.();
-                    }}
-                    className="w-full text-right px-4 py-3 text-xs font-black text-purple-600 hover:bg-purple-50 dark:hover:bg-purple-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
-                  >
-                    طباعة بوليصة {activeCarrierName} (PDF) <Printer size={16} />
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onSyncBosta?.();
-                    }}
-                    disabled={isBostaLoading}
-                    className="w-full text-right px-4 py-3 text-xs font-black text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors disabled:opacity-50"
-                  >
-                    {isBostaLoading ? "جاري المزامنة..." : `مزامنة الحالة اللحظية من ${activeCarrierName}`} <RefreshCcw size={16} className={isBostaLoading ? "animate-spin" : ""} />
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onTrackBosta?.();
-                    }}
-                    className="w-full text-right px-4 py-3 text-xs font-black text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
-                  >
-                    تتبع الشحنة المباشر في {activeCarrierName} <Search size={16} />
-                  </button>
-                  <button
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      onCancelBostaDelivery?.();
-                    }}
-                    disabled={isBostaLoading}
-                    className="w-full text-right px-4 py-3 text-xs font-black text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors disabled:opacity-50"
-                  >
-                    {isBostaLoading ? "جاري إلغاء الشحنة..." : `إلغاء وحذف الشحنة من ${activeCarrierName}`} <Trash2 size={16} className={isBostaLoading ? "animate-spin" : ""} />
-                  </button>
+                  <div className="h-[1px] bg-slate-100 dark:bg-slate-800 my-1 mx-2" />
+                  {!carrierActions.hasShipment ? (
+                    carrierActions.canDispatchToCarrier && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onSendToBosta?.();
+                        }}
+                        disabled={isBostaLoading}
+                        className="w-full text-right px-4 py-3 text-xs font-black text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors disabled:opacity-50"
+                      >
+                        {isBostaLoading
+                          ? `جاري الإرسال لـ ${activeCarrierName}...`
+                          : `إرسال إلى ${activeCarrierName} وتوليد البوليصة`}
+                        <Truck size={16} className={isBostaLoading ? "animate-spin" : ""} />
+                      </button>
+                    )
+                  ) : (
+                    <>
+                      {carrierActions.canPrintShippingWaybill && (
+                        <div className="flex items-center gap-1 px-2 py-1">
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPrintBostaAwb?.();
+                            }}
+                            className="flex-1 text-right px-2 py-2 text-xs font-black text-purple-600 hover:bg-purple-50 dark:hover:bg-purple-900/20 rounded-xl flex items-center justify-end gap-2 transition-colors"
+                          >
+                            طباعة بوليصة {activeCarrierName} <Printer size={15} />
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPrintBostaAwb?.('A6');
+                            }}
+                            className="px-2 py-1.5 text-[10px] font-black rounded-lg bg-teal-50 text-teal-700 hover:bg-teal-100 border border-teal-200 dark:bg-teal-950/40 dark:text-teal-300 dark:border-teal-800"
+                            title="طباعة حرارية A6"
+                          >
+                            A6
+                          </button>
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onPrintBostaAwb?.('A4');
+                            }}
+                            className="px-2 py-1.5 text-[10px] font-black rounded-lg bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+                            title="طباعة عريض A4"
+                          >
+                            A4
+                          </button>
+                        </div>
+                      )}
+                      {carrierActions.canSyncWithCarrier && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onSyncBosta?.();
+                          }}
+                          disabled={isBostaLoading}
+                          className="w-full text-right px-4 py-3 text-xs font-black text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors disabled:opacity-50"
+                        >
+                          {isBostaLoading ? "جاري المزامنة..." : `مزامنة الحالة اللحظية من ${activeCarrierName}`} <RefreshCcw size={16} className={isBostaLoading ? "animate-spin" : ""} />
+                        </button>
+                      )}
+                      {carrierActions.canTrackCarrierShipment && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onTrackBosta?.();
+                          }}
+                          className="w-full text-right px-4 py-3 text-xs font-black text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
+                        >
+                          تتبع الشحنة المباشر في {activeCarrierName} <Search size={16} />
+                        </button>
+                      )}
+                      {isBosta && !isTurbo && carrierActions.canEditCarrierShipment && onEditBostaWaybill && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onEditBostaWaybill();
+                          }}
+                          className="w-full text-right px-4 py-3 text-xs font-black text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
+                        >
+                          تعديل بيانات البوليصة الحية في بوسطة <Edit3 size={16} />
+                        </button>
+                      )}
+                      {carrierActions.canCancelCarrierShipment && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            onCancelBostaDelivery?.();
+                          }}
+                          disabled={isBostaLoading}
+                          className="w-full text-right px-4 py-3 text-xs font-black text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors disabled:opacity-50"
+                        >
+                          {isBostaLoading ? "جاري إلغاء الشحنة..." : `إلغاء وحذف الشحنة من ${activeCarrierName}`} <Trash2 size={16} className={isBostaLoading ? "animate-spin" : ""} />
+                        </button>
+                      )}
+                    </>
+                  )}
                 </>
               );
             })()}
             <div className="h-[1px] bg-slate-100 dark:bg-slate-800 my-1 mx-2" />
-            {isSheetReconciledOrder(order) ? (
+            {onToggleArchive && (
+              <button
+                onClick={onToggleArchive}
+                className="w-full text-right px-4 py-3 text-xs font-black text-amber-600 dark:text-amber-400 hover:bg-amber-50 dark:hover:bg-amber-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
+              >
+                {isOrderArchived(order) ? "استعادة من الأرشيف" : "أرشفة بنفس الحالة"} <Archive size={16} />
+              </button>
+            )}
+            {isSheetReconciledOrder(order) && isOrderArchived(order) ? (
               <div
                 className="w-full text-right px-4 py-2.5 text-[11px] font-bold text-amber-700 dark:text-amber-300 bg-amber-50/70 dark:bg-amber-950/30 rounded-2xl flex items-center justify-end gap-2.5 cursor-not-allowed"
-                title="هذا الأوردر معتمد من شركة الشحن ومقفول ضد الحذف المباشر"
+                title="هذا الأوردر معتمد من شركة الشحن ومقفول ضد الحذف النهائي"
               >
                 <span>معتمد من الناقل (محمي)</span>
                 <Lock size={14} className="shrink-0" />
@@ -8491,7 +8511,7 @@ const OrderCard = ({
                 onClick={onDelete}
                 className="w-full text-right px-4 py-3 text-xs font-black text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors"
               >
-                حذف نهائي <Trash2 size={16} />
+                {isOrderArchived(order) ? "حذف نهائي من الأرشيف" : "حذف (نقل للأرشيف)"} <Trash2 size={16} />
               </button>
             )}
           </div>
@@ -9212,21 +9232,10 @@ const ProfitBreakdown: React.FC<{
 
         {/* Flex Ship Service Display */}
         {(() => {
-          const isFlexEnabled = order.enableFlexShip !== undefined
-            ? order.enableFlexShip
-            : (useCustom
-              ? (compFees?.enableFlexShip ?? false)
-              : (settings.enableFlexShip ?? false));
-          const flexFee = order.flexShipFee !== undefined 
-            ? order.flexShipFee 
-            : (useCustom
-              ? (compFees?.flexShipFee ?? 0)
-              : (settings.flexShipFee ?? 0));
-          const flexCompanyFee = order.flexShipCompanyFee !== undefined
-            ? order.flexShipCompanyFee
-            : (useCustom
-              ? (compFees?.flexShipCompanyFee ?? 0)
-              : (settings.flexShipCompanyFee ?? 0));
+          const flexConfigCard = getEffectiveFlexShipConfig(order, settings);
+          const isFlexEnabled = flexConfigCard.enabled;
+          const flexFee = flexConfigCard.flexShipFee;
+          const flexCompanyFee = flexConfigCard.flexShipCompanyFee;
           if (isFlexEnabled && flexFee > 0 && !isReturnedOrFailed) {
             return (
               <div className="p-4 bg-violet-50 dark:bg-violet-950/20 rounded-2xl border border-violet-100 dark:border-violet-900/40 text-xs text-right mt-4 flex flex-col gap-1.5 animate-in fade-in zoom-in-95 duration-200">
@@ -9515,6 +9524,7 @@ const OrderRow = ({
   onPaymentChange,
   onEdit,
   onDelete,
+  onToggleArchive,
   onPrintInvoice,
   onPrintLabel,
   onCollect,
@@ -9538,12 +9548,16 @@ const OrderRow = ({
   onCancelBostaDelivery,
   onPrintBostaAwb,
   onTrackBosta,
+  onEditBostaWaybill,
   onSyncBosta,
   isBostaLoading,
   onSendToConfirmIt,
   isConfirmItLoading,
   displayDensity = "comfortable",
   isWhatsAppSent,
+  isWaybillStatusUnlocked,
+  canUnlockWaybillStatus,
+  onToggleWaybillStatusUnlock,
 }: {
   order: Order;
   allOrders?: Order[];
@@ -9553,6 +9567,7 @@ const OrderRow = ({
   onPaymentChange: (status: PaymentStatus) => void;
   onEdit: () => void;
   onDelete: () => void;
+  onToggleArchive?: () => void;
   onPrintInvoice: () => void;
   onPrintLabel: () => void;
   onCollect: (inspectionPaid: boolean) => void;
@@ -9581,20 +9596,32 @@ const OrderRow = ({
   };
   onSendToBosta?: () => void;
   onCancelBostaDelivery?: () => void;
-  onPrintBostaAwb?: () => void;
+  onPrintBostaAwb?: (awbType?: 'A4' | 'A6') => void;
   onTrackBosta?: () => void;
+  onEditBostaWaybill?: () => void;
   onSyncBosta?: () => void;
   isBostaLoading?: boolean;
   onSendToConfirmIt?: () => void;
   isConfirmItLoading?: boolean;
   displayDensity?: "comfortable" | "compact";
   isWhatsAppSent?: boolean;
+  isWaybillStatusUnlocked?: boolean;
+  canUnlockWaybillStatus?: boolean;
+  onToggleWaybillStatusUnlock?: () => void;
 }) => {
   const navigate = useNavigate();
 
-  const isConfirmed = order.status === 'قيد_التنفيذ' || order.status === 'تم_الارسال' || order.status === 'قيد_الشحن' || order.status === 'تم_توصيلها' || order.status === 'تم_التوصيل' || order.status === 'تم_التحصيل' || order.status === 'مدفوعة';
-  const isCancelled = order.status === 'ملغي' || order.status === 'مرتجع' || order.status === 'مرتجع_جزئي' || order.status === 'فشل_التوصيل' || order.status === 'مرتجع_بعد_الاستلام' || order.status === 'تمت_الاعادة_لشركة_الشحن';
-  const isWaiting = (isWhatsAppSent || (order.notes && order.notes.includes('[واتساب] تم إرسال رسالة تأكيد'))) && !isConfirmed && !isCancelled;
+  const activeConfirmProvider = getConfirmationProvider(settings);
+  const confirmItRemoteStatus = normalizeConfirmItStatus(order.confirmItSync?.remoteStatus);
+  const showConfirmBadge = shouldShowConfirmationBadge(order);
+  const allowSendConfirmation = canSendOrderConfirmation(order);
+  const carrierActions = getOrderCarrierActions(order);
+  const isConfirmed = showConfirmBadge && (order.status === 'مؤكد' || order.status === 'قيد_التنفيذ' || confirmItRemoteStatus === 'confirmed');
+  const isCancelled = showConfirmBadge && confirmItRemoteStatus === 'cancelled';
+  const isConfirmItWaiting = allowSendConfirmation && activeConfirmProvider === 'Confirm It' && ['sent', 'already_exists'].includes(String(order.confirmItSync?.status || '')) && !['confirmed', 'cancelled', 'unreachable'].includes(confirmItRemoteStatus);
+  const isWaiting = allowSendConfirmation && (activeConfirmProvider === 'Confirm It'
+    ? isConfirmItWaiting
+    : Boolean(isWhatsAppSent || (order.notes && order.notes.includes('[واتساب] تم إرسال رسالة تأكيد'))));
 
   const statusInfo = ORDER_STATUS_METADATA[order.status] || {
     label: order.status,
@@ -9745,7 +9772,9 @@ const OrderRow = ({
         return "bg-slate-50 text-slate-650 border-slate-200 dark:bg-slate-500/10 dark:text-slate-405 dark:border-slate-500/20";
     }
   };
-  const attemptsCount = (order.callAttempts || []).length;
+  const attemptsInfo = resolveOrderAttemptsInfo(order);
+  const attemptsCount = attemptsInfo.count;
+  const attemptsMax = attemptsInfo.max;
 
   const flexConfig = getEffectiveFlexShipConfig(order, settings);
   const isFlexShipEnabled = flexConfig.enabled;
@@ -9853,7 +9882,29 @@ const OrderRow = ({
                     <ShipmentTypeBadge type={order.shipmentType} />
                   )}
                 <PosSourceBadge order={order} />
-                {getConfirmationProvider(settings) && (() => {
+                {isSheetImportedOrder(order) && (
+                  <div
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black bg-indigo-50 text-indigo-700 border border-indigo-200 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-800 whitespace-nowrap"
+                    title="طلب مستورد مباشرة من شيت شركة الشحن للتسوية"
+                  >
+                    <FileSpreadsheet size={10} />
+                    <span>مستورد من الشيت</span>
+                  </div>
+                )}
+                {isOrderArchived(order) && (
+                  <div
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black bg-slate-200/90 text-slate-800 border border-slate-300 dark:bg-slate-800 dark:text-slate-200 dark:border-slate-700 whitespace-nowrap"
+                    title={
+                      order.archiveReason === "deleted"
+                        ? "تم نقله إلى الأرشيف عند الحذف مع الاحتفاظ بحالته"
+                        : "طلب مؤرشف مع الاحتفاظ بحالته الأصلية"
+                    }
+                  >
+                    <Archive size={10} />
+                    <span>{order.archiveReason === "deleted" ? "في الأرشيف (محذوف)" : "مؤرشف"}</span>
+                  </div>
+                )}
+                {showConfirmBadge && getConfirmationProvider(settings) && (() => {
                   const confirmStatus = getConfirmationStatusMeta(order, settings);
                   const StatusIcon = confirmStatus.key === 'confirmed'
                     ? CheckCircle2
@@ -9918,7 +9969,10 @@ const OrderRow = ({
                     );
                   }
 
-                  if (order.compensationStatus === 'pending') {
+                  const isPreDispatchCancelled =
+                    order.status === 'ملغي' && !isCancelledOrderWithShippingLoss(order);
+
+                  if (order.compensationStatus === 'pending' && !isPreDispatchCancelled) {
                     return (
                       <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[9px] font-black bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 whitespace-nowrap">
                         <Clock size={10} className="text-amber-600 dark:text-amber-400" />
@@ -9927,7 +9981,11 @@ const OrderRow = ({
                     );
                   }
 
-                  if (['مرتجع', 'فشل_التوصيل', 'فشل_التوصيل_معالجة', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'ملغي', 'جاري_الاسترجاع'].includes(order.status) && (order as any).compensationStatus !== 'compensated' && !isFlexShip && !isBostaSheetImport) {
+                  const isCompensableStatus =
+                    ['مرتجع', 'فشل_التوصيل', 'فشل_التوصيل_معالجة', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'جاري_الاسترجاع'].includes(order.status) ||
+                    isCancelledOrderWithShippingLoss(order);
+
+                  if (isCompensableStatus && (order as any).compensationStatus !== 'compensated' && !isFlexShip && !isBostaSheetImport) {
                     return (
                       <div className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-lg text-[9px] font-black bg-rose-100 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800 animate-pulse whitespace-nowrap">
                         <AlertTriangle size={10} className="text-rose-600 dark:text-rose-400" />
@@ -9972,7 +10030,7 @@ const OrderRow = ({
                 <div className="flex items-center justify-end gap-3 mt-1.5 flex-wrap">
                   {/* Hover Quick Actions */}
                   <div className="flex items-center gap-1.5 transition-all duration-300">
-                    {getConfirmationProvider(settings) === 'WhatsApp API' && !isConfirmed && !isCancelled && (
+                    {allowSendConfirmation && activeConfirmProvider === 'WhatsApp API' && (
                       <button
                         onClick={(e) => {
                           e.stopPropagation();
@@ -9988,13 +10046,36 @@ const OrderRow = ({
                         {isWaiting ? <Clock size={12} /> : <CheckCircle2 size={12} />}
                       </button>
                     )}
+                    {allowSendConfirmation && activeConfirmProvider === 'Confirm It' && onSendToConfirmIt && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!isConfirmItLoading) onSendToConfirmIt();
+                        }}
+                        disabled={isConfirmItLoading}
+                        className={`p-1.5 rounded-lg transition-all flex items-center justify-center w-6 h-6 shrink-0 shadow-xs hover:scale-110 active:scale-95 disabled:opacity-60 ${
+                          isConfirmItWaiting
+                            ? "bg-sky-100 text-sky-600 hover:bg-sky-200 dark:bg-sky-900/40 dark:text-sky-300"
+                            : "bg-emerald-500 hover:bg-emerald-600 text-white"
+                        }`}
+                        title={
+                          isConfirmItLoading
+                            ? "جاري الإرسال إلى Confirm It..."
+                            : isConfirmItWaiting
+                            ? "بانتظار رد العميل عبر Confirm It ⏳ (اضغط لإعادة الفحص/الإرسال)"
+                            : "إرسال الطلب للتأكيد الآلي عبر Confirm It"
+                        }
+                      >
+                        {isConfirmItLoading ? <Loader2 size={12} className="animate-spin" /> : isConfirmItWaiting ? <Clock size={12} /> : <CheckCircle2 size={12} />}
+                      </button>
+                    )}
                     {isConfirmed && (
                       <div className="p-1.5 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 rounded-lg flex items-center justify-center w-6 h-6 shrink-0" title="تم التأكيد ✅">
                         <CheckCircle2 size={12} />
                       </div>
                     )}
                     {isCancelled && (
-                      <div className="p-1.5 bg-rose-50 dark:bg-rose-500/10 text-rose-600 rounded-lg flex items-center justify-center w-6 h-6 shrink-0" title="طلب ملغي ❌">
+                      <div className="p-1.5 bg-rose-50 dark:bg-rose-500/10 text-rose-600 rounded-lg flex items-center justify-center w-6 h-6 shrink-0" title="ملغي عبر التأكيد ❌">
                         <XCircle size={12} />
                       </div>
                     )}
@@ -10236,72 +10317,86 @@ const OrderRow = ({
         {/* 5. رسوم فليكس شيب */}
         {anyFlexShipEnabled && (
           <td className={`${cellPadding} text-right`}>
-            {isFlexShipEnabled ? (
-              <div className="inline-flex flex-col items-end gap-1 px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl">
-                <div className="flex items-center gap-1 justify-end">
-                  <span
-                    className="cursor-help text-slate-300 hover:text-indigo-500 transition-colors"
-                    title={isDelivered ? "تم تسليم الشحنة بنجاح، ولا ينطبق عليها رسوم فليكس شيب" : "رسوم فليكس شيب المستحقة"}
+            {(() => {
+              const isPreDispatchCancelled =
+                order.status === "ملغي" && !isCancelledOrderWithShippingLoss(order);
+              const isPaidFlex = !!(
+                order.flexShipFeePaidByCustomer ||
+                order.flexShipTransactionAdded
+              );
+              if (isPreDispatchCancelled && !isPaidFlex) {
+                return (
+                  <div
+                    className="font-medium text-slate-400 dark:text-slate-500 text-center text-xs"
+                    title="أُلغي الطلب قبل الشحن، لذا لا تنطبق عليه رسوم فليكس شيب"
                   >
-                    <Info size={10} className="inline-block" />
-                  </span>
-                  <span className="text-[11px] font-black text-slate-800 dark:text-slate-200 tabular-nums">
-                    {flexFeeValue} ج.م
-                  </span>
-                </div>
-                {(() => {
-                  if (order.compensationStatus === "compensated" || isDelivered || order.status === "تم_الاستبدال") {
+                    غير مُطبَّق
+                  </div>
+                );
+              }
+              return isFlexShipEnabled ? (
+                <div className="inline-flex flex-col items-end gap-1 px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl">
+                  <div className="flex items-center gap-1 justify-end">
+                    <span
+                      className="cursor-help text-slate-300 hover:text-indigo-500 transition-colors"
+                      title={isDelivered ? "تم تسليم الشحنة بنجاح، ولا ينطبق عليها رسوم فليكس شيب" : "رسوم فليكس شيب المستحقة"}
+                    >
+                      <Info size={10} className="inline-block" />
+                    </span>
+                    <span className="text-[11px] font-black text-slate-800 dark:text-slate-200 tabular-nums">
+                      {flexFeeValue} ج.م
+                    </span>
+                  </div>
+                  {(() => {
+                    if (order.compensationStatus === "compensated" || isDelivered || order.status === "تم_الاستبدال") {
+                      return (
+                        <span className="text-[8px] font-bold block text-slate-400 dark:text-slate-500">
+                          {isDelivered ? "لا ينطبق (تم التسليم)" : "غير مستحق بعد"}
+                        </span>
+                      );
+                    }
+                    if (!isPaidFlex) {
+                      return (
+                        <span className="text-[8px] font-bold block text-rose-500 dark:text-rose-400">
+                          غير مدفوع
+                        </span>
+                      );
+                    }
+                    const isFailedOrReturned =
+                      [
+                        "مرتجع",
+                        "فشل_التوصيل",
+                        "فشل_التوصيل_معالجة",
+                        "مرتجع_بعد_الاستلام",
+                        "مرتجع_جزئي",
+                        "جاري_الاسترجاع",
+                      ].includes(order.status) || isCancelledOrderWithShippingLoss(order);
+                    if (isFailedOrReturned) {
+                      return (
+                        <span className="text-[8px] font-bold block text-emerald-600 dark:text-emerald-400">
+                          مدفوعة
+                        </span>
+                      );
+                    }
                     return (
                       <span className="text-[8px] font-bold block text-slate-400 dark:text-slate-500">
-                        غير مستحق بعد
+                        غير مستحق
                       </span>
                     );
-                  }
-                  const isPaid = !!(
-                    order.flexShipFeePaidByCustomer ||
-                    order.flexShipTransactionAdded
-                  );
-                  if (!isPaid) {
-                    return (
-                      <span className="text-[8px] font-bold block text-rose-500 dark:text-rose-400">
-                        غير مدفوع
-                      </span>
-                    );
-                  }
-                  const isFailedOrReturned = [
-                    "مرتجع",
-                    "فشل_التوصيل",
-                    "فشل_التوصيل_معالجة",
-                    "مرتجع_بعد_الاستلام",
-                    "مرتجع_جزئي",
-                    "ملغي",
-                    "جاري_الاسترجاع",
-                  ].includes(order.status);
-                  if (isFailedOrReturned) {
-                    return (
-                      <span className="text-[8px] font-bold block text-emerald-600 dark:text-emerald-400">
-                        مدفوعة
-                      </span>
-                    );
-                  }
-                  return (
-                    <span className="text-[8px] font-bold block text-slate-400 dark:text-slate-500">
-                      غير مستحق
-                    </span>
-                  );
-                })()}
-              </div>
-            ) : (
-              <div className="font-medium text-slate-400 dark:text-slate-500 text-center text-xs">
-                غير مُطبَّق
-              </div>
-            )}
+                  })()}
+                </div>
+              ) : (
+                <div className="font-medium text-slate-400 dark:text-slate-500 text-center text-xs">
+                  غير مُطبَّق
+                </div>
+              );
+            })()}
           </td>
         )}
 
         {/* 6. الحالة */}
         <td className={`${cellPadding}`}>
-          <div className="relative group/status-select inline-block text-right">
+          <div className="relative group/status-select inline-flex flex-col items-end gap-1 text-right">
             {isSheetReconciledOrder(order) ? (
               <div
                 className={`relative flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-black border cursor-not-allowed ${getStatusBadgeStyle(order.status)}`}
@@ -10315,42 +10410,91 @@ const OrderRow = ({
                 )}
                 <Lock size={10} className="opacity-75 shrink-0" />
               </div>
-            ) : (
-              <div
-                className={`relative flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-black border transition-all duration-300 ${getStatusBadgeStyle(order.status)}`}
-              >
-                <span>{statusInfo.label}</span>
-                {order.status === "تم_التحصيل" ? (
-                  <span>✓</span>
-                ) : (
-                  <StatusIcon size={12} className="opacity-80" />
-                )}
-                <ChevronDown
-                  size={10}
-                  className="opacity-40 group-hover/status-select:opacity-100 transition-opacity"
-                />
-
-                <select
-                  value={
-                    ["تم_توصيلها", "تم_التوصيل", "تم_التحصيل", "مدفوعة"].includes(
-                      order.status,
-                    )
-                      ? "تم_التوصيل"
-                      : order.status
-                  }
-                  onChange={(e) => onStatusChange(e.target.value as OrderStatus)}
-                  className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+            ) : isCarrierWaybillStatusLocked(order) && !isWaybillStatusUnlocked ? (
+              <div className="flex flex-col items-end gap-1">
+                <div
+                  className={`relative flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-black border cursor-not-allowed ${getStatusBadgeStyle(order.status)}`}
+                  title="الحالة مقفولة تلقائياً بعد خروج بوليصة الشحن — تتحدث آلياً من شركة الشحن"
                 >
-                  {ORDER_STATUSES.map((s) => (
-                    <option
-                      key={s}
-                      value={s}
-                      className="text-slate-900 bg-white font-bold"
-                    >
-                      {ORDER_STATUS_METADATA[s]?.label || s}
-                    </option>
-                  ))}
-                </select>
+                  <span>{statusInfo.label}</span>
+                  {order.status === "تم_التحصيل" ? (
+                    <span>✓</span>
+                  ) : (
+                    <StatusIcon size={12} className="opacity-80" />
+                  )}
+                  <Lock size={10} className="opacity-75 shrink-0" />
+                </div>
+                {canUnlockWaybillStatus && onToggleWaybillStatusUnlock && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleWaybillStatusUnlock();
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black bg-slate-100 hover:bg-amber-50 text-slate-600 hover:text-amber-700 border border-slate-200 hover:border-amber-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700 dark:hover:bg-amber-950/50 dark:hover:text-amber-300 transition-all cursor-pointer"
+                    title="فك قفل البوليصة للتعديل اليدوي (صلاحية مدير المتجر/المنصة فقط)"
+                  >
+                    <Unlock size={9} />
+                    <span>فك القفل (للمدير)</span>
+                  </button>
+                )}
+              </div>
+            ) : (
+              <div className="flex flex-col items-end gap-1">
+                <div
+                  className={`relative flex items-center gap-1.5 px-3 py-1.5 rounded-full text-[10px] font-black border transition-all duration-300 ${getStatusBadgeStyle(order.status)} ${
+                    isCarrierWaybillStatusLocked(order) && isWaybillStatusUnlocked
+                      ? "ring-2 ring-amber-400/60"
+                      : ""
+                  }`}
+                >
+                  <span>{statusInfo.label}</span>
+                  {order.status === "تم_التحصيل" ? (
+                    <span>✓</span>
+                  ) : (
+                    <StatusIcon size={12} className="opacity-80" />
+                  )}
+                  <ChevronDown
+                    size={10}
+                    className="opacity-40 group-hover/status-select:opacity-100 transition-opacity"
+                  />
+
+                  <select
+                    value={
+                      ["تم_توصيلها", "تم_التوصيل", "تم_التحصيل", "مدفوعة"].includes(
+                        order.status,
+                      )
+                        ? "تم_التوصيل"
+                        : order.status
+                    }
+                    onChange={(e) => onStatusChange(e.target.value as OrderStatus)}
+                    className="absolute inset-0 opacity-0 cursor-pointer w-full h-full"
+                  >
+                    {ORDER_STATUSES.filter((s) => s !== "مؤرشف").map((s) => (
+                      <option
+                        key={s}
+                        value={s}
+                        className="text-slate-900 bg-white font-bold"
+                      >
+                        {ORDER_STATUS_METADATA[s]?.label || s}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                {isCarrierWaybillStatusLocked(order) && isWaybillStatusUnlocked && onToggleWaybillStatusUnlock && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onToggleWaybillStatusUnlock();
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black bg-amber-100 text-amber-800 border border-amber-300 hover:bg-amber-200 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-800 transition-all cursor-pointer"
+                    title="إعادة قفل الحالة وربطها التلقائي بشركة الشحن"
+                  >
+                    <Lock size={9} />
+                    <span>إعادة قفل البوليصة</span>
+                  </button>
+                )}
               </div>
             )}
             {(() => {
@@ -10396,27 +10540,108 @@ const OrderRow = ({
 
               return null;
             })()}
+            {(() => {
+              const exceptionAlert = getOrderCarrierExceptionAlert(order);
+              if (!exceptionAlert.hasAlert) return null;
+              return (
+                <div className="mt-1.5 flex flex-col items-end gap-1 max-w-[230px]">
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onTrackBosta?.();
+                    }}
+                    className={`w-full text-right px-2.5 py-1.5 rounded-xl border text-[10px] font-black transition-all shadow-xs hover:scale-[1.01] ${
+                      exceptionAlert.isUrgentBeforeReturn
+                        ? 'bg-rose-50 dark:bg-rose-950/60 border-rose-300 dark:border-rose-800 text-rose-700 dark:text-rose-200'
+                        : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200'
+                    }`}
+                    title={[
+                      exceptionAlert.reasonText ? `سبب التعثر/التأجيل من بوسطة: ${exceptionAlert.reasonText}` : '',
+                      exceptionAlert.promiseDateText ? `المحاولة القادمة: ${exceptionAlert.promiseDateText}` : '',
+                      'اضغط لفتح التتبع أو تعديل بيانات البوليصة الحية في بوسطة',
+                    ].filter(Boolean).join(' | ')}
+                  >
+                    {exceptionAlert.isUrgentBeforeReturn && (
+                      <div className="flex items-center justify-end gap-1 text-[9px] font-black text-rose-600 dark:text-rose-300 mb-0.5">
+                        <span>المحاولة {exceptionAlert.attemptsCount}/{exceptionAlert.maxAttempts} — تواصل قبل المرتجع!</span>
+                        <AlertTriangle size={10} className="shrink-0 animate-pulse" />
+                      </div>
+                    )}
+                    {exceptionAlert.reasonText && (
+                      <div className="flex items-center justify-end gap-1 truncate">
+                        <span className="truncate">{exceptionAlert.reasonText}</span>
+                        <AlertCircle size={10} className="shrink-0 text-amber-600 dark:text-amber-400" />
+                      </div>
+                    )}
+                    {exceptionAlert.promiseDateText && (
+                      <div className="flex items-center justify-end gap-1 text-[9px] font-bold text-indigo-700 dark:text-indigo-300 mt-0.5">
+                        <span>المحاولة القادمة: {exceptionAlert.promiseDateText}</span>
+                        <Clock size={9} className="shrink-0" />
+                      </div>
+                    )}
+                  </button>
+                </div>
+              );
+            })()}
           </div>
         </td>
 
         {/* 7. المحاولات */}
         <td className={`${cellPadding}`}>
-          <div className="flex items-center gap-2 justify-center text-xs font-bold text-slate-600 dark:text-slate-400 font-sans">
-            <div className="relative w-4 h-[22px] border border-slate-200/80 dark:border-slate-700/80 rounded-[4px] p-[2px] flex flex-col justify-end gap-[1.5px] bg-slate-50/50 dark:bg-slate-800/20 shadow-xs">
+          <div
+            onClick={attemptsInfo.mode === 'carrier' && onTrackBosta ? onTrackBosta : undefined}
+            title={attemptsInfo.label}
+            className={`flex items-center gap-2 justify-center text-xs font-bold text-slate-600 dark:text-slate-400 font-sans ${
+              attemptsInfo.mode === 'carrier' && onTrackBosta
+                ? 'cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-400 transition-colors'
+                : ''
+            }`}
+          >
+            <div className="relative w-4 h-[22px] border border-slate-200/80 dark:border-slate-700/80 rounded-[4px] p-[2px] flex flex-col justify-end gap-[1.5px] bg-slate-50/50 dark:bg-slate-800/20 shadow-xs shrink-0">
               <div className="absolute -top-[2px] left-1/2 -translate-x-1/2 w-1.5 h-[2px] bg-slate-200 dark:bg-slate-700 rounded-t-[1px]" />
               <div
-                className={`h-1.5 rounded-[1px] transition-colors duration-500 ${attemptsCount >= 3 ? "bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]" : "bg-slate-100 dark:bg-slate-800"}`}
+                className={`h-1.5 rounded-[1px] transition-colors duration-500 ${
+                  attemptsCount >= 3
+                    ? attemptsInfo.mode === 'carrier' && ['فشل_التوصيل', 'مرتجع', 'مرتجع_جزئي'].includes(order.status)
+                      ? 'bg-rose-500 shadow-[0_0_8px_rgba(244,63,94,0.4)]'
+                      : 'bg-emerald-500 shadow-[0_0_8px_rgba(16,185,129,0.4)]'
+                    : 'bg-slate-200/80 dark:bg-slate-800'
+                }`}
               />
               <div
-                className={`h-1.5 rounded-[1px] transition-colors duration-500 ${attemptsCount >= 2 ? (attemptsCount >= 3 ? "bg-emerald-500" : "bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.4)]") : "bg-slate-100 dark:bg-slate-800"}`}
+                className={`h-1.5 rounded-[1px] transition-colors duration-500 ${
+                  attemptsCount >= 2
+                    ? attemptsCount >= 3
+                      ? attemptsInfo.mode === 'carrier' && ['فشل_التوصيل', 'مرتجع', 'مرتجع_جزئي'].includes(order.status)
+                        ? 'bg-rose-500'
+                        : 'bg-emerald-500'
+                      : 'bg-amber-500 shadow-[0_0_8px_rgba(245,158,11,0.4)]'
+                    : 'bg-slate-200/80 dark:bg-slate-800'
+                }`}
               />
               <div
-                className={`h-1.5 rounded-[1px] transition-colors duration-500 ${attemptsCount >= 1 ? (attemptsCount >= 2 ? (attemptsCount >= 3 ? "bg-emerald-500" : "bg-amber-500") : "bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.4)]") : "bg-indigo-500/30"}`}
+                className={`h-1.5 rounded-[1px] transition-colors duration-500 ${
+                  attemptsCount >= 1
+                    ? attemptsCount >= 2
+                      ? attemptsCount >= 3
+                        ? attemptsInfo.mode === 'carrier' && ['فشل_التوصيل', 'مرتجع', 'مرتجع_جزئي'].includes(order.status)
+                          ? 'bg-rose-500'
+                          : 'bg-emerald-500'
+                        : 'bg-amber-500'
+                      : 'bg-indigo-500 shadow-[0_0_8px_rgba(99,102,241,0.4)]'
+                    : 'bg-slate-200/80 dark:bg-slate-800'
+                }`}
               />
             </div>
-            <span className="tabular-nums font-extrabold text-[10px] relative top-[1px] opacity-70">
-              {attemptsCount === 0 ? "1" : attemptsCount}/3
-            </span>
+            <div className="flex flex-col items-start leading-tight">
+              <span className="tabular-nums font-extrabold text-[10px]">
+                {attemptsCount}/{attemptsMax}
+              </span>
+              <span className="text-[9px] font-bold opacity-65 whitespace-nowrap">
+                {attemptsInfo.mode === 'carrier' ? 'شحن' : 'اتصال'}
+              </span>
+            </div>
           </div>
         </td>
 
@@ -10494,7 +10719,7 @@ const OrderRow = ({
                     <Lock size={11} className="text-slate-500 dark:text-slate-400" />
                     <span>موثق آلياً</span>
                   </span>
-                ) : (
+                ) : carrierActions.canSyncWithCarrier ? (
                   <button
                     onClick={(e) => {
                       e.stopPropagation();
@@ -10511,7 +10736,7 @@ const OrderRow = ({
                     )}
                     <span>مزامنة</span>
                   </button>
-                )}
+                ) : null}
                 <button
                   onClick={(e) => {
                     e.stopPropagation();
@@ -10673,102 +10898,110 @@ const OrderRow = ({
                         </div>
                       </button>
 
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setShowOps(false);
-                          onPrintLabel();
-                        }}
-                        className="w-full text-right p-2.5 hover:bg-purple-50/80 dark:hover:bg-purple-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
-                      >
-                        <div className="text-right flex-1">
-                          <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-purple-600 dark:group-hover:text-purple-400">
-                            بوليصة الشحن والتجهيز
-                          </span>
-                          <span className="text-[10px] font-bold text-slate-400 block">
-                            طباعة بوليصة ولصقة الطرد
-                          </span>
-                        </div>
-                        <div className="w-8 h-8 rounded-xl bg-purple-50 dark:bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                          <LayoutList size={15} />
-                        </div>
-                      </button>
+                      {carrierActions.canPrintShippingWaybill && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowOps(false);
+                            onPrintLabel();
+                          }}
+                          className="w-full text-right p-2.5 hover:bg-purple-50/80 dark:hover:bg-purple-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                        >
+                          <div className="text-right flex-1">
+                            <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-purple-600 dark:group-hover:text-purple-400">
+                              بوليصة الشحن والتجهيز
+                            </span>
+                            <span className="text-[10px] font-bold text-slate-400 block">
+                              طباعة بوليصة ولصقة الطرد
+                            </span>
+                          </div>
+                          <div className="w-8 h-8 rounded-xl bg-purple-50 dark:bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                            <LayoutList size={15} />
+                          </div>
+                        </button>
+                      )}
 
-                      <button
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          setShowOps(false);
-                          onStartExchange();
-                        }}
-                        className="w-full text-right p-2.5 hover:bg-purple-50/80 dark:hover:bg-purple-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
-                      >
-                        <div className="text-right flex-1">
-                          <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-purple-600 dark:group-hover:text-purple-400">
-                            إنشاء استبدال أو مرتجع
-                          </span>
-                          <span className="text-[10px] font-bold text-slate-400 block">
-                            فتح طلب بديل أو تسوية مرتجع
-                          </span>
-                        </div>
-                        <div className="w-8 h-8 rounded-xl bg-purple-50 dark:bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                          <RefreshCcw size={15} />
-                        </div>
-                      </button>
+                      {carrierActions.canStartExchangeOrReturn && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowOps(false);
+                            onStartExchange();
+                          }}
+                          className="w-full text-right p-2.5 hover:bg-purple-50/80 dark:hover:bg-purple-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                        >
+                          <div className="text-right flex-1">
+                            <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-purple-600 dark:group-hover:text-purple-400">
+                              إنشاء استبدال أو مرتجع
+                            </span>
+                            <span className="text-[10px] font-bold text-slate-400 block">
+                              فتح طلب بديل أو تسوية مرتجع
+                            </span>
+                          </div>
+                          <div className="w-8 h-8 rounded-xl bg-purple-50 dark:bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                            <RefreshCcw size={15} />
+                          </div>
+                        </button>
+                      )}
                     </div>
 
                     {/* SECTION 3: WHATSAPP API ACTIONS */}
-                    {getConfirmationProvider(settings) === 'WhatsApp API' && Boolean(settings.whatsappConfig?.isActive || settings.whatsappConfig?.accessToken || settings.whatsappConfig?.token || settings.whatsappConfig?.isConnected || settings.whatsappConfig?.phoneNumberId) && (
+                    {activeConfirmProvider === 'WhatsApp API' && (allowSendConfirmation || carrierActions.canSendCarrierTrackingNotification) && (
                       <div className="py-2 space-y-0.5 border-t border-slate-200 dark:border-white/5">
                         <div className="px-3 py-1.5">
                           <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400 uppercase tracking-widest block text-right">
                             💬 WhatsApp API
                           </span>
                         </div>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setShowOps(false);
-                            onSendWhatsAppAPI('confirm');
-                          }}
-                          className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
-                        >
-                          <div className="text-right flex-1">
-                            <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
-                              تأكيد الطلب تلقائياً
-                            </span>
-                            <span className="text-[10px] font-bold text-slate-400 block">
-                              إرسال رسالة التأكيد عبر الـ API
-                            </span>
-                          </div>
-                          <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                            <CheckCircle2 size={15} />
-                          </div>
-                        </button>
-                        <button
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            setShowOps(false);
-                            onSendWhatsAppAPI('shipping');
-                          }}
-                          className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
-                        >
-                          <div className="text-right flex-1">
-                            <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
-                              إرسال بيانات التتبع
-                            </span>
-                            <span className="text-[10px] font-bold text-slate-400 block">
-                              إرسال رابط التتبع للعميل آلياً
-                            </span>
-                          </div>
-                          <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                            <Truck size={15} />
-                          </div>
-                        </button>
+                        {allowSendConfirmation && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setShowOps(false);
+                              onSendWhatsAppAPI('confirm');
+                            }}
+                            className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                          >
+                            <div className="text-right flex-1">
+                              <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
+                                تأكيد الطلب تلقائياً
+                              </span>
+                              <span className="text-[10px] font-bold text-slate-400 block">
+                                إرسال رسالة التأكيد عبر الـ API
+                              </span>
+                            </div>
+                            <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                              <CheckCircle2 size={15} />
+                            </div>
+                          </button>
+                        )}
+                        {carrierActions.canSendCarrierTrackingNotification && (
+                          <button
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              setShowOps(false);
+                              onSendWhatsAppAPI('shipping');
+                            }}
+                            className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                          >
+                            <div className="text-right flex-1">
+                              <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
+                                إرسال بيانات التتبع
+                              </span>
+                              <span className="text-[10px] font-bold text-slate-400 block">
+                                إرسال رابط التتبع للعميل آلياً
+                              </span>
+                            </div>
+                            <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                              <Truck size={15} />
+                            </div>
+                          </button>
+                        )}
                       </div>
                     )}
 
                     {/* SECTION 3B: CONFIRM IT ORDER API */}
-                    {isConfirmItEnabled(settings) && (
+                    {isConfirmItEnabled(settings) && allowSendConfirmation && (
                       <div className="py-2 space-y-0.5 border-t border-slate-200 dark:border-white/5">
                         <div className="px-3 py-1.5 flex items-center justify-between">
                           {order.confirmItSync?.status === "sent" || order.confirmItSync?.status === "already_exists" ? (
@@ -10817,7 +11050,7 @@ const OrderRow = ({
                     )}
 
                     {/* SECTION: DYNAMIC SHIPPING CARRIER INTEGRATION */}
-                    {(() => {
+                    {(carrierActions.hasShipment || carrierActions.canDispatchToCarrier) && (() => {
                       const isTurbo = Boolean(
                         (order.shippingCompany && (
                           order.shippingCompany.toLowerCase().includes('turbo') ||
@@ -10834,12 +11067,6 @@ const OrderRow = ({
                       );
                       const activeCarrierName = isTurbo ? 'تربو (Turbo)' : isBosta ? 'بوسطة (Bosta)' : (order.shippingCompany || 'شركة الشحن');
                       const trackingNum = order.turboTrackingNumber || order.bostaTrackingNumber || order.waybillNumber;
-                      const hasShipment = Boolean(
-                        order.turboTrackingNumber ||
-                        order.bostaDeliveryId ||
-                        order.bostaTrackingNumber ||
-                        (order.waybillNumber && !order.waybillNumber.startsWith('http'))
-                      );
 
                       return (
                         <div className="py-2 space-y-0.5 border-t border-slate-200 dark:border-white/5">
@@ -10854,114 +11081,173 @@ const OrderRow = ({
                             </span>
                           </div>
 
-                          {!hasShipment ? (
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setShowOps(false);
-                                onSendToBosta?.();
-                              }}
-                              disabled={isBostaLoading}
-                              className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group disabled:opacity-50"
-                            >
-                              <div className="text-right flex-1">
-                                <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
-                                  {isBostaLoading ? `جاري الإرسال لـ ${activeCarrierName}...` : `إرسال إلى ${activeCarrierName} وتوليد البوليصة`}
-                                </span>
-                                <span className="text-[10px] font-bold text-slate-400 block">
-                                  إنشاء الشحنة رسمياً وجلب رقم البوليصة AWB
-                                </span>
-                              </div>
-                              <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                                <Truck size={15} className={isBostaLoading ? "animate-spin" : ""} />
-                              </div>
-                            </button>
-                          ) : (
-                            <>
+                          {!carrierActions.hasShipment ? (
+                            carrierActions.canDispatchToCarrier && (
                               <button
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setShowOps(false);
-                                  onPrintBostaAwb?.();
+                                  onSendToBosta?.();
                                 }}
-                                className="w-full text-right p-2.5 hover:bg-purple-50/80 dark:hover:bg-purple-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
-                              >
-                                <div className="text-right flex-1">
-                                  <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-purple-600 dark:group-hover:text-purple-400">
-                                    طباعة بوليصة {activeCarrierName} (PDF)
-                                  </span>
-                                  <span className="text-[10px] font-bold text-slate-400 block">
-                                    فتح وطباعة البوليصة الأصلية من {activeCarrierName}
-                                  </span>
-                                </div>
-                                <div className="w-8 h-8 rounded-xl bg-purple-50 dark:bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                                  <Printer size={15} />
-                                </div>
-                              </button>
-
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setShowOps(false);
-                                  onTrackBosta?.();
-                                }}
-                                className="w-full text-right p-2.5 hover:bg-indigo-50/80 dark:hover:bg-indigo-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
-                              >
-                                <div className="text-right flex-1">
-                                  <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-indigo-600 dark:group-hover:text-indigo-400">
-                                    تتبع الشحنة المباشر في {activeCarrierName}
-                                  </span>
-                                  <span className="text-[10px] font-bold text-slate-400 block">
-                                    استعلام لحظي عن مسار وحالة الطرد
-                                  </span>
-                                </div>
-                                <div className="w-8 h-8 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                                  <Search size={15} />
-                                </div>
-                              </button>
-
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setShowOps(false);
-                                  onSyncBosta?.();
-                                }}
-                                className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                                disabled={isBostaLoading}
+                                className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group disabled:opacity-50"
                               >
                                 <div className="text-right flex-1">
                                   <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
-                                    مزامنة الحالة اللحظية من {activeCarrierName}
+                                    {isBostaLoading ? `جاري الإرسال لـ ${activeCarrierName}...` : `إرسال إلى ${activeCarrierName} وتوليد البوليصة`}
                                   </span>
                                   <span className="text-[10px] font-bold text-slate-400 block">
-                                    تحديث حالة وتفاصيل الشحنة والعمولات فوراً
+                                    إنشاء الشحنة رسمياً وجلب رقم البوليصة AWB
                                   </span>
                                 </div>
                                 <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                                  <RefreshCcw size={15} />
+                                  <Truck size={15} className={isBostaLoading ? "animate-spin" : ""} />
                                 </div>
                               </button>
+                            )
+                          ) : (
+                            <>
+                              {carrierActions.canPrintShippingWaybill && (
+                                <div className="flex items-center gap-1 p-1.5 hover:bg-purple-50/50 dark:hover:bg-purple-500/10 rounded-xl transition-all">
+                                  <button
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setShowOps(false);
+                                      onPrintBostaAwb?.();
+                                    }}
+                                    className="flex-1 text-right p-1 rounded-lg flex items-center justify-end gap-2.5 group"
+                                  >
+                                    <div className="text-right flex-1">
+                                      <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-purple-600 dark:group-hover:text-purple-400">
+                                        طباعة بوليصة {activeCarrierName}
+                                      </span>
+                                      <span className="text-[10px] font-bold text-slate-400 block">
+                                        المقاس الافتراضي ({settings?.bostaConfig?.defaultAwbType || 'A4'})
+                                      </span>
+                                    </div>
+                                    <div className="w-8 h-8 rounded-xl bg-purple-50 dark:bg-purple-500/10 text-purple-600 dark:text-purple-400 flex items-center justify-center flex-shrink-0">
+                                      <Printer size={15} />
+                                    </div>
+                                  </button>
+                                  <div className="flex flex-col gap-1 shrink-0">
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setShowOps(false);
+                                        onPrintBostaAwb?.('A6');
+                                      }}
+                                      className="px-2 py-0.5 text-[10px] font-black rounded-md bg-teal-50 text-teal-700 hover:bg-teal-100 border border-teal-200 dark:bg-teal-950/40 dark:text-teal-300 dark:border-teal-800"
+                                      title="طباعة حرارية طولية A6"
+                                    >
+                                      A6
+                                    </button>
+                                    <button
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setShowOps(false);
+                                        onPrintBostaAwb?.('A4');
+                                      }}
+                                      className="px-2 py-0.5 text-[10px] font-black rounded-md bg-slate-100 text-slate-700 hover:bg-slate-200 border border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700"
+                                      title="طباعة عريض A4"
+                                    >
+                                      A4
+                                    </button>
+                                  </div>
+                                </div>
+                              )}
 
-                              <button
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setShowOps(false);
-                                  onCancelBostaDelivery?.();
-                                }}
-                                disabled={isBostaLoading}
-                                className="w-full text-right p-2.5 hover:bg-rose-50/80 dark:hover:bg-rose-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group disabled:opacity-50"
-                              >
-                                <div className="text-right flex-1">
-                                  <span className="text-xs font-black text-rose-600 dark:text-rose-400 block group-hover:text-rose-700 dark:group-hover:text-rose-300">
-                                    {isBostaLoading ? "جاري إلغاء الشحنة..." : `إلغاء الشحنة وحذف البوليصة من ${activeCarrierName}`}
-                                  </span>
-                                  <span className="text-[10px] font-bold text-rose-400 block">
-                                    إلغاء الطلب رسمياً من {activeCarrierName} ومسح بيانات البوليصة
-                                  </span>
-                                </div>
-                                <div className="w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
-                                  <Trash2 size={15} className={isBostaLoading ? "animate-spin" : ""} />
-                                </div>
-                              </button>
+                              {carrierActions.canTrackCarrierShipment && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowOps(false);
+                                    onTrackBosta?.();
+                                  }}
+                                  className="w-full text-right p-2.5 hover:bg-indigo-50/80 dark:hover:bg-indigo-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                                >
+                                  <div className="text-right flex-1">
+                                    <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-indigo-600 dark:group-hover:text-indigo-400">
+                                      تتبع الشحنة المباشر في {activeCarrierName}
+                                    </span>
+                                    <span className="text-[10px] font-bold text-slate-400 block">
+                                      استعلام لحظي عن مسار وحالة الطرد
+                                    </span>
+                                  </div>
+                                  <div className="w-8 h-8 rounded-xl bg-indigo-50 dark:bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                                    <Search size={15} />
+                                  </div>
+                                </button>
+                              )}
+
+                              {carrierActions.canSyncWithCarrier && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowOps(false);
+                                    onSyncBosta?.();
+                                  }}
+                                  className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                                >
+                                  <div className="text-right flex-1">
+                                    <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-emerald-600 dark:group-hover:text-emerald-400">
+                                      مزامنة الحالة اللحظية من {activeCarrierName}
+                                    </span>
+                                    <span className="text-[10px] font-bold text-slate-400 block">
+                                      تحديث حالة وتفاصيل الشحنة والعمولات فوراً
+                                    </span>
+                                  </div>
+                                  <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                                    <RefreshCcw size={15} />
+                                  </div>
+                                </button>
+                              )}
+
+                              {isBosta && !isTurbo && carrierActions.canEditCarrierShipment && onEditBostaWaybill && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowOps(false);
+                                    onEditBostaWaybill();
+                                  }}
+                                  className="w-full text-right p-2.5 hover:bg-amber-50/80 dark:hover:bg-amber-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                                >
+                                  <div className="text-right flex-1">
+                                    <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-amber-600 dark:group-hover:text-amber-400">
+                                      تعديل بيانات البوليصة الحية في بوسطة
+                                    </span>
+                                    <span className="text-[10px] font-bold text-slate-400 block">
+                                      تعديل مبلغ الـ COD أو العنوان أو الهاتف في بوسطة بدون إلغاء البوليصة
+                                    </span>
+                                  </div>
+                                  <div className="w-8 h-8 rounded-xl bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                                    <Edit3 size={15} />
+                                  </div>
+                                </button>
+                              )}
+
+                              {carrierActions.canCancelCarrierShipment && (
+                                <button
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setShowOps(false);
+                                    onCancelBostaDelivery?.();
+                                  }}
+                                  disabled={isBostaLoading}
+                                  className="w-full text-right p-2.5 hover:bg-rose-50/80 dark:hover:bg-rose-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group disabled:opacity-50"
+                                >
+                                  <div className="text-right flex-1">
+                                    <span className="text-xs font-black text-rose-600 dark:text-rose-400 block group-hover:text-rose-700 dark:group-hover:text-rose-300">
+                                      {isBostaLoading ? "جاري إلغاء الشحنة..." : `إلغاء الشحنة وحذف البوليصة من ${activeCarrierName}`}
+                                    </span>
+                                    <span className="text-[10px] font-bold text-rose-400 block">
+                                      إلغاء الطلب رسمياً من {activeCarrierName} ومسح بيانات البوليصة
+                                    </span>
+                                  </div>
+                                  <div className="w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                                    <Trash2 size={15} className={isBostaLoading ? "animate-spin" : ""} />
+                                  </div>
+                                </button>
+                              )}
                             </>
                           )}
                         </div>
@@ -10970,17 +11256,41 @@ const OrderRow = ({
 
                     {/* SECTION 3: MANAGEMENT & DELETION */}
                     <div className="pt-2 space-y-0.5">
-                      {isSheetReconciledOrder(order) ? (
+                      {onToggleArchive && (
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowOps(false);
+                            onToggleArchive();
+                          }}
+                          className="w-full text-right p-2.5 hover:bg-amber-50 dark:hover:bg-amber-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group"
+                        >
+                          <div className="text-right flex-1">
+                            <span className="text-xs font-black text-amber-700 dark:text-amber-400 block">
+                              {isOrderArchived(order) ? "استعادة الطلب من الأرشيف" : "أرشفة الطلب بنفس حالته"}
+                            </span>
+                            <span className="text-[10px] font-bold text-amber-600/80 dark:text-amber-400/70 block">
+                              {isOrderArchived(order)
+                                ? "إعادة الطلب للقائمة النشطة بنفس حالته الحالية"
+                                : "نقل للأرشيف مع الاحتفاظ بالحالة والحسابات كما هي"}
+                            </span>
+                          </div>
+                          <div className="w-8 h-8 rounded-xl bg-amber-50 dark:bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                            <Archive size={15} />
+                          </div>
+                        </button>
+                      )}
+                      {isSheetReconciledOrder(order) && isOrderArchived(order) ? (
                         <div
                           className="w-full text-right p-2.5 bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200/70 dark:border-amber-800/50 rounded-xl flex items-center justify-end gap-3 cursor-not-allowed"
-                          title="هذا الأوردر معتمد من شركة الشحن ومقفول ضد الحذف المباشر"
+                          title="هذا الأوردر معتمد من شركة الشحن ومقفول ضد الحذف النهائي"
                         >
                           <div className="text-right flex-1">
                             <span className="text-xs font-black text-amber-800 dark:text-amber-300 block">
                               معتمد من شركة الشحن
                             </span>
                             <span className="text-[10px] font-bold text-amber-700/80 dark:text-amber-400/80 block">
-                              السجل محمي ضد الحذف اليدوي
+                              السجل محمي ضد الحذف النهائي
                             </span>
                           </div>
                           <div className="w-8 h-8 rounded-xl bg-amber-100 dark:bg-amber-500/15 text-amber-700 dark:text-amber-400 flex items-center justify-center flex-shrink-0">
@@ -10998,10 +11308,12 @@ const OrderRow = ({
                         >
                           <div className="text-right flex-1">
                             <span className="text-xs font-black text-rose-600 dark:text-rose-400 block">
-                              حذف الطلب نهائياً
+                              {isOrderArchived(order) ? "حذف الطلب نهائياً من الأرشيف" : "حذف الطلب (نقل للأرشيف)"}
                             </span>
                             <span className="text-[10px] font-bold text-rose-400/80 block">
-                              مسح السجل وحركات المحفظة ورد المخزون
+                              {isOrderArchived(order)
+                                ? "مسح السجل نهائياً وعكس حركات المحفظة ورد المخزون"
+                                : "نقل الطلب إلى الأرشيف بنفس حالته مع إمكانية استعادته"}
                             </span>
                           </div>
                           <div className="w-8 h-8 rounded-xl bg-rose-50 dark:bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">

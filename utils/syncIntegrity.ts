@@ -289,16 +289,54 @@ export function reconcileDualOrderSources(
           collectionStatus: String(col.status || '')
         });
       }
-      const embTime = new Date(emb.updatedAt || emb.statusUpdatedAt || emb.confirmedAt || emb.date || 0).getTime();
-      const colTime = new Date(col.updatedAt || col.statusUpdatedAt || col.confirmedAt || col.date || 0).getTime();
+      const getOrderFreshnessTime = (o: any): number => {
+        const candidates = [
+          o?.updatedAt,
+          o?.statusUpdatedAt,
+          o?.confirmItSync?.remoteUpdatedAt,
+          o?.confirmItSync?.sentAt,
+          o?.confirmedAt,
+          o?.cancelledAt,
+          o?.date,
+        ];
+        let maxTs = 0;
+        for (const c of candidates) {
+          if (!c) continue;
+          const t = new Date(c).getTime();
+          if (Number.isFinite(t) && t > maxTs) maxTs = t;
+        }
+        return maxTs;
+      };
+
+      const pickFresherConfirmItSync = (localSync: any, cloudSync: any) => {
+        if (!localSync) return cloudSync;
+        if (!cloudSync) return localSync;
+        const localHasRemote = Boolean(localSync.remoteStatus && localSync.remoteStatus !== 'pending');
+        const cloudHasRemote = Boolean(cloudSync.remoteStatus && cloudSync.remoteStatus !== 'pending');
+        if (cloudHasRemote && !localHasRemote) return cloudSync;
+        if (localHasRemote && !cloudHasRemote) return localSync;
+        const localTs = new Date(localSync.remoteUpdatedAt || localSync.sentAt || 0).getTime() || 0;
+        const cloudTs = new Date(cloudSync.remoteUpdatedAt || cloudSync.sentAt || 0).getTime() || 0;
+        if (cloudTs >= localTs) return { ...localSync, ...cloudSync };
+        return { ...cloudSync, ...localSync };
+      };
+
+      const embTime = getOrderFreshnessTime(emb);
+      const colTime = getOrderFreshnessTime(col);
       const embVer = Number(emb.version || 0);
       const colVer = Number(col.version || 0);
 
-      if (embVer > colVer || (embVer === colVer && embTime >= colTime)) {
-        mergedMap.set(id, { ...col, ...emb, id });
-      } else {
-        mergedMap.set(id, { ...emb, ...col, id });
+      // Prefer cloud when version & timestamp are tied so server-side updates (e.g. Confirm It sync) are never overwritten by stale local cache.
+      const baseMerged =
+        embVer > colVer || (embVer === colVer && embTime > colTime)
+          ? { ...col, ...emb, id }
+          : { ...emb, ...col, id };
+
+      const mergedConfirmItSync = pickFresherConfirmItSync(emb.confirmItSync, col.confirmItSync);
+      if (mergedConfirmItSync) {
+        baseMerged.confirmItSync = mergedConfirmItSync;
       }
+      mergedMap.set(id, baseMerged);
     }
   }
 

@@ -101,3 +101,88 @@ export function appendShippingTimeline(current: any, update: ShippingStatusUpdat
 export function statusRank(status?: string): number {
   return STATUS_RANK[status || ''] || 0;
 }
+
+export function deriveDeliveryAttemptsCount(params: {
+  explicitCount?: unknown;
+  timeline?: any[];
+  status?: string;
+  stateCode?: number | string | null;
+  stateValue?: unknown;
+  previousCount?: number;
+}): number {
+  const prev = Math.max(0, Math.floor(Number(params.previousCount) || 0));
+  const rawExplicit = params.explicitCount;
+  if (rawExplicit !== undefined && rawExplicit !== null && rawExplicit !== '' && Number.isFinite(Number(rawExplicit))) {
+    const num = Math.max(0, Math.floor(Number(rawExplicit)));
+    return Math.max(prev, num);
+  }
+
+  let rounds = 0;
+  let openRoundActive = false;
+
+  const events = Array.isArray(params.timeline) ? params.timeline : [];
+  for (const ev of events) {
+    if (!ev || typeof ev !== 'object') continue;
+    const isCompleted =
+      typeof ev.done === 'boolean'
+        ? ev.done
+        : typeof ev.completed === 'boolean'
+        ? ev.completed
+        : Boolean(ev.date || ev.timestamp || ev.eventAt || ev.receivedAt || ev.externalStatus);
+    if (!isCompleted) continue;
+
+    const code = Number(ev.externalCode ?? ev.code ?? ev.state?.code ?? ev.statusCode);
+    const label = normalize(
+      ev.externalStatus ?? ev.value ?? ev.state?.value ?? (typeof ev.state === 'string' ? ev.state : '') ?? ev.status ?? ''
+    );
+    const isOutForDelivery =
+      [40, 41].includes(code) ||
+      (code === 6 && String(ev.carrier || '').toLowerCase().includes('turbo')) ||
+      label.includes('out for delivery') ||
+      label.includes('heading to customer') ||
+      label.includes('جاري التوصيل') ||
+      label.includes('خرج للتسليم') ||
+      label.includes('مع المندوب');
+
+    const isAttemptOutcome =
+      [42, 45, 48].includes(code) ||
+      ([3, 10].includes(code) && String(ev.carrier || '').toLowerCase().includes('turbo')) ||
+      label.includes('postpon') ||
+      label.includes('action required') ||
+      label.includes('delay') ||
+      label.includes('fail') ||
+      label.includes('resched') ||
+      (label.includes('deliver') && !label.includes('out for'));
+
+    if (isOutForDelivery) {
+      rounds += 1;
+      openRoundActive = true;
+    } else if (isAttemptOutcome) {
+      if (!openRoundActive) {
+        rounds += 1;
+      }
+      openRoundActive = false;
+    }
+  }
+
+  const currentCode = Number(params.stateCode);
+  const currentVal = normalize(params.stateValue);
+  const currentIsAttempt =
+    [40, 41, 45, 48].includes(currentCode) ||
+    currentVal.includes('out for delivery') ||
+    currentVal.includes('heading to customer') ||
+    currentVal.includes('action required') ||
+    currentVal.includes('postpon') ||
+    (currentVal.includes('deliver') && !currentVal.includes('out for'));
+
+  if (currentIsAttempt && rounds === 0) {
+    rounds = 1;
+  }
+
+  const finalStatus = String(params.status || '');
+  if (['تم_توصيلها', 'تم_التحصيل', 'تم_الاستبدال', 'فشل_التوصيل'].includes(finalStatus) && rounds === 0) {
+    rounds = 1;
+  }
+
+  return Math.max(prev, rounds);
+}

@@ -1,10 +1,20 @@
 import React, { useState, useMemo, useEffect } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Order, Settings, User, CustomerProfile, Store, OrderStatus, AdvancePaymentHistoryLog } from '../types';
+import { Order, Settings, User, CustomerProfile, Store, OrderStatus, AdvancePaymentHistoryLog, Wallet } from '../types';
 import { OrderForm } from './OrderForm';
 import GlobalLoader from './GlobalLoader';
 import { syncMaintenanceStatus } from '../src/utils/maintenanceSync';
-import { calculateInsuranceFee, getStandardShippingFee, calculateCodFee } from '../utils/financials';
+import {
+    calculateBostaVat,
+    calculateCodFee,
+    calculateInsuranceFee,
+    getEffectiveInspectionFee,
+    getEffectiveInsuranceRate,
+    getOrderCollectionAmount,
+    isSheetReconciledOrder,
+    reconcileOrderWalletState
+} from '../utils/financials';
+import { deleteStoreItems } from '../services/databaseService';
 import { triggerCelebration } from '../utils/celebration';
 import { deductOrderStock, restoreOrderStock } from '../utils/inventoryManager';
 import { triggerWebhooks } from '../utils/webhook';
@@ -22,6 +32,8 @@ interface EditOrderPageProps {
     setOrders: React.Dispatch<React.SetStateAction<Order[]>>;
     settings: Settings;
     setSettings: React.Dispatch<React.SetStateAction<Settings>>;
+    wallet?: Wallet;
+    setWallet?: React.Dispatch<React.SetStateAction<Wallet>>;
     customers: CustomerProfile[];
     setCustomers: React.Dispatch<React.SetStateAction<CustomerProfile[]>>;
     activeStore?: Store;
@@ -37,6 +49,8 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
     setOrders, 
     settings, 
     setSettings,
+    wallet,
+    setWallet,
     customers, 
     setCustomers,
     activeStore, 
@@ -116,6 +130,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             }
 
             const originalOrder = orders.find(o => o.id === id) || editingOrder;
+            const isLockedSheetOrder = isSheetReconciledOrder(originalOrder);
 
             const isExchangeCustom = editingOrder.shipmentType === 'exchange' && editingOrder.useProductsForShipment === false;
             const isReturn = editingOrder.shipmentType === 'return';
@@ -189,31 +204,22 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             const totalWeight = items.reduce((sum, item) => sum + (item.weight || 0) * (item.quantity || 1), 0);
             const productNames = items.map(item => item.name).join(', ');
 
-            const compFees = settings?.companySpecificFees?.[editingOrder.shippingCompany];
-            const inspectionFee = (editingOrder.includeInspectionFee !== false && editingOrder.allowOpenShipment !== false) ? (compFees?.useCustomFees ? compFees.inspectionFee : settings.inspectionFee) : 0;
-            const insuranceRate = editingOrder.isInsured ? (compFees?.useCustomFees ? compFees.insuranceFeePercent : settings.insuranceFeePercent) : 0;
+            const allowInspection = editingOrder.includeInspectionFee !== false && editingOrder.allowOpenShipment !== false;
+            const inspectionFee = allowInspection ? getEffectiveInspectionFee(editingOrder as Order, settings) : 0;
+            const insuranceRate = editingOrder.isInsured ? getEffectiveInsuranceRate(editingOrder as Order, settings) : 0;
             const insuranceFee = calculateInsuranceFee(editingOrder as Order, insuranceRate, settings);
-            const safeAdvance = Number((editingOrder as any).advancePayment) || 0;
-            
-            const useCustom = compFees?.useCustomFees ?? false;
-            const isCompanyBosta = editingOrder.shippingCompany ? (editingOrder.shippingCompany.toLowerCase().includes('bosta') || editingOrder.shippingCompany.includes('بوسطة') || editingOrder.shippingCompany.includes('بوسطه')) : false;
-            const defaultVatRate = isCompanyBosta ? 0.14 : 0;
-            const vatRate = useCustom ? (compFees?.shippingVatRate ?? defaultVatRate) : (settings.shippingVatRate ?? defaultVatRate);
-            const vatBasis = useCustom ? (compFees?.vatBasis || 'shipping_only') : (settings?.vatBasis || 'shipping_only');
-            const hasVat = useCustom ? (compFees?.enableVat !== false) : true;
-            const insuranceValueForVat = (vatBasis === 'shipping_and_insurance' || vatBasis === 'shipping_insurance_and_cod') ? insuranceFee : 0;
-            const codValueForVat = vatBasis === 'shipping_insurance_and_cod' ? calculateCodFee(editingOrder as Order, settings) : 0;
-            const useStandard = editingOrder.vatOnStandardShipping === true;
-            const standardShippingFee = useStandard ? getStandardShippingFee(editingOrder as Order, settings) : (editingOrder.shippingFee || 0);
-            const taxableBase = standardShippingFee + inspectionFee + insuranceValueForVat + codValueForVat;
-            const vatValue = hasVat ? (Math.round(taxableBase * vatRate * 100) / 100) : 0;
-            
-            const isMaintenanceOrder = editingOrder.orderType === 'maintenance';
-            const basePrice = isMaintenanceOrder ? (Number((editingOrder as any).maintenanceCost) || 0) : (totalProductPrice - (editingOrder.discount || 0));
-            const baseTotal = basePrice + editingOrder.shippingFee - safeAdvance + inspectionFee + insuranceFee + vatValue;
-            const finalCollectedTotal = editingOrder.totalAmountOverride !== undefined && editingOrder.totalAmountOverride !== null
-                ? Math.max(0, Math.round(Number(editingOrder.totalAmountOverride)))
-                : baseTotal;
+            const vatValue = calculateBostaVat(editingOrder as Order, insuranceFee, settings);
+            const orderDraftForCod: Order = {
+                ...(editingOrder as Order),
+                inspectionFee,
+                items,
+                productPrice: totalProductPrice,
+                productCost: totalProductCost,
+                weight: totalWeight,
+                productName: productNames,
+            };
+            const codFee = calculateCodFee(orderDraftForCod, settings);
+            const finalCollectedTotal = getOrderCollectionAmount(orderDraftForCod, settings, 'cod');
 
             const orderIdVal = editingOrder.id;
 
@@ -231,19 +237,65 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             };
 
             let updatedOrder: Order = {
-                ...editingOrder,
+                ...orderDraftForCod,
                 insuranceFee,
-                codFee: calculateCodFee(editingOrder as Order, settings),
+                codFee,
                 vatValue,
                 inspectionFee,
-                items,
-                productPrice: totalProductPrice,
-                productCost: totalProductCost,
-                weight: totalWeight,
-                productName: productNames,
                 updatedAt: new Date().toISOString(),
                 totalPrice: Math.round(finalCollectedTotal),
             };
+
+            if (isLockedSheetOrder) {
+                const lockedSheetExtras: Record<string, any> = {};
+                if ((originalOrder as any).bostaSheetActualFee !== undefined) {
+                    lockedSheetExtras.bostaSheetActualFee = (originalOrder as any).bostaSheetActualFee;
+                }
+                if ((originalOrder as any).bostaSheetCollectedAmount !== undefined) {
+                    lockedSheetExtras.bostaSheetCollectedAmount = (originalOrder as any).bostaSheetCollectedAmount;
+                }
+                updatedOrder = {
+                    ...updatedOrder,
+                    ...lockedSheetExtras,
+                    status: originalOrder.status,
+                    paymentStatus: originalOrder.paymentStatus,
+                    paymentMethod: originalOrder.paymentMethod,
+                    platform: originalOrder.platform,
+                    totalPrice: originalOrder.totalPrice,
+                    totalAmountOverride: originalOrder.totalAmountOverride,
+                    totalAmountOverrideReason: originalOrder.totalAmountOverrideReason,
+                    shippingFee: originalOrder.shippingFee,
+                    isManualShippingOverride: originalOrder.isManualShippingOverride,
+                    codFee: originalOrder.codFee,
+                    vatValue: originalOrder.vatValue,
+                    insuranceFee: originalOrder.insuranceFee,
+                    isInsured: originalOrder.isInsured,
+                    inspectionFee: originalOrder.inspectionFee,
+                    includeInspectionFee: originalOrder.includeInspectionFee,
+                    allowOpenShipment: originalOrder.allowOpenShipment,
+                    discount: originalOrder.discount,
+                    discountAffectsInsurance: originalOrder.discountAffectsInsurance,
+                    advancePayment: originalOrder.advancePayment,
+                    advancePaymentPartnerId: originalOrder.advancePaymentPartnerId,
+                    advancePaymentTreasuryId: originalOrder.advancePaymentTreasuryId,
+                    advancePaymentEmployeeId: (originalOrder as any).advancePaymentEmployeeId,
+                    advancePaymentRecipientPhone: originalOrder.advancePaymentRecipientPhone,
+                    advancePaymentSenderDetails: originalOrder.advancePaymentSenderDetails,
+                    advancePaymentHistory: originalOrder.advancePaymentHistory,
+                    collectionProcessed: originalOrder.collectionProcessed,
+                    codPayoutBatchId: originalOrder.codPayoutBatchId,
+                    codPayoutSheetRef: originalOrder.codPayoutSheetRef,
+                    codPayoutSettledAt: originalOrder.codPayoutSettledAt,
+                    codPayoutNetReceived: originalOrder.codPayoutNetReceived,
+                    shippingBillingMode: originalOrder.shippingBillingMode,
+                    payWithBostaPoints: originalOrder.payWithBostaPoints,
+                    shippingPointsDeducted: originalOrder.shippingPointsDeducted,
+                    shippingPointsDeductedAt: originalOrder.shippingPointsDeductedAt,
+                    shippingPointsRefundedAt: originalOrder.shippingPointsRefundedAt,
+                    shippingAndInsuranceDeducted: originalOrder.shippingAndInsuranceDeducted,
+                    inspectionFeeDeducted: originalOrder.inspectionFeeDeducted,
+                };
+            }
 
             // Pre-dispatch Shipping Points Wallet billing adjustment
             let updatedCommerceState = settings.commerceState;
@@ -350,7 +402,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             const isAmountChanged = oldAdvance !== newAdvance;
             const isRecipientChanged = oldPartnerId !== newPartnerId || oldTreasuryId !== newTreasuryId || oldEmployeeId !== newEmployeeId;
 
-            if (isAmountChanged || isRecipientChanged) {
+            if (!isLockedSheetOrder && (isAmountChanged || isRecipientChanged)) {
                 let rType: 'partner' | 'treasury' | 'employee' | undefined;
                 let rId: string | undefined;
                 if (newPartnerId) { rType = 'partner'; rId = newPartnerId; }
@@ -386,6 +438,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             let updatedHandovers = [...(settings.cashHandovers || [])];
 
             // 1. Revert Old Custodian Balances
+            if (!isLockedSheetOrder) {
             if (oldAdvance > 0) {
                 if (oldPartnerId) {
                     updatedPartners = updatedPartners.map(p => 
@@ -536,6 +589,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
                     } as any);
                 }
             }
+            }
 
             // Apply to settings
             setSettings(prev => ({
@@ -571,23 +625,55 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             }
 
             // Handle inventory adjustment on status change (cancelled/returned)
-            const oldStatus = String(editingOrder?.status || '');
+            const oldStatus = String(originalOrder?.status || editingOrder?.status || '');
             const newStatus = String(updatedOrder.status || '');
             const isOldCancelled = oldStatus.includes('ملغي') || oldStatus.includes('مرتجع') || oldStatus.includes('Canceled') || oldStatus.includes('Returned');
             const isNewCancelled = newStatus.includes('ملغي') || newStatus.includes('مرتجع') || newStatus.includes('Canceled') || newStatus.includes('Returned');
 
-            if (!isOldCancelled && isNewCancelled) {
+            if (!isLockedSheetOrder && !isOldCancelled && isNewCancelled) {
                 // Restore stock back to warehouse
                 setSettings(prev => ({
                     ...prev,
                     products: restoreOrderStock(updatedOrder, prev.products || [], prev.defaultWarehouseId)
                 }));
-            } else if (isOldCancelled && !isNewCancelled) {
+            } else if (!isLockedSheetOrder && isOldCancelled && !isNewCancelled) {
                 // Deduct stock again from warehouse
                 setSettings(prev => ({
                     ...prev,
                     products: deductOrderStock(updatedOrder, prev.products || [], prev.defaultWarehouseId)
                 }));
+            }
+
+            // Reconcile Wallet transactions if this order was already dispatched or collected
+            const effectiveSettingsForWallet = updatedCommerceState
+                ? { ...settings, commerceState: updatedCommerceState }
+                : settings;
+            const shouldReconcileWallet = Boolean(
+                originalOrder.shippingAndInsuranceDeducted ||
+                originalOrder.collectionProcessed ||
+                updatedOrder.shippingAndInsuranceDeducted ||
+                updatedOrder.collectionProcessed ||
+                !['في_انتظار_المكالمة', 'جاري_المراجعة', 'قيد_التنفيذ', 'مؤجل', 'مجدول', 'مؤكد', 'ملغي'].includes(String(updatedOrder.status || ''))
+            );
+            let updatedWalletForSync = wallet;
+            if (shouldReconcileWallet && setWallet) {
+                const previewRec = wallet
+                    ? reconcileOrderWalletState(wallet, updatedOrder, effectiveSettingsForWallet)
+                    : { wallet, changed: false, removedIds: [] as string[] };
+                if (previewRec.changed && previewRec.wallet) {
+                    updatedWalletForSync = previewRec.wallet;
+                }
+                setWallet(prev => {
+                    const rec = reconcileOrderWalletState(prev, updatedOrder, effectiveSettingsForWallet);
+                    if (rec.changed && activeStore?.id && rec.removedIds.length > 0) {
+                        const sid = activeStore.id;
+                        const delIds = [...rec.removedIds];
+                        queueMicrotask(() => {
+                            void deleteStoreItems(sid, 'transactions', delIds);
+                        });
+                    }
+                    return rec.changed ? rec.wallet : prev;
+                });
             }
 
             setOrders(prev => prev.map(o => o.id === orderIdVal ? updatedOrder : o));
@@ -599,6 +685,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
                 const updatedStoreData = {
                     ...storeData,
                     orders: (storeData.orders || []).map(o => o.id === orderIdVal ? updatedOrder : o),
+                    ...(updatedWalletForSync ? { wallet: updatedWalletForSync } : {}),
                     settings: {
                         ...(storeData.settings || settings),
                         ...(updatedCommerceState ? { commerceState: updatedCommerceState } : {}),
@@ -659,6 +746,7 @@ const EditOrderPage: React.FC<EditOrderPageProps> = ({
             onCancel={() => navigate(activeStore ? `/store/${activeStore.id}/orders` : '/orders')}
             treasury={treasury}
             allStoresData={allStoresData}
+            isSheetLocked={isSheetReconciledOrder(editingOrder)}
         />
     );
 };

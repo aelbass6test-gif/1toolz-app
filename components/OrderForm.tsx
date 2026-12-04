@@ -86,7 +86,8 @@ import {
   InsurancePackage
 } from "../types";
 import { EGYPT_GOVERNORATES, DEFAULT_INSURANCE_PACKAGES } from "../constants";
-import { bostaService, DEFAULT_BOSTA_BUSINESS_LOCATIONS } from "../utils/bostaService";
+import { bostaService, DEFAULT_BOSTA_BUSINESS_LOCATIONS, resolveBostaLocationIdForBrand, resolveBostaBrandMatch } from "../utils/bostaService";
+import { resolveConfiguredDefaultBrandName } from "../utils/bostaAwbBrandStamper";
 import { motion, AnimatePresence } from "framer-motion";
 import { CustomerSelectModal } from "./CustomerSelectModal";
 import { CustomerDeliveryRateBadge } from "./CustomerDeliveryRateBadge";
@@ -102,6 +103,7 @@ import {
   calculateInsuranceFee,
   getStandardShippingFee,
   calculateBostaVat,
+  isSheetReconciledOrder,
 } from "../utils/financials";
 import {
   findBostaOutOfCoverageMatches,
@@ -443,6 +445,7 @@ interface OrderFormProps {
   onCancel: () => void;
   treasury?: any;
   allStoresData?: Record<string, any>;
+  isSheetLocked?: boolean;
 }
 
 export const OrderForm: React.FC<OrderFormProps> = ({
@@ -457,6 +460,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   onCancel,
   treasury,
   allStoresData,
+  isSheetLocked = false,
 }) => {
   const navigate = useNavigate();
   const { storeId } = useParams<{ storeId?: string }>();
@@ -469,6 +473,8 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       </div>
     );
   }
+
+  const effectiveSheetLocked = Boolean(isSheetLocked || (isEditing && isSheetReconciledOrder(orderData as any)));
 
   const getArray = (val: any): any[] => {
     if (Array.isArray(val)) return val;
@@ -865,12 +871,22 @@ export const OrderForm: React.FC<OrderFormProps> = ({
     return DEFAULT_BOSTA_BUSINESS_LOCATIONS;
   }, [settings?.bostaConfig?.businessLocations]);
 
+  const availableBostaBrands = useMemo(() => {
+    const raw = settings?.bostaConfig?.bostaBrands;
+    return Array.isArray(raw) ? raw.filter((b: any) => b && !b.isArchived) : [];
+  }, [settings?.bostaConfig?.bostaBrands]);
+
   // List of all store brands available for selection
   const storeBrandOptions = useMemo(() => {
     const brandsSet = new Set<string>();
 
+    // Official synced Bosta Brands (مدير المتاجر)
+    availableBostaBrands.forEach((b: any) => {
+      if (b?.brandName) brandsSet.add(String(b.brandName).trim());
+    });
+
     // Standard store brands from workspace
-    ["عبده ميديا برايم", "إبداع اكس باور", "العربي للعدد اليدوية", "اكس باور", "دكتور الصنعة"].forEach(b => brandsSet.add(b));
+    ["عبده ميديا برايم", "إبداع اكس باور", "العربي للعدد اليدوية", "اكس باور", "دكتور الصنعة للعدد", "دكتور الصنعة"].forEach(b => brandsSet.add(b));
 
     if (settings?.storeName) brandsSet.add(settings.storeName);
 
@@ -881,14 +897,67 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       });
     }
 
+    (settings?.suppliers || []).forEach((s: any) => {
+      if (s?.name) brandsSet.add(s.name);
+    });
+    (settings?.partners || []).forEach((p: any) => {
+      if (p?.name) brandsSet.add(p.name);
+    });
+
     availableBostaLocations.forEach((loc: any) => {
       if (loc.locationName) brandsSet.add(loc.locationName);
     });
 
     if (orderData?.merchantBrandName) brandsSet.add(orderData.merchantBrandName);
+    if (orderData?.subSenderName) brandsSet.add(orderData.subSenderName);
+    if (orderData?.merchantName) brandsSet.add(orderData.merchantName);
 
     return Array.from(brandsSet).filter(Boolean);
-  }, [settings, allStoresData, orderData?.merchantBrandName, availableBostaLocations]);
+  }, [settings, allStoresData, orderData?.merchantBrandName, orderData?.subSenderName, orderData?.merchantName, availableBostaLocations, availableBostaBrands]);
+
+  const defaultOrderBrandName = useMemo(() => {
+    const activeStoreName =
+      settings?.storeName ||
+      (storeId && allStoresData?.[storeId]?.name) ||
+      (storeId && allStoresData?.[storeId]?.settings?.storeName) ||
+      "";
+    return resolveConfiguredDefaultBrandName(
+      settings?.bostaConfig,
+      availableBostaBrands,
+      activeStoreName
+    );
+  }, [settings?.bostaConfig, settings?.storeName, availableBostaBrands, storeId, allStoresData]);
+
+  const hasAutoAppliedDefaultBrandRef = useRef(false);
+  useEffect(() => {
+    if (isEditing || hasAutoAppliedDefaultBrandRef.current || !defaultOrderBrandName) return;
+    if (orderData.merchantBrandName || orderData.subSenderName || orderData.bostaBrandId || orderData.merchantId) {
+      hasAutoAppliedDefaultBrandRef.current = true;
+      return;
+    }
+    const matchedBrand = resolveBostaBrandMatch(
+      defaultOrderBrandName,
+      availableBostaBrands,
+      settings?.bostaConfig?.defaultBrandId
+    );
+    const matchedLocId =
+      matchedBrand?.returnLocationId ||
+      resolveBostaLocationIdForBrand(defaultOrderBrandName, availableBostaLocations);
+    hasAutoAppliedDefaultBrandRef.current = true;
+    setOrderData((prev: any) => {
+      if (prev.merchantBrandName || prev.subSenderName || prev.merchantId) return prev;
+      return {
+        ...prev,
+        merchantBrandName: defaultOrderBrandName,
+        subSenderName: defaultOrderBrandName,
+        ...(matchedBrand?._id ? { bostaBrandId: matchedBrand._id } : {}),
+        ...(matchedLocId ? {
+          bostaBusinessLocationId: prev.bostaBusinessLocationId || matchedLocId,
+          bostaReturnLocationId: prev.bostaReturnLocationId || matchedLocId
+        } : {})
+      };
+    });
+  }, [isEditing, defaultOrderBrandName, availableBostaBrands, availableBostaLocations, settings?.bostaConfig?.defaultBrandId, orderData.merchantBrandName, orderData.subSenderName, orderData.bostaBrandId, orderData.merchantId, setOrderData]);
 
   const handleFieldChange = (field: keyof NewOrderState | string, value: any) => {
     setOrderData((prev: any) => ({ ...prev, [field]: value }));
@@ -1182,6 +1251,10 @@ export const OrderForm: React.FC<OrderFormProps> = ({
         };
         newItems = newItems.filter((_, i) => i !== index);
       } else {
+        const allProductImgs = Array.from(new Set([product.thumbnail, ...(product.images || [])].filter(Boolean))) as string[];
+        const defaultShippingImgs = Array.isArray(product.shippingImages) && product.shippingImages.length > 0
+          ? product.shippingImages.filter(u => allProductImgs.includes(u))
+          : (product.thumbnail ? [product.thumbnail] : allProductImgs.slice(0, 1));
         newItems[index] = {
           ...newItems[index],
           productId: value,
@@ -1189,7 +1262,9 @@ export const OrderForm: React.FC<OrderFormProps> = ({
           price: product.price,
           cost: getLatestProductCost(value, settings),
           weight: product.weight || 0,
-          thumbnail: product.thumbnail || "",
+          thumbnail: defaultShippingImgs[0] || product.thumbnail || allProductImgs[0] || "",
+          images: allProductImgs,
+          shippingImages: defaultShippingImgs,
           ...getProductOwnership(product),
           variantId: undefined,
           variantDescription: undefined,
@@ -1240,6 +1315,16 @@ export const OrderForm: React.FC<OrderFormProps> = ({
         handleFieldChange("merchantName", matchedMerchant.name);
         if (!orderData.merchantBrandName) {
           handleFieldChange("merchantBrandName", matchedMerchant.name);
+          handleFieldChange("subSenderName", matchedMerchant.name);
+        }
+        const matchedBrand = resolveBostaBrandMatch(matchedMerchant.name, availableBostaBrands);
+        const matchedLocId = matchedBrand?.returnLocationId || resolveBostaLocationIdForBrand(matchedMerchant.name, availableBostaLocations);
+        if (matchedBrand?._id) {
+          handleFieldChange("bostaBrandId", matchedBrand._id);
+        }
+        if (matchedLocId) {
+          handleFieldChange("bostaBusinessLocationId", matchedLocId);
+          handleFieldChange("bostaReturnLocationId", matchedBrand?.returnLocationId || matchedLocId);
         }
         const activeMgr = (matchedMerchant as any).managerPlan;
         const hasActivePlan = activeMgr && activeMgr.planId && activeMgr.planId !== 'none' && activeMgr.status === 'active';
@@ -1283,6 +1368,12 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       };
       handleFieldChange("items", updated);
     } else {
+      const allProductImgs = Array.from(new Set([variant?.image, product.thumbnail, ...(product.images || [])].filter(Boolean))) as string[];
+      const defaultShippingImgs = variant?.image
+        ? [variant.image]
+        : (Array.isArray(product.shippingImages) && product.shippingImages.length > 0
+            ? product.shippingImages.filter(u => allProductImgs.includes(u))
+            : (product.thumbnail ? [product.thumbnail] : allProductImgs.slice(0, 1)));
       const newItem: OrderItem = {
         productId: product.id,
         name: product.name,
@@ -1290,7 +1381,9 @@ export const OrderForm: React.FC<OrderFormProps> = ({
         price: variant ? variant.price : product.price,
         cost: variant ? (variant.costPrice || 0) : getLatestProductCost(product.id, settings),
         weight: variant ? (variant.weight || 0) : (product.weight || 0),
-        thumbnail: product.thumbnail || "",
+        thumbnail: defaultShippingImgs[0] || product.thumbnail || allProductImgs[0] || "",
+        images: allProductImgs,
+        shippingImages: defaultShippingImgs,
         discountValue: 0,
         discountType: "amount",
         variantId: variant ? variant.id : undefined,
@@ -1320,6 +1413,12 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       };
       handleFieldChange("items", updated);
     } else {
+      const allProductImgs = Array.from(new Set([variant?.image, product.thumbnail, ...(product.images || [])].filter(Boolean))) as string[];
+      const defaultShippingImgs = variant?.image
+        ? [variant.image]
+        : (Array.isArray(product.shippingImages) && product.shippingImages.length > 0
+            ? product.shippingImages.filter(u => allProductImgs.includes(u))
+            : (product.thumbnail ? [product.thumbnail] : allProductImgs.slice(0, 1)));
       const newItem: OrderItem = {
         productId: product.id,
         name: product.name,
@@ -1327,7 +1426,9 @@ export const OrderForm: React.FC<OrderFormProps> = ({
         price: variant ? variant.price : product.price,
         cost: variant ? (variant.costPrice || 0) : getLatestProductCost(product.id, settings),
         weight: variant ? (variant.weight || 0) : (product.weight || 0),
-        thumbnail: product.thumbnail || product.images?.[0] || "",
+        thumbnail: defaultShippingImgs[0] || product.thumbnail || product.images?.[0] || "",
+        images: allProductImgs,
+        shippingImages: defaultShippingImgs,
         discountValue: 0,
         discountType: "amount",
         variantId: variant ? variant.id : undefined,
@@ -1609,7 +1710,9 @@ export const OrderForm: React.FC<OrderFormProps> = ({
     }
     const basePrice = isMaintenance
       ? Number(orderData.maintenanceCost) || 0
-      : subtotal - itemDiscounts;
+      : orderData.shipmentType === "cash_collection"
+        ? Number(orderData.cashCollectionAmount ?? orderData.customShipmentPrice ?? 0)
+        : subtotal - itemDiscounts;
     const shipping = Number(orderData.shippingFee) || 0;
     const inspection =
       orderData.includeInspectionFee !== false &&
@@ -1617,8 +1720,6 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       orderData.inspectionFeePaidByCustomer !== false
         ? inspectionFee
         : 0;
-    const insurance = insuranceFee;
-    const vat = activeVatAmount;
     const compFees = settings.companySpecificFees?.[orderData.shippingCompany!];
     const useCustom = compFees?.useCustomFees ?? false;
     const defaultFlexFee = useCustom
@@ -1637,7 +1738,6 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       basePrice +
       shipping +
       inspection +
-      vat +
       flexShip -
       discount -
       advance -
@@ -1650,6 +1750,8 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   }, [
     orderData.totalAmountOverride,
     orderData.shipmentType,
+    orderData.cashCollectionAmount,
+    orderData.customShipmentPrice,
     orderData.deferPaymentToReturn,
     orderData.maintenanceCost,
     isMaintenance,
@@ -1657,12 +1759,13 @@ export const OrderForm: React.FC<OrderFormProps> = ({
     itemDiscounts,
     orderData.shippingFee,
     orderData.includeInspectionFee,
+    orderData.allowOpenShipment,
+    orderData.inspectionFeePaidByCustomer,
     inspectionFee,
-    insuranceFee,
-    activeVatAmount,
     isFlexShipSupported,
     orderData.enableFlexShip,
     orderData.flexShipFee,
+    orderData.flexShipFeePaidByCustomer,
     orderData.discount,
     orderData.advancePayment,
     creditAmount,
@@ -2376,7 +2479,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                 </span>
               ) : (
                 <span className="text-[10px] font-bold px-3 py-1 bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-full">
-                  غير محدد
+                  {defaultOrderBrandName ? `تلقائي: ${defaultOrderBrandName}` : "غير محدد"}
                 </span>
               )}
             </div>
@@ -2388,18 +2491,15 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                   value={orderData.merchantBrandName || ""}
                   onChange={(e) => {
                     const val = e.target.value;
-                    let bostaLocId = orderData.bostaBusinessLocationId;
-                    const matchedLoc = availableBostaLocations.find(
-                      (loc: any) => loc.locationName === val || loc.name === val
-                    );
-                    if (matchedLoc) {
-                      bostaLocId = matchedLoc.id || matchedLoc._id;
-                    }
+                    const matchedBrand = resolveBostaBrandMatch(val, availableBostaBrands);
+                    const matchedLocId = matchedBrand?.returnLocationId || resolveBostaLocationIdForBrand(val, availableBostaLocations);
                     setOrderData((prev: any) => ({
                       ...prev,
                       merchantBrandName: val,
                       subSenderName: val,
-                      bostaBusinessLocationId: bostaLocId
+                      bostaBrandId: matchedBrand?._id || undefined,
+                      bostaBusinessLocationId: matchedLocId || prev.bostaBusinessLocationId,
+                      bostaReturnLocationId: matchedBrand?.returnLocationId || matchedLocId || prev.bostaReturnLocationId
                     }));
                   }}
                   className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none cursor-pointer transition-all"
@@ -2419,11 +2519,40 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                   type="text"
                   placeholder="اسم المتجر في البوليصة"
                   value={orderData.subSenderName || orderData.merchantBrandName || ""}
-                  onChange={(e) => handleFieldChange("subSenderName", e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    const matchedBrand = resolveBostaBrandMatch(val, availableBostaBrands);
+                    const matchedLocId = matchedBrand?.returnLocationId;
+                    setOrderData((prev: any) => ({
+                      ...prev,
+                      subSenderName: val,
+                      bostaBrandId: matchedBrand?._id || prev.bostaBrandId,
+                      ...(matchedLocId ? { bostaBusinessLocationId: matchedLocId, bostaReturnLocationId: matchedLocId } : {})
+                    }));
+                  }}
                   className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all"
                 />
               </div>
             </div>
+            {(() => {
+              const activeBrandName = orderData.subSenderName || orderData.merchantBrandName;
+              const activeBrand = resolveBostaBrandMatch(activeBrandName, availableBostaBrands, orderData.bostaBrandId);
+              if (!activeBrand) return null;
+              const linkedWarehouse = availableBostaLocations.find((l: any) => (l._id || l.id) === activeBrand.returnLocationId);
+              return (
+                <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-100/80 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800">
+                    ✓ العلامة المسجلة في بوسطة: {activeBrand.brandName}
+                  </span>
+                  {linkedWarehouse && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-800 border border-emerald-200/70 dark:border-slate-700 text-slate-700 dark:text-slate-200">
+                      <MapPin size={12} className="text-emerald-600" />
+                      مخزن الإرجاع والاستلام: {linkedWarehouse.locationName || (linkedWarehouse as any).name}
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
           </div>
 
           <div className="space-y-2 p-5 sm:p-6 bg-slate-50/90 dark:bg-slate-800/60 rounded-[24px] border-2 border-slate-200/80 dark:border-slate-700 flex flex-col justify-between shadow-xs">
@@ -2734,6 +2863,142 @@ export const OrderForm: React.FC<OrderFormProps> = ({
             </div>
           </div>
         )}
+
+        {orderData.shipmentType === "cash_collection" && (
+          <div className="p-6 bg-emerald-50/70 dark:bg-emerald-950/30 border-2 border-emerald-200 dark:border-emerald-800/70 rounded-[28px] space-y-4 shadow-xs">
+            <h4 className="font-black text-sm text-emerald-900 dark:text-emerald-300 flex items-center gap-2">
+              <DollarSign size={18} className="text-emerald-600 dark:text-emerald-400" />
+              <span>تفاصيل بوليصة التحصيل النقدي من العميل (Cash Collection - Type 15)</span>
+            </h4>
+            <p className="text-[11px] font-bold text-slate-600 dark:text-slate-400">
+              في هذا النوع يتوجه مندوب شركة الشحن لتحصيل مبلغ مالي نقدي من العميل مباشرة بدون تسليم طرد منتجات.
+            </p>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-black text-slate-700 dark:text-slate-300 block">
+                  المبلغ المطلوب تحصيله من العميل (ج.م) <span className="text-rose-500">*</span>
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  placeholder="مثال: 500"
+                  value={orderData.cashCollectionAmount ?? orderData.customShipmentPrice ?? ""}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value) || 0;
+                    handleFieldChange("cashCollectionAmount", val);
+                    handleFieldChange("customShipmentPrice", val);
+                    handleFieldChange("productPrice", val);
+                  }}
+                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-emerald-300 dark:border-emerald-700 rounded-2xl text-xs font-black text-emerald-700 dark:text-emerald-300 font-mono outline-none focus:border-emerald-500"
+                />
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-black text-slate-700 dark:text-slate-300 block">
+                  سبب التحصيل / البيان على البوليصة
+                </label>
+                <input
+                  type="text"
+                  placeholder="مثال: تحصيل دفعة متبقية / فرق حساب طلب سابق..."
+                  value={orderData.cashCollectionReason || orderData.shipmentDescription || ""}
+                  onChange={(e) => {
+                    handleFieldChange("cashCollectionReason", e.target.value);
+                    handleFieldChange("shipmentDescription", e.target.value);
+                  }}
+                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-emerald-500"
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {isSelectedCarrierBosta && (
+          <div className="p-6 bg-amber-50/50 dark:bg-amber-950/20 border-2 border-amber-200/80 dark:border-amber-800/60 rounded-[28px] space-y-4 shadow-xs">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h4 className="font-black text-sm text-amber-900 dark:text-amber-300 flex items-center gap-2">
+                <Package size={18} className="text-amber-600 dark:text-amber-400" />
+                <span>مواصفات الشحنة المتقدمة وتعدد الطرود في بوسطة (Bosta Specs & Multi-Parcels)</span>
+              </h4>
+              <span className="px-2.5 py-1 rounded-xl bg-amber-100 dark:bg-amber-900/50 text-amber-800 dark:text-amber-300 text-[10px] font-black">
+                ربط مباشر مع Bosta API v2
+              </span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              <div className="space-y-1.5">
+                <label className="text-xs font-black text-slate-700 dark:text-slate-300 block">
+                  نوع الشحنة في بوسطة (Package Type)
+                </label>
+                <select
+                  value={orderData.bostaPackageType || settings?.bostaConfig?.defaultPackageType || "Parcel"}
+                  onChange={(e) => handleFieldChange("bostaPackageType", e.target.value)}
+                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-amber-500 cursor-pointer"
+                >
+                  <option value="Parcel">Parcel — طرد قياسي</option>
+                  <option value="Document">Document — مستندات / أوراق</option>
+                  <option value="Light Bulky">Light Bulky — شحنة كبيرة خفيفة</option>
+                  <option value="Heavy Bulky">Heavy Bulky — شحنة ضخمة / ثقيلة</option>
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-black text-slate-700 dark:text-slate-300 block">
+                  حجم الطرد (Package Size)
+                </label>
+                <select
+                  value={orderData.bostaPackageSize || settings?.bostaConfig?.defaultPackageSize || "SMALL"}
+                  onChange={(e) => handleFieldChange("bostaPackageSize", e.target.value)}
+                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-amber-500 cursor-pointer"
+                >
+                  <option value="SMALL">SMALL — صغير</option>
+                  <option value="MEDIUM">MEDIUM — متوسط</option>
+                  <option value="LARGE">LARGE — كبير</option>
+                  <option value="Light Bulky">Light Bulky — حجم كبير خفيف</option>
+                  <option value="Heavy Bulky">Heavy Bulky — حجم ضخم ثقيل</option>
+                </select>
+              </div>
+              <div className="space-y-1.5">
+                <label className="text-xs font-black text-slate-700 dark:text-slate-300 block">
+                  عدد الطرود / الكراتين لنفس البوليصة (Multi-Parcels)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={50}
+                  value={orderData.bostaParcelsCount ?? 1}
+                  onChange={(e) => handleFieldChange("bostaParcelsCount", Math.max(1, parseInt(e.target.value, 10) || 1))}
+                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-black text-slate-800 dark:text-white font-mono outline-none focus:border-amber-500"
+                />
+              </div>
+            </div>
+            {(isExchange || isReturn) && (
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-3 border-t border-amber-200/70 dark:border-amber-800/50">
+                <div className="sm:col-span-2 space-y-1.5">
+                  <label className="text-xs font-black text-amber-900 dark:text-amber-300 block">
+                    وصف الطرد المرتجع المطلوب استلامه من العميل (Bosta returnSpecs)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="اكتب وصف المنتج الذي سيسلمه العميل للمندوب للتأكد منه..."
+                    value={orderData.bostaReturnDescription || ""}
+                    onChange={(e) => handleFieldChange("bostaReturnDescription", e.target.value)}
+                    className="w-full p-3 bg-white dark:bg-slate-900 border-2 border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-amber-500"
+                  />
+                </div>
+                <div className="space-y-1.5">
+                  <label className="text-xs font-black text-amber-900 dark:text-amber-300 block">
+                    عدد القطع المرتجعة من العميل
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={100}
+                    value={orderData.bostaReturnItemsCount ?? 1}
+                    onChange={(e) => handleFieldChange("bostaReturnItemsCount", Math.max(1, parseInt(e.target.value, 10) || 1))}
+                    className="w-full p-3 bg-white dark:bg-slate-900 border-2 border-amber-200 dark:border-amber-800 rounded-2xl text-xs font-black text-slate-800 dark:text-white font-mono outline-none focus:border-amber-500"
+                  />
+                </div>
+              </div>
+            )}
+          </div>
+        )}
       </div>
     </div>
   );
@@ -2800,10 +3065,19 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                     handleFieldChange("merchantId", mId);
                     handleFieldChange("merchantName", merchant?.name);
                     
-                    // Auto-fill Brand and Sender names if they are empty
+                    // Auto-fill Brand, Sender names, and matching Bosta Pickup Location
                     if (merchant?.name) {
                       handleFieldChange("merchantBrandName", merchant.name);
                       handleFieldChange("subSenderName", merchant.name);
+                      const matchedBrand = resolveBostaBrandMatch(merchant.name, availableBostaBrands);
+                      const matchedLocId = matchedBrand?.returnLocationId || resolveBostaLocationIdForBrand(merchant.name, availableBostaLocations);
+                      if (matchedBrand?._id) {
+                        handleFieldChange("bostaBrandId", matchedBrand._id);
+                      }
+                      if (matchedLocId) {
+                        handleFieldChange("bostaBusinessLocationId", matchedLocId);
+                        handleFieldChange("bostaReturnLocationId", matchedBrand?.returnLocationId || matchedLocId);
+                      }
                     }
 
                     // Auto-fill and Lock logic based on Merchant's Manager Plan
@@ -3442,22 +3716,69 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                   ? itemPrice * itemQty * (itemDiscountVal / 100)
                   : itemDiscountVal * itemQty;
                 const itemTotal = (itemPrice * itemQty) - itemDiscount;
-                const itemCost = Number(item.cost || 0);
+                 const itemCost = Number(item.cost || 0);
                 const itemProfit = itemTotal - (itemCost * itemQty);
                 const isExt = (item as any).isExternal || item.productId?.startsWith("external-") || item.productId?.startsWith("custom-");
+                const catalogProduct = getArray(settings.products).find(p => p.id === item.productId || p.name === item.name);
+                const availableProductImages = Array.from(
+                  new Set([
+                    item.thumbnail,
+                    ...(Array.isArray(item.images) ? item.images : []),
+                    catalogProduct?.thumbnail,
+                    ...(Array.isArray(catalogProduct?.images) ? catalogProduct.images : []),
+                  ].filter(Boolean))
+                ) as string[];
+                const selectedShippingImages = (() => {
+                  if (Array.isArray(item.shippingImages) && item.shippingImages.length > 0) {
+                    const valid = item.shippingImages.filter(u => availableProductImages.includes(u));
+                    if (valid.length > 0) return valid;
+                  }
+                  if (Array.isArray(catalogProduct?.shippingImages) && catalogProduct.shippingImages.length > 0) {
+                    const valid = catalogProduct.shippingImages.filter(u => availableProductImages.includes(u));
+                    if (valid.length > 0) return valid;
+                  }
+                  return availableProductImages.slice(0, 1);
+                })();
+                const toggleItemShippingImage = (imgUrl: string) => {
+                  const isCurrentlySelected = selectedShippingImages.includes(imgUrl);
+                  let nextSelected: string[];
+                  if (isCurrentlySelected) {
+                    if (selectedShippingImages.length <= 1) {
+                      nextSelected = [imgUrl];
+                    } else {
+                      nextSelected = selectedShippingImages.filter(u => u !== imgUrl);
+                    }
+                  } else {
+                    nextSelected = [...selectedShippingImages, imgUrl].slice(0, 10);
+                  }
+                  const updatedItems = [...getArray(orderData.items)];
+                  updatedItems[index] = {
+                    ...updatedItems[index],
+                    shippingImages: nextSelected,
+                    images: availableProductImages,
+                    thumbnail: nextSelected[0] || updatedItems[index].thumbnail,
+                  };
+                  handleFieldChange("items", updatedItems);
+                };
 
                 return (
                   <div
                     key={index}
-                    className="p-5 sm:p-6 rounded-[28px] bg-slate-50/90 dark:bg-slate-800/60 border-2 border-slate-200/80 dark:border-slate-700/80 flex flex-col lg:flex-row lg:items-center justify-between gap-5 transition-all hover:border-indigo-400 dark:hover:border-indigo-500 shadow-xs hover:shadow-md"
+                    className="p-5 sm:p-6 rounded-[28px] bg-slate-50/90 dark:bg-slate-800/60 border-2 border-slate-200/80 dark:border-slate-700/80 flex flex-col gap-4 transition-all hover:border-indigo-400 dark:hover:border-indigo-500 shadow-xs hover:shadow-md"
                   >
+                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-5">
                     {/* Item title & Variant */}
                     <div className="flex items-center gap-4 flex-1 min-w-0">
-                      <div className="w-16 h-16 rounded-2xl bg-white dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-hidden shrink-0 shadow-xs">
-                        {item.thumbnail ? (
-                          <img src={item.thumbnail} alt={item.name} className="w-full h-full object-cover" />
+                      <div className="w-16 h-16 rounded-2xl bg-white dark:bg-slate-800 border-2 border-slate-200 dark:border-slate-700 flex items-center justify-center overflow-hidden shrink-0 shadow-xs relative">
+                        {(selectedShippingImages[0] || item.thumbnail) ? (
+                          <img src={selectedShippingImages[0] || item.thumbnail} alt={item.name} className="w-full h-full object-cover" />
                         ) : (
                           <Package size={26} className={isExt ? "text-amber-500" : "text-slate-400"} />
+                        )}
+                        {selectedShippingImages.length > 0 && (
+                          <span className="absolute bottom-0.5 right-0.5 px-1.5 py-0.5 rounded-md bg-emerald-600 text-white text-[8px] font-black shadow">
+                            🚚 {selectedShippingImages.length}
+                          </span>
                         )}
                       </div>
                       <div className="min-w-0 flex-1">
@@ -3574,6 +3895,74 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                         <Trash2 size={16} />
                       </button>
                     </div>
+                    </div>
+
+                    {/* Shipping Carrier Images Selector Strip for this Product */}
+                    {availableProductImages.length > 0 && (
+                      <div className="pt-3 border-t border-slate-200/80 dark:border-slate-700/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                        <div className="flex items-center gap-2 text-[11px] font-bold text-slate-600 dark:text-slate-300">
+                          <Truck size={14} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                          <span>صور المنتج المرسلة لشركة الشحن للمعاينة:</span>
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-950/60 text-emerald-800 dark:text-emerald-300 text-[10px] font-black border border-emerald-300 dark:border-emerald-800">
+                            محدد {selectedShippingImages.length} من {availableProductImages.length}
+                          </span>
+                          {availableProductImages.length > 1 && (
+                            <span className="text-[10px] text-slate-400 font-medium hidden md:inline">
+                              (اضغط على أي صورة لتحديدها أو تبديلها في هذا الطلب)
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          {availableProductImages.map((imgUrl, imgIdx) => {
+                            const isSelected = selectedShippingImages.includes(imgUrl);
+                            return (
+                              <button
+                                key={`${imgUrl}-${imgIdx}`}
+                                type="button"
+                                onClick={() => toggleItemShippingImage(imgUrl)}
+                                title={isSelected ? "محددة لإرسالها لشركة الشحن (اضغط لإلغاء التحديد)" : "اضغط لإرسال هذه الصورة لشركة الشحن"}
+                                className={`relative w-11 h-11 rounded-xl overflow-hidden border-2 transition-all cursor-pointer shrink-0 ${
+                                  isSelected
+                                    ? "border-emerald-500 ring-2 ring-emerald-500/30 scale-105 shadow-sm"
+                                    : "border-slate-200 dark:border-slate-700 opacity-55 hover:opacity-100"
+                                }`}
+                              >
+                                <img src={imgUrl} alt={`صورة ${imgIdx + 1}`} className="w-full h-full object-cover" />
+                                <span
+                                  className={`absolute top-0.5 right-0.5 w-4 h-4 rounded-full flex items-center justify-center text-[9px] font-black shadow ${
+                                    isSelected ? "bg-emerald-600 text-white" : "bg-black/60 text-white"
+                                  }`}
+                                >
+                                  {isSelected ? "✓" : imgIdx + 1}
+                                </span>
+                              </button>
+                            );
+                          })}
+                          {availableProductImages.length > 1 && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const selectAll = selectedShippingImages.length < availableProductImages.length;
+                                const nextSelected = selectAll
+                                  ? availableProductImages.slice(0, 10)
+                                  : availableProductImages.slice(0, 1);
+                                const updatedItems = [...getArray(orderData.items)];
+                                updatedItems[index] = {
+                                  ...updatedItems[index],
+                                  shippingImages: nextSelected,
+                                  images: availableProductImages,
+                                  thumbnail: nextSelected[0] || updatedItems[index].thumbnail,
+                                };
+                                handleFieldChange("items", updatedItems);
+                              }}
+                              className="px-2.5 py-1.5 rounded-xl bg-white dark:bg-slate-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-[10px] font-black transition-colors cursor-pointer"
+                            >
+                              {selectedShippingImages.length < availableProductImages.length ? "تحديد كل الصور" : "صورة واحدة فقط"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    )}
                   </div>
                 );
               })}
@@ -3673,11 +4062,14 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                 {/* Mode Switch Button */}
                 <button
                   type="button"
+                  disabled={effectiveSheetLocked}
                   onClick={() => handleFieldChange("isManualShippingOverride", !orderData.isManualShippingOverride)}
-                  className={`text-[11px] px-3.5 py-1.5 rounded-xl font-black transition-all cursor-pointer shadow-2xs active:scale-95 flex items-center gap-1.5 ${
-                    orderData.isManualShippingOverride 
-                      ? "bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-700" 
-                      : "bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800"
+                  className={`text-[11px] px-3.5 py-1.5 rounded-xl font-black transition-all shadow-2xs flex items-center gap-1.5 ${
+                    effectiveSheetLocked
+                      ? "opacity-55 cursor-not-allowed bg-slate-100 text-slate-500 border border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700"
+                      : orderData.isManualShippingOverride 
+                        ? "cursor-pointer active:scale-95 bg-amber-100 text-amber-900 dark:bg-amber-950 dark:text-amber-300 border border-amber-300 dark:border-amber-700" 
+                        : "cursor-pointer active:scale-95 bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300 border border-emerald-300 dark:border-emerald-800"
                   }`}
                 >
                   {orderData.isManualShippingOverride ? (
@@ -3699,11 +4091,11 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                 <div className="sm:col-span-5 relative group">
                   <input
                     type="number"
-                    disabled={!orderData.isManualShippingOverride}
+                    disabled={effectiveSheetLocked || !orderData.isManualShippingOverride}
                     value={orderData.shippingFee !== undefined ? orderData.shippingFee : 0}
                     onChange={(e) => handleFieldChange("shippingFee", parseFloat(e.target.value) || 0)}
                     className={`w-full p-3.5 border-2 rounded-2xl text-xl font-black font-mono transition-all pl-12 ${
-                      orderData.isManualShippingOverride
+                      !effectiveSheetLocked && orderData.isManualShippingOverride
                         ? "bg-white dark:bg-slate-900 border-amber-400 text-slate-900 dark:text-white shadow-md shadow-amber-500/10 ring-4 ring-amber-500/10"
                         : "bg-slate-100/90 dark:bg-slate-800/80 border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400 opacity-90 cursor-not-allowed"
                     }`}
@@ -3711,7 +4103,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                   <span className="absolute left-4 top-1/2 -translate-y-1/2 text-xs font-black text-slate-400 pointer-events-none">
                     ج.م
                   </span>
-                  {!orderData.isManualShippingOverride && (
+                  {!effectiveSheetLocked && !orderData.isManualShippingOverride && (
                     <div 
                       className="absolute inset-0 cursor-pointer" 
                       onClick={() => handleFieldChange("isManualShippingOverride", true)}
@@ -3724,40 +4116,44 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                 <div className="sm:col-span-7 flex items-center gap-1.5 flex-wrap">
                   <button
                     type="button"
+                    disabled={effectiveSheetLocked}
                     onClick={() => {
                       handleFieldChange("isManualShippingOverride", true);
                       handleFieldChange("shippingFee", 0);
                     }}
-                    className="px-3 py-2 rounded-xl text-[11px] font-black bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-emerald-700 dark:text-emerald-400 hover:border-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition-all cursor-pointer shadow-2xs active:scale-95"
+                    className="px-3 py-2 rounded-xl text-[11px] font-black bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-emerald-700 dark:text-emerald-400 hover:border-emerald-400 hover:bg-emerald-50 dark:hover:bg-emerald-950/40 transition-all cursor-pointer shadow-2xs active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     🎁 شحن مجاني (0 ج.م)
                   </button>
                   <button
                     type="button"
+                    disabled={effectiveSheetLocked}
                     onClick={() => {
                       handleFieldChange("isManualShippingOverride", true);
                       handleFieldChange("shippingFee", (orderData.shippingFee || 0) + 10);
                     }}
-                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400 transition-all cursor-pointer shadow-2xs active:scale-95"
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400 transition-all cursor-pointer shadow-2xs active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     +10 ج.م
                   </button>
                   <button
                     type="button"
+                    disabled={effectiveSheetLocked}
                     onClick={() => {
                       handleFieldChange("isManualShippingOverride", true);
                       handleFieldChange("shippingFee", (orderData.shippingFee || 0) + 20);
                     }}
-                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400 transition-all cursor-pointer shadow-2xs active:scale-95"
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-300 hover:border-slate-400 transition-all cursor-pointer shadow-2xs active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     +20 ج.م
                   </button>
                   <button
                     type="button"
+                    disabled={effectiveSheetLocked}
                     onClick={() => {
                       handleFieldChange("isManualShippingOverride", false);
                     }}
-                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-teal-700 dark:text-teal-400 hover:border-teal-400 transition-all cursor-pointer shadow-2xs active:scale-95"
+                    className="px-3 py-2 rounded-xl text-[11px] font-bold bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-teal-700 dark:text-teal-400 hover:border-teal-400 transition-all cursor-pointer shadow-2xs active:scale-95 disabled:opacity-45 disabled:cursor-not-allowed"
                   >
                     🔄 إعادة حساب
                   </button>
@@ -3765,7 +4161,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
               </div>
 
               {/* Bosta Live API Estimator */}
-              {orderData.shippingCompany && isApiCarrier(orderData.shippingCompany) && (
+              {!effectiveSheetLocked && orderData.shippingCompany && isApiCarrier(orderData.shippingCompany) && (
                 <div className="pt-2 border-t border-slate-200/80 dark:border-slate-700/80">
                   <button
                     type="button"
@@ -4435,11 +4831,14 @@ export const OrderForm: React.FC<OrderFormProps> = ({
               </label>
               <button
                 type="button"
+                disabled={effectiveSheetLocked}
                 onClick={() => handleFieldChange("discountAffectsInsurance", orderData.discountAffectsInsurance === false ? true : false)}
-                className={`text-[10px] font-black px-2.5 py-1 rounded-xl transition-all flex items-center gap-1 cursor-pointer select-none border shadow-2xs ${
-                  orderData.discountAffectsInsurance !== false
-                    ? "bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800"
-                    : "bg-rose-50 text-rose-700 border-rose-300 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800"
+                className={`text-[10px] font-black px-2.5 py-1 rounded-xl transition-all flex items-center gap-1 select-none border shadow-2xs ${
+                  effectiveSheetLocked
+                    ? "opacity-55 cursor-not-allowed bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-800 dark:text-slate-400 dark:border-slate-700"
+                    : orderData.discountAffectsInsurance !== false
+                      ? "cursor-pointer bg-emerald-50 text-emerald-700 border-emerald-300 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800"
+                      : "cursor-pointer bg-rose-50 text-rose-700 border-rose-300 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800"
                 }`}
               >
                 {orderData.discountAffectsInsurance !== false ? (
@@ -4457,10 +4856,11 @@ export const OrderForm: React.FC<OrderFormProps> = ({
             </div>
             <input
               type="number"
+              disabled={effectiveSheetLocked}
               placeholder="0"
               value={orderData.discount || ""}
               onChange={(e) => handleFieldChange("discount", parseFloat(e.target.value) || 0)}
-              className="w-full mt-1.5 p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-lg font-black font-mono text-emerald-600 dark:text-emerald-400 focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all shadow-xs"
+              className="w-full mt-1.5 p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-lg font-black font-mono text-emerald-600 dark:text-emerald-400 focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all shadow-xs disabled:opacity-60 disabled:cursor-not-allowed"
             />
           </div>
 
@@ -4473,10 +4873,11 @@ export const OrderForm: React.FC<OrderFormProps> = ({
             </label>
             <input
               type="number"
+              disabled={effectiveSheetLocked}
               placeholder="0"
               value={orderData.advancePayment || ""}
               onChange={(e) => handleFieldChange("advancePayment", parseFloat(e.target.value) || 0)}
-              className="w-full mt-1.5 p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-lg font-black font-mono text-amber-600 dark:text-amber-400 focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500 outline-none transition-all shadow-xs"
+              className="w-full mt-1.5 p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-lg font-black font-mono text-amber-600 dark:text-amber-400 focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500 outline-none transition-all shadow-xs disabled:opacity-60 disabled:cursor-not-allowed"
             />
           </div>
         </div>
@@ -4490,6 +4891,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
               <div>
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1.5">جهة / حساب استلام العربون</label>
                 <select
+                  disabled={effectiveSheetLocked}
                   value={
                     orderData.advancePaymentTreasuryId
                       ? `treasury_${orderData.advancePaymentTreasuryId}`
@@ -4528,7 +4930,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                       handleFieldChange("advancePaymentEmployeeId", "");
                     }
                   }}
-                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white cursor-pointer outline-none focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500"
+                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white cursor-pointer outline-none focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500 disabled:opacity-60 disabled:cursor-not-allowed"
                 >
                   <option value="">-- اختر جهة الاستلام --</option>
                   {treasuryAccountsList.length > 0 && (
@@ -4570,10 +4972,11 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                 <label className="text-xs font-bold text-slate-700 dark:text-slate-300 block mb-1.5">رقم المحفظة / المرجع للتحويل</label>
                 <input
                   type="text"
+                  disabled={effectiveSheetLocked}
                   placeholder="رقم المحفظة أو مرجع انستاباي..."
                   value={orderData.advancePaymentSenderDetails || ""}
                   onChange={(e) => handleFieldChange("advancePaymentSenderDetails", e.target.value)}
-                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500"
+                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:ring-4 focus:ring-amber-500/10 focus:border-amber-500 disabled:opacity-60 disabled:cursor-not-allowed"
                 />
               </div>
             </div>
@@ -4804,6 +5207,20 @@ export const OrderForm: React.FC<OrderFormProps> = ({
             </button>
           </div>
         </div>
+
+        {effectiveSheetLocked && (
+          <div className="p-4 bg-amber-50/90 dark:bg-amber-950/35 border border-amber-300/80 dark:border-amber-800/60 rounded-2xl flex items-start gap-3 text-amber-950 dark:text-amber-200 shadow-xs">
+            <Lock size={18} className="text-amber-600 dark:text-amber-400 shrink-0 mt-0.5" />
+            <div className="text-xs space-y-1">
+              <p className="font-black">
+                طلب موثّق ومقفل مالياً من شيت التحصيلات
+              </p>
+              <p className="font-bold opacity-85 leading-relaxed">
+                الحالة ومبلغ التحصيل ومصاريف الشحن والخصم والعربون محمية من التعديل للحفاظ على تطابق التسوية. يمكنك ربط المنتجات وتعديل تكلفتها والوزن والملاحظات لإتمام حساب صافي الربح بدقة.
+              </p>
+            </div>
+          </div>
+        )}
 
         {/* Validation Error Alert Banner */}
         {validationError && (
@@ -5105,15 +5522,17 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                     <span className="font-mono font-black text-2xl tracking-tight text-white">
                       {(finalAmount ?? 0).toLocaleString("ar-EG")} <span className="text-sm font-bold">ج.م</span>
                     </span>
-                    <button
-                      type="button"
-                      onClick={() => setShowEditTotalModal(true)}
-                      className="p-2 px-2.5 bg-white/15 hover:bg-white/25 text-white rounded-xl shadow-xs transition-all flex items-center gap-1.5 font-bold text-xs cursor-pointer active:scale-95 border border-white/20"
-                      title="تعديل وتقفيل المبلغ المطلوب تحصيله يدوياً"
-                    >
-                      <Edit3 size={14} />
-                      <span>تعديل يدوي</span>
-                    </button>
+                    {!effectiveSheetLocked && (
+                      <button
+                        type="button"
+                        onClick={() => setShowEditTotalModal(true)}
+                        className="p-2 px-2.5 bg-white/15 hover:bg-white/25 text-white rounded-xl shadow-xs transition-all flex items-center gap-1.5 font-bold text-xs cursor-pointer active:scale-95 border border-white/20"
+                        title="تعديل وتقفيل المبلغ المطلوب تحصيله يدوياً"
+                      >
+                        <Edit3 size={14} />
+                        <span>تعديل يدوي</span>
+                      </button>
+                    )}
                   </div>
                 </div>
                 {orderData.totalAmountOverride !== undefined && orderData.totalAmountOverride !== null && String(orderData.totalAmountOverride).trim() !== "" && (
@@ -5123,16 +5542,18 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                         ⚠️ تم فرض المبلغ يدوياً: {Number(orderData.totalAmountOverride).toLocaleString("ar-EG")} ج.م ({orderData.totalAmountOverrideReason || "بدون سبب"})
                       </span>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleFieldChange("totalAmountOverride", undefined);
-                        handleFieldChange("totalAmountOverrideReason", undefined);
-                      }}
-                      className="text-[10px] bg-rose-500/90 hover:bg-rose-600 text-white px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer"
-                    >
-                      إلغاء التعديل
-                    </button>
+                    {!effectiveSheetLocked && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          handleFieldChange("totalAmountOverride", undefined);
+                          handleFieldChange("totalAmountOverrideReason", undefined);
+                        }}
+                        className="text-[10px] bg-rose-500/90 hover:bg-rose-600 text-white px-2.5 py-1 rounded-lg font-bold transition-colors cursor-pointer"
+                      >
+                        إلغاء التعديل
+                      </button>
+                    )}
                   </div>
                 )}
                 {isShippingPointsSelected && (

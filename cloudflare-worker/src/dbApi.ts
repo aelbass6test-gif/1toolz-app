@@ -1,5 +1,10 @@
 import type { D1LikeDatabase, D1LikePreparedStatement, JsonResponder } from "./d1Types";
 import { normalizeUserRow, upsertUserRecord } from "./auth";
+import {
+  mergePreservedConfirmItSecrets,
+  redactConfirmItForStorefrontSettings,
+  redactConfirmItSessionCookieForClient
+} from "../../utils/confirmit";
 
 const STORE_COLLECTION_KEYS: Array<{ settingsKey?: string; storeKey?: string; tableCollection: string }> = [
   { settingsKey: "suppliers", tableCollection: "suppliers" },
@@ -211,9 +216,10 @@ export async function saveStoreDataToD1(
 ): Promise<{ version: number; updatedAt: string }> {
   const now = new Date().toISOString();
   const existing = await db.prepare("SELECT version, name, settings_json FROM stores_data WHERE id = ?").bind(storeId).first<any>();
+  const existingSettings = safeJsonParse<Record<string, any>>(existing?.settings_json, {});
   const nextVersion = Number(existing?.version || 0) + 1;
 
-  const rawSettings = data?.settings || {};
+  const rawSettings = mergePreservedConfirmItSecrets(data?.settings || {}, existingSettings);
   const resolvedName = String(rawSettings.storeName || data?.name || storeName || existing?.name || storeId).trim();
   const subdomain = normalizeValidSubdomain(rawSettings.subdomain, storeId) || null;
   const customDomain = rawSettings.customDomain ? String(rawSettings.customDomain).trim().toLowerCase() : null;
@@ -944,7 +950,7 @@ async function dispatchDbRequest(
     const rows = await db.prepare("SELECT id, name, settings_json FROM stores_data").all<any>();
     const map: Record<string, any> = {};
     for (const r of rows.results || []) {
-      map[r.id] = { id: r.id, name: r.name, settings: safeJsonParse(r.settings_json, {}) };
+      map[r.id] = { id: r.id, name: r.name, settings: redactConfirmItSessionCookieForClient(safeJsonParse(r.settings_json, {})) };
     }
     return json(request, env, { success: true, stores: map });
   }
@@ -998,7 +1004,7 @@ async function dispatchDbRequest(
       if (row.subdomain && healedSub && row.subdomain !== healedSub) {
         void db.prepare("UPDATE stores_data SET subdomain = ? WHERE id = ?").bind(healedSub, row.id).run().catch(() => {});
       }
-      const parsedSettings = safeJsonParse<any>(row.settings_json, {});
+      const parsedSettings = redactConfirmItForStorefrontSettings(safeJsonParse<any>(row.settings_json, {}));
       if (healedSub) parsedSettings.subdomain = healedSub;
       return json(request, env, {
         success: true,
@@ -1025,7 +1031,7 @@ async function dispatchDbRequest(
         const allQuots = [...quots, ...(colRows.results || []).map((r: any) => safeJsonParse<any>(r.data_json, null)).filter(Boolean)];
         const matched = allQuots.find((q) => q && (q.id === quoteId || q.quotationNumber === quoteId));
         if (matched) {
-          return json(request, env, { success: true, quotation: matched, storeId: storeRow.id, storeName: storeRow.name, settings: safeJsonParse(storeRow.settings_json, {}) });
+          return json(request, env, { success: true, quotation: matched, storeId: storeRow.id, storeName: storeRow.name, settings: redactConfirmItForStorefrontSettings(safeJsonParse(storeRow.settings_json, {})) });
         }
       }
     }
@@ -1034,7 +1040,7 @@ async function dispatchDbRequest(
       const quots = safeJsonParse<any[]>(s.quotations_json, []);
       const matched = quots.find((q) => q && (q.id === quoteId || q.quotationNumber === quoteId));
       if (matched) {
-        return json(request, env, { success: true, quotation: matched, storeId: s.id, storeName: s.name, settings: safeJsonParse(s.settings_json, {}) });
+        return json(request, env, { success: true, quotation: matched, storeId: s.id, storeName: s.name, settings: redactConfirmItForStorefrontSettings(safeJsonParse(s.settings_json, {})) });
       }
     }
     const colMatches = await db.prepare("SELECT store_id, data_json FROM store_collections WHERE collection_name = 'quotations'").all<any>();
@@ -1042,7 +1048,7 @@ async function dispatchDbRequest(
       const q = safeJsonParse<any>(r.data_json, null);
       if (q && (q.id === quoteId || q.quotationNumber === quoteId)) {
         const s = await db.prepare("SELECT id, name, settings_json FROM stores_data WHERE id = ?").bind(r.store_id).first<any>();
-        return json(request, env, { success: true, quotation: q, storeId: r.store_id, storeName: s?.name || r.store_id, settings: safeJsonParse(s?.settings_json, {}) });
+        return json(request, env, { success: true, quotation: q, storeId: r.store_id, storeName: s?.name || r.store_id, settings: redactConfirmItForStorefrontSettings(safeJsonParse(s?.settings_json, {})) });
       }
     }
     return json(request, env, { success: false, quotation: null }, 404);

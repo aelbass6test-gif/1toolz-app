@@ -70,12 +70,22 @@ export interface BostaBusinessPickupLocation {
   locationName: string;
   districtId?: string;
   districtName?: string;
-  city?: string;
+  zoneId?: string;
+  cityId?: string;
+  city?: any;
   firstLine: string;
   buildingNumber?: string;
   floor?: string;
   apartment?: string;
   secondLine?: string;
+  contactPersonName?: string;
+  contactPersonPhone?: string;
+  contactPersonSecondPhone?: string;
+  contactPersonEmail?: string;
+  latitude?: number;
+  longitude?: number;
+  contacts?: any[];
+  address?: any;
   isDefault?: boolean;
 }
 
@@ -106,6 +116,18 @@ export interface BostaOutOfCoverageArea {
   source?: 'default' | 'custom';
 }
 
+export interface BostaBrand {
+  _id: string;
+  id?: string;
+  brandName: string;
+  brandIndustry?: string;
+  returnLocationId?: string;
+  isArchived?: boolean;
+  useBrandLogoOnAwb?: boolean;
+  logoSignedUrl?: string;
+  createdDeliveriesCount?: number;
+}
+
 export interface BostaConfig {
   apiKey: string;
   businessId?: string;
@@ -113,13 +135,21 @@ export interface BostaConfig {
   environment?: 'production' | 'staging';
   pickupAddress?: BostaPickupAddress;
   businessLocations?: BostaBusinessPickupLocation[];
+  bostaBrands?: BostaBrand[];
   defaultBusinessLocationId?: string;
   defaultReturnLocationId?: string;
+  defaultBrandId?: string;
+  defaultBrandName?: string;
   defaultPackageType?: 'Parcel' | 'Document' | 'Bulky' | 'Normal' | 'Light Bulky' | 'Heavy Bulky';
   defaultPackageSize?: 'SMALL' | 'MEDIUM' | 'LARGE' | 'Light Bulky' | 'Heavy Bulky';
   defaultAwbType?: 'A4' | 'A6';
   defaultAwbLang?: 'ar' | 'en';
+  awbDescriptionFormat?: 'inline_plus' | 'newline' | 'braces_bullet';
   allowToOpenPackage?: boolean;
+  openPackagePolicy?: 'ask' | 'reject' | 'accept';
+  flexShipEnabledOnOpenPackage?: boolean;
+  bostaFlexShipAmount?: number;
+  bostaWhatsappConfirmationEnabled?: boolean;
   autoSendOnConfirm?: boolean;
   autoSendWhatsAppTracking?: boolean;
   whatsappTrackingMessageTemplate?: string;
@@ -213,6 +243,8 @@ export interface Product {
   costPrice: number;
   thumbnail?: string;
   images?: string[];
+  /** الصور المحددة افتراضياً لإرسالها لشركة الشحن (بوسطة) للمعاينة وفتح الشحنة */
+  shippingImages?: string[];
   inStock?: boolean;
   stock?: number | null;
   stockQuantity: number | null;
@@ -1265,6 +1297,10 @@ export interface MoneyHashConfig {
   testModeNotes?: string;
 }
 
+export type ConfirmItConfirmedStatus = 'قيد_التنفيذ' | 'مؤكد' | 'keep';
+export type ConfirmItCancelledStatus = 'ملغي' | 'في_انتظار_المكالمة' | 'مؤجل' | 'keep';
+export type ConfirmItFollowUpStatus = 'في_انتظار_المكالمة' | 'مؤجل' | 'keep';
+
 export interface ConfirmItIntegrationConfig {
   isActive: boolean;
   storeKey?: string;
@@ -1272,6 +1308,16 @@ export interface ConfirmItIntegrationConfig {
   autoSendOnNewOrder?: boolean;
   sendOnlinePaidOrders?: boolean;
   includeShippingLines?: boolean;
+  confirmedStatus?: ConfirmItConfirmedStatus;
+  cancelledStatus?: ConfirmItCancelledStatus;
+  unreachableStatus?: ConfirmItFollowUpStatus;
+  helpRequestedStatus?: ConfirmItFollowUpStatus;
+  autoCreateBostaOnConfirm?: boolean;
+  sessionCookie?: string;
+  sessionConnected?: boolean;
+  sessionConnectedEmail?: string;
+  sessionConnectedAt?: string;
+  callbackSecret?: string;
   lastSentAt?: string;
   lastError?: string;
   sentOrdersCount?: number;
@@ -1804,6 +1850,9 @@ export interface OrderItem {
   weight: number;
   thumbnail?: string;
   image?: string;
+  images?: string[];
+  /** الصور المحددة لإرسالها مع هذا الصنف لشركة الشحن في الطلب الحالي */
+  shippingImages?: string[];
   variantId?: string;
   variantName?: string;
   variantDescription?: string;
@@ -1976,13 +2025,28 @@ export interface Order {
   }>;
   bostaDeliveryId?: string;
   bostaTrackingNumber?: string;
+  bostaStatus?: string;
+  bostaStatusCode?: number | null;
+  bostaReason?: string;
+  bostaPromiseDate?: string;
+  bostaLastWebhookAt?: string;
   turboDeliveryId?: string;
   turboTrackingNumber?: string;
   bostaBusinessLocationId?: string;
   bostaReturnLocationId?: string;
+  bostaBrandId?: string;
   bostaDistrictId?: string;
   bostaZoneId?: string;
   bostaCityId?: string;
+  bostaPackageType?: 'Parcel' | 'Document' | 'Light Bulky' | 'Heavy Bulky';
+  bostaPackageSize?: 'SMALL' | 'MEDIUM' | 'LARGE' | 'Light Bulky' | 'Heavy Bulky';
+  bostaParcelsCount?: number;
+  bostaReturnDescription?: string;
+  bostaReturnItemsCount?: number;
+  cashCollectionAmount?: number;
+  cashCollectionReason?: string;
+  waybillStatusUnlockedBy?: string;
+  waybillStatusUnlockedAt?: string;
   platformOrderId?: string;
   date: string;
   shippingCompany: string;
@@ -2093,6 +2157,8 @@ export interface Order {
   assignedToName?: string;
   auditLogs?: AuditLog[];
   callAttempts?: CallAttempt[];
+  deliveryAttempts?: number;
+  maxDeliveryAttempts?: number;
   sentiment?: string;
   images?: string[];
   advancePayment?: number;
@@ -2193,6 +2259,10 @@ export interface Order {
     helpRequested?: boolean;
   };
   codOperations?: OrderCodOperationsSnapshot;
+  isArchived?: boolean;
+  archivedAt?: string;
+  archiveReason?: 'archived' | 'deleted';
+  previousStatusBeforeArchive?: OrderStatus;
 }
 
 export type OrderCodLifecycleStage =
@@ -2249,6 +2319,7 @@ export interface OrderCodOperationsSnapshot {
   activeClaimStatus?: string;
   activeClaimAmount?: number;
   trueNetProfit?: number;
+  attemptsCount?: number;
   lastSyncedAt?: string;
 }
 

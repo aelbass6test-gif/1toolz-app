@@ -18,7 +18,7 @@ import { handleOmnichannelAutoApi, handleOmnichannelMetaWebhook, processWhatsApp
 import { registerServerStoreDataAdapter } from "./services/orderQuotaLedgerService";
 
 import { trimTrailingSlash } from "hono/trailing-slash";
-import { appendShippingTimeline, buildEventKey, getEventAt, mapBostaStatus, mapTurboStatus, shouldApplyShippingUpdate } from './utils/shippingStatus';
+import { appendShippingTimeline, buildEventKey, deriveDeliveryAttemptsCount, getEventAt, mapBostaStatus, mapTurboStatus, shouldApplyShippingUpdate } from './utils/shippingStatus';
 import {
   confirmOrderWithQuotaAndFee,
   activateMerchantManagerPlan,
@@ -30,14 +30,22 @@ import {
 import { hashPasswordSecure } from "./utils/syncIntegrity";
 import { ensureMysqlTables, query as mysqlQuery, getMysqlPool } from "./services/mysqlAdapter";
 import {
+  applyConfirmItRemoteState,
   buildConfirmItOrderPayload,
+  generateConfirmItSecretHex,
   isConfirmItEnabled,
+  isConfirmItLoginOrRedirectResponse,
   isConfirmItTerminalOrderStatus,
   isOrderPaidOnlineForConfirmIt,
   maskConfirmItTarget,
+  mergePreservedConfirmItSecrets,
   normalizeConfirmItStatus,
+  redactConfirmItForStorefrontSettings,
+  redactConfirmItSessionCookieForClient,
   resolveConfirmItConfigFromSettings,
-  resolveConfirmItTarget
+  resolveConfirmItTarget,
+  signInConfirmItSession,
+  timingSafeSecretEqual
 } from "./utils/confirmit";
 
 let _geminiClient: GoogleGenAI | null = null;
@@ -751,24 +759,102 @@ async function startServer() {
   });
 
   app.all("/api/db/*", async (c) => {
+    const reqPath = c.req.path;
+    const isInternalProxy = c.req.raw.headers.get("x-abdomedi-proxy") === "1";
+
     if (c.req.method === "PUT" || c.req.method === "POST" || c.req.method === "DELETE") {
-      const m = c.req.path.match(/^\/api\/db\/stores\/([^/]+)/);
+      const m = reqPath.match(/^\/api\/db\/stores\/([^/]+)/);
       if (m?.[1]) storeCache.delete(decodeURIComponent(m[1]));
     }
-    const proxied = await proxyRequestToCfWorker(c.req.raw);
-    if (proxied) {
-      if (proxied.status === 404) {
-        return handleDbRequest(c.req.raw, process.env as any, cfD1, cfJson);
-      }
-      if (proxied.status >= 500) {
-        const errText = await proxied.clone().text().catch(() => "");
-        if (/no such table/i.test(errText)) {
-          return handleDbRequest(c.req.raw, process.env as any, cfD1, cfJson);
+
+    let requestToForward = c.req.raw;
+    const storeSaveMatch = reqPath.match(/^\/api\/db\/stores\/([^/]+)$/);
+    if (storeSaveMatch && (c.req.method === "PUT" || c.req.method === "POST") && !isInternalProxy) {
+      try {
+        const storeIdForSave = decodeURIComponent(storeSaveMatch[1]);
+        const clonedBody: any = await c.req.raw.clone().json().catch(() => null);
+        const incomingStore = clonedBody?.storeData || clonedBody;
+        const incomingCi = incomingStore?.settings?.confirmItConfig;
+        if (incomingCi && !incomingCi.sessionCookie && !incomingCi.__clearSessionCookie && (incomingCi.sessionConnected || !incomingCi.callbackSecret)) {
+          const existingStore = await (async () => {
+            if (shouldProxyToCfWorker(c.req.raw.headers)) {
+              const r = await fetch(`${CF_WORKER_UPSTREAM_URL}/api/db/stores/${encodeURIComponent(storeIdForSave)}`, {
+                headers: { "x-abdomedi-proxy": "1" },
+                signal: AbortSignal.timeout(8000)
+              }).catch(() => null);
+              if (r?.ok) {
+                const j: any = await r.json().catch(() => null);
+                if (j?.storeData) return j.storeData;
+              }
+            }
+            return getStoreDataFromD1(cfD1, storeIdForSave);
+          })();
+          if (existingStore?.settings) {
+            const mergedSettings = mergePreservedConfirmItSecrets(incomingStore.settings, existingStore.settings);
+            const updatedPayload = clonedBody?.storeData
+              ? { ...clonedBody, storeData: { ...clonedBody.storeData, settings: mergedSettings } }
+              : { ...clonedBody, settings: mergedSettings };
+            const headers = new Headers(c.req.raw.headers);
+            headers.delete("content-length");
+            requestToForward = new Request(c.req.raw.url, {
+              method: c.req.raw.method,
+              headers,
+              body: JSON.stringify(updatedPayload)
+            });
+          }
         }
-      }
-      return proxied;
+      } catch {}
     }
-    return handleDbRequest(c.req.raw, process.env as any, cfD1, cfJson);
+
+    const resolveDbResponse = async (): Promise<Response> => {
+      const proxied = await proxyRequestToCfWorker(requestToForward);
+      if (proxied) {
+        if (proxied.status === 404) {
+          return handleDbRequest(requestToForward, process.env as any, cfD1, cfJson);
+        }
+        if (proxied.status >= 500) {
+          const errText = await proxied.clone().text().catch(() => "");
+          if (/no such table/i.test(errText)) {
+            return handleDbRequest(requestToForward, process.env as any, cfD1, cfJson);
+          }
+        }
+        return proxied;
+      }
+      return handleDbRequest(requestToForward, process.env as any, cfD1, cfJson);
+    };
+
+    const dbRes = await resolveDbResponse();
+    if (!dbRes.ok || isInternalProxy) return dbRes;
+
+    if (
+      reqPath === "/api/db/stores/resolve-domain" ||
+      reqPath.startsWith("/api/db/orders/quote-lookup/") ||
+      reqPath === "/api/db/all-settings" ||
+      (storeSaveMatch && c.req.method === "GET")
+    ) {
+      const payload: any = await dbRes.clone().json().catch(() => null);
+      if (payload && typeof payload === "object") {
+        if (reqPath === "/api/db/stores/resolve-domain" || reqPath.startsWith("/api/db/orders/quote-lookup/")) {
+          if (payload.settings) payload.settings = redactConfirmItForStorefrontSettings(payload.settings);
+        } else if (reqPath === "/api/db/all-settings" && payload.stores && typeof payload.stores === "object") {
+          for (const key of Object.keys(payload.stores)) {
+            if (payload.stores[key]?.settings) {
+              payload.stores[key].settings = redactConfirmItSessionCookieForClient(payload.stores[key].settings);
+            }
+          }
+        } else if (storeSaveMatch && payload.storeData?.settings) {
+          payload.storeData = {
+            ...payload.storeData,
+            settings: redactConfirmItSessionCookieForClient(payload.storeData.settings)
+          };
+        }
+        return new Response(JSON.stringify(payload), {
+          status: dbRes.status,
+          headers: { "content-type": "application/json; charset=utf-8" }
+        });
+      }
+    }
+    return dbRes;
   });
 
   // --- OMNICHANNEL AUTO-REPLY (IG · FB · WA) & META WEBHOOKS ---
@@ -3773,6 +3859,43 @@ async function startServer() {
   // =========================================================================
   // --- CONFIRM IT ORDER API INTEGRATION (Server-Side Private URL Dispatch) -
   // =========================================================================
+  const loadConfirmItStoreData = async (storeId: string): Promise<any | null> => {
+    if (shouldProxyToCfWorker()) {
+      try {
+        const res = await fetch(`${CF_WORKER_UPSTREAM_URL}/api/db/stores/${encodeURIComponent(storeId)}`, {
+          headers: { "x-abdomedi-proxy": "1" },
+          signal: AbortSignal.timeout(12000)
+        });
+        if (res.ok) {
+          const payload: any = await res.json().catch(() => null);
+          if (payload?.storeData) return payload.storeData;
+        }
+      } catch {}
+    }
+    return getStoreDataFromD1(cfD1, storeId);
+  };
+
+  const saveConfirmItStoreData = async (storeId: string, updatedData: any): Promise<boolean> => {
+    const cleaned = cleanUndefined(updatedData);
+    if (shouldProxyToCfWorker()) {
+      try {
+        const res = await fetch(`${CF_WORKER_UPSTREAM_URL}/api/db/stores/${encodeURIComponent(storeId)}`, {
+          method: "PUT",
+          headers: { "Content-Type": "application/json", "x-abdomedi-proxy": "1" },
+          body: JSON.stringify({ storeData: cleaned }),
+          signal: AbortSignal.timeout(15000)
+        });
+        if (res.ok) {
+          storeCache.delete(storeId);
+          return true;
+        }
+      } catch {}
+    }
+    await saveStoreDataToD1(cfD1, storeId, cleaned);
+    storeCache.delete(storeId);
+    return true;
+  };
+
   const dispatchOrderToConfirmIt = async (params: {
     storeId?: string;
     order: any;
@@ -3786,7 +3909,7 @@ async function startServer() {
     let storeData: any = null;
 
     if (!settings && params.storeId) {
-      storeData = await getStoreDataFromD1(cfD1, params.storeId);
+      storeData = await loadConfirmItStoreData(params.storeId);
       settings = storeData?.settings;
     }
 
@@ -3891,12 +4014,12 @@ async function startServer() {
 
           if (params.persistOrderStatus && params.storeId && params.order?.id) {
             try {
-              const latestStore = storeData || (await getStoreDataFromD1(cfD1, params.storeId));
+              const latestStore = storeData || (await loadConfirmItStoreData(params.storeId));
               if (latestStore && Array.isArray(latestStore.orders)) {
                 const idx = latestStore.orders.findIndex((o: any) => o.id === params.order.id);
                 if (idx >= 0) {
                   latestStore.orders[idx] = { ...latestStore.orders[idx], confirmItSync: syncRecord };
-                  await saveStoreDataToD1(cfD1, params.storeId, cleanUndefined(latestStore));
+                  await saveConfirmItStoreData(params.storeId, latestStore);
                 }
               }
             } catch (persistErr) {
@@ -3950,12 +4073,12 @@ async function startServer() {
 
     if (params.persistOrderStatus && params.storeId && params.order?.id) {
       try {
-        const latestStore = storeData || (await getStoreDataFromD1(cfD1, params.storeId));
+        const latestStore = storeData || (await loadConfirmItStoreData(params.storeId));
         if (latestStore && Array.isArray(latestStore.orders)) {
           const idx = latestStore.orders.findIndex((o: any) => o.id === params.order.id);
           if (idx >= 0) {
             latestStore.orders[idx] = { ...latestStore.orders[idx], confirmItSync: failedRecord };
-            await saveStoreDataToD1(cfD1, params.storeId, cleanUndefined(latestStore));
+            await saveConfirmItStoreData(params.storeId, latestStore);
           }
         }
       } catch {}
@@ -3974,22 +4097,79 @@ async function startServer() {
   };
 
   const requireConfirmItStoreAccess = async (c: any, storeId: string) => {
-    const authorization = c.req.header("Authorization") || "";
-    const token = authorization ? await verifyBearerToken(authorization, process.env as any, cfD1) : null;
+    const authorization = (c.req.header("Authorization") || "").trim();
+    if (!authorization) return { ok: false, status: 401, error: "يجب تسجيل الدخول أولاً." };
+
+    let token: any = null;
+    let verifiedUser: any = null;
+    let verifiedViaUpstream = false;
+
+    if (shouldProxyToCfWorker(c.req.raw.headers)) {
+      try {
+        const meRes = await fetch(`${CF_WORKER_UPSTREAM_URL}/api/auth/me`, {
+          method: "GET",
+          headers: {
+            Authorization: authorization,
+            Accept: "application/json",
+            "x-abdomedi-proxy": "1"
+          },
+          signal: AbortSignal.timeout(10000)
+        });
+        if (meRes.ok) {
+          const meData: any = await meRes.json().catch(() => null);
+          if (meData?.authenticated && meData?.session) {
+            token = meData.session;
+            verifiedUser = meData.user || null;
+            verifiedViaUpstream = true;
+          }
+        } else {
+          token = await verifyBearerToken(authorization, process.env as any, cfD1);
+        }
+      } catch (err: any) {
+        console.warn("[CONFIRMIT-AUTH] Upstream /api/auth/me check failed, falling back to local D1:", err?.message || err);
+        token = await verifyBearerToken(authorization, process.env as any, cfD1);
+      }
+    } else {
+      token = await verifyBearerToken(authorization, process.env as any, cfD1);
+    }
+
     if (!token) return { ok: false, status: 401, error: "يجب تسجيل الدخول أولاً." };
-    if (token.isAdmin || token.userType === "admin") return { ok: true };
+    if (token.isAdmin || token.userType === "admin" || verifiedUser?.isAdmin) return { ok: true };
     if (token.userType === "employee") {
       return token.storeId && String(token.storeId) === String(storeId)
         ? { ok: true }
         : { ok: false, status: 403, error: "لا تملك صلاحية الوصول إلى هذا المتجر." };
     }
+
+    const parseArray = (value: any): any[] => {
+      if (Array.isArray(value)) return value;
+      if (typeof value !== "string" || !value.trim()) return [];
+      try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
+    };
+
+    if (verifiedViaUpstream) {
+      const memberships = [
+        ...parseArray(verifiedUser?.ownedStoreIds),
+        ...parseArray(verifiedUser?.stores).flatMap((item: any) => typeof item === "string" ? [item] : [item?.id, item?.storeId]),
+        verifiedUser?.defaultStoreId
+      ].filter(Boolean).map(String);
+      if (memberships.includes(String(storeId))) return { ok: true };
+
+      try {
+        const remoteStore = await loadConfirmItStoreData(storeId);
+        const ownerPhone = String(
+          remoteStore?.ownerPhone ||
+          remoteStore?.owner_phone ||
+          remoteStore?.settings?.ownerPhone ||
+          ""
+        ).trim();
+        if (ownerPhone && ownerPhone === String(token.phone || "").trim()) return { ok: true };
+      } catch {}
+      return { ok: false, status: 403, error: "عضوية المتجر غير صالحة لهذا الحساب." };
+    }
+
     try {
       const membershipRow = await cfD1.prepare("SELECT s.owner_phone, u.stores_json, u.owned_store_ids_json, u.data_json FROM stores_data s LEFT JOIN users u ON u.phone = ? WHERE s.id = ? LIMIT 1").bind(token.phone, storeId).first<any>();
-      const parseArray = (value: any): any[] => {
-        if (Array.isArray(value)) return value;
-        if (typeof value !== "string" || !value.trim()) return [];
-        try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : []; } catch { return []; }
-      };
       let userData: any = {};
       try { userData = membershipRow?.data_json ? JSON.parse(membershipRow.data_json) : {}; } catch {}
       const memberships = [
@@ -4037,14 +4217,12 @@ async function startServer() {
       const access = await requireConfirmItStoreAccess(c, String(storeId));
       if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
 
-      let candidateTarget = targetKeyOrUrl;
-      if (!candidateTarget && storeId) {
-        const sData = await getStoreDataFromD1(cfD1, String(storeId));
-        candidateTarget = resolveConfirmItConfigFromSettings(sData?.settings).resolved.url;
-      }
+      const sData = await loadConfirmItStoreData(String(storeId));
+      const storeCfg = resolveConfirmItConfigFromSettings(sData?.settings);
+      const candidateTarget = targetKeyOrUrl || storeCfg.resolved.url;
 
       const resolved = resolveConfirmItTarget(candidateTarget);
-      if (!resolved.valid) {
+      if (!resolved.valid || !resolved.url) {
         return c.json({ success: false, error: resolved.error || "رابط أو معرف Confirm It غير صالح" }, 400);
       }
 
@@ -4052,39 +4230,90 @@ async function startServer() {
         try {
           const controller = new AbortController();
           const timeoutId = setTimeout(() => controller.abort(), 10000);
-          const verifyRes = await fetch(resolved.url!, {
+          const verifyRes = await fetch(resolved.url, {
             method: "GET",
-            headers: { Accept: "application/json" },
+            redirect: "manual",
+            headers: {
+              Accept: "application/json",
+              ...(storeCfg.sessionCookie ? { Cookie: storeCfg.sessionCookie } : {})
+            },
             signal: controller.signal
           });
+          const verifyText = await verifyRes.text().catch(() => "");
           clearTimeout(timeoutId);
 
-          if (!verifyRes.ok) {
-            return c.json({
-              success: false,
-              statusCode: verifyRes.status,
-              maskedUrl: resolved.maskedUrl,
-              error:
-                verifyRes.status === 404 || verifyRes.status === 403
-                  ? `معرّف المتجر (Store ID) غير صحيح أو غير مفعل في Confirm It (${verifyRes.status}). تأكد من الكود المستلم من الدعم.`
-                  : `فشل الاتصال بخادم Confirm It (${verifyRes.status}).`
-            }, 400);
+          if (verifyRes.ok && !isConfirmItLoginOrRedirectResponse(verifyRes, verifyText)) {
+            let verifyData: any = null;
+            try { verifyData = JSON.parse(verifyText); } catch {}
+            if (verifyData && typeof verifyData === "object") {
+              const itemsCount = Array.isArray(verifyData)
+                ? verifyData.length
+                : typeof verifyData.count === "number"
+                ? verifyData.count
+                : Array.isArray(verifyData.results)
+                ? verifyData.results.length
+                : 0;
+
+              return c.json({
+                success: true,
+                statusCode: 200,
+                pullSyncReady: true,
+                ordersCount: itemsCount,
+                maskedUrl: resolved.maskedUrl,
+                message: `تم الاتصال والتحقق من حساب Confirm It بنجاح! معرّف المتجر وجلسة السحب التلقائي يعملان (${itemsCount} طلب مسجل).`
+              });
+            }
           }
 
-          const verifyData = await verifyRes.json().catch(() => null);
-          const itemsCount = Array.isArray(verifyData)
-            ? verifyData.length
-            : Array.isArray(verifyData?.results)
-            ? verifyData.results.length
-            : 0;
+          if (isConfirmItLoginOrRedirectResponse(verifyRes, verifyText)) {
+            const probeController = new AbortController();
+            const probeTimeout = setTimeout(() => probeController.abort(), 10000);
+            try {
+              const probeRes = await fetch(resolved.url, {
+                method: "POST",
+                headers: { "Content-Type": "application/json", Accept: "application/json" },
+                body: JSON.stringify({}),
+                signal: probeController.signal
+              });
+              const probeText = await probeRes.text().catch(() => "");
+              let probeJson: any = null;
+              try { probeJson = JSON.parse(probeText); } catch {}
+
+              if (probeRes.ok && probeJson && typeof probeJson === "object") {
+                return c.json({
+                  success: true,
+                  statusCode: 200,
+                  pullSyncReady: false,
+                  requiresAuth: true,
+                  partialSyncWarning: true,
+                  maskedUrl: resolved.maskedUrl,
+                  message: "معرّف المتجر سليم وجاهز لإرسال الطلبات! لسحب الحالات تلقائياً عند التحديث، سجّل الدخول بحساب Confirm It بالأسفل أو فعّل رابط الـ Webhook."
+                });
+              }
+
+              return c.json({
+                success: false,
+                statusCode: probeRes.status,
+                maskedUrl: resolved.maskedUrl,
+                error:
+                  probeRes.status === 404 || probeRes.status === 403
+                    ? `معرّف المتجر (Store ID) غير صحيح أو غير مفعل في Confirm It (${probeRes.status}).`
+                    : `استجاب Confirm It بحالة HTTP ${probeRes.status}.`
+              }, 400);
+            } finally {
+              clearTimeout(probeTimeout);
+            }
+          }
 
           return c.json({
-            success: true,
-            statusCode: 200,
-            ordersCount: itemsCount,
+            success: false,
+            statusCode: verifyRes.status,
             maskedUrl: resolved.maskedUrl,
-            message: `تم الاتصال والتحقق من حساب Confirm It بنجاح! معرّف المتجر سليم ويعمل (الطلبات المسجلة حالياً: ${itemsCount}).`
-          });
+            error:
+              verifyRes.status === 404 || verifyRes.status === 403
+                ? `معرّف المتجر (Store ID) غير صحيح أو غير مفعل في Confirm It (${verifyRes.status}). تأكد من الكود المستلم من الدعم.`
+                : `فشل الاتصال بخادم Confirm It (${verifyRes.status}).`
+          }, 400);
         } catch (verifyErr: any) {
           return c.json({
             success: false,
@@ -4291,13 +4520,63 @@ async function startServer() {
         updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\n${noteMsg}` : noteMsg;
         appliedAction = "order.confirmed";
       } else if (isCancel) {
+        const hasRealWaybill = [
+          updatedOrder.waybillNumber,
+          updatedOrder.bostaTrackingNumber,
+          updatedOrder.bostaDeliveryId,
+          updatedOrder.turboTrackingNumber,
+          updatedOrder.turboDeliveryId
+        ].some((raw) => {
+          const val = String(raw || "").trim();
+          if (!val) return false;
+          const lower = val.toLowerCase();
+          if (["-", "—", "null", "undefined", "none", "n/a", "na", "بدون"].includes(lower)) return false;
+          if (/^https?:\/\//i.test(val)) return false;
+          return true;
+        });
+
         updatedOrder.status = "ملغي";
         updatedOrder.cancelledAt = nowIso;
         updatedOrder.cancelledVia = "Akked WhatsApp";
         const reasonText = cancelReason || "طلب العميل الإلغاء عبر الواتساب";
         updatedOrder.cancelReason = reasonText;
+        updatedOrder.cancellationReason = updatedOrder.cancellationReason || reasonText;
         const noteMsg = `تم إلغاء الطلب من قِبل العميل عبر واتساب (منصة أكد): ${reasonText}`;
         updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\n${noteMsg}` : noteMsg;
+        if (!hasRealWaybill) {
+          updatedOrder.shippingAndInsuranceDeducted = false;
+          updatedOrder.inspectionFeeDeducted = false;
+          updatedOrder.returnFeeDeducted = false;
+          if (targetStoreDoc.wallet && Array.isArray(targetStoreDoc.wallet.transactions)) {
+            const ordIdStr = String(updatedOrder.id || "");
+            const ordNumUpper = String(updatedOrder.orderNumber || "").trim().toUpperCase();
+            let refundDelta = 0;
+            const filteredTxs = targetStoreDoc.wallet.transactions.filter((tx: any) => {
+              if (!tx || tx.type !== "سحب" || tx.status === "cancelled") return true;
+              const txMatches =
+                (ordIdStr && tx.orderId && String(tx.orderId) === ordIdStr) ||
+                (ordNumUpper && tx.orderNumber && String(tx.orderNumber).trim().toUpperCase() === ordNumUpper);
+              if (!txMatches) return true;
+              const txId = String(tx.id || "");
+              const txCat = String(tx.category || "");
+              const isCarrierFee =
+                ["shipping", "insurance", "vat", "inspection", "return", "cod"].includes(txCat) ||
+                /^(ship_|insure_|vat_|insp_expense_|return_|cod_)/.test(txId);
+              if (isCarrierFee) {
+                refundDelta += Number(tx.amount) || 0;
+                return false;
+              }
+              return true;
+            });
+            if (refundDelta > 0) {
+              targetStoreDoc.wallet = {
+                ...targetStoreDoc.wallet,
+                balance: Math.round(((Number(targetStoreDoc.wallet.balance) || 0) + refundDelta) * 100) / 100,
+                transactions: filteredTxs,
+              };
+            }
+          }
+        }
         appliedAction = "order.cancelled";
       }
 
@@ -4350,27 +4629,154 @@ async function startServer() {
   app.post("/api/v1/webhooks/akked", handleAkkedInboundCallback);
 
   // =========================================================================
-  // --- CONFIRM IT INBOUND WEBHOOK / CALLBACK (Confirm It -> متجرك) ---------
+  // --- CONFIRM IT INBOUND WEBHOOK & AUTHENTICATED SYNC HELPERS -------------
   // =========================================================================
+  const buildConfirmItOrderPatch = (ord: any) => ({
+    id: ord.id,
+    status: ord.status,
+    confirmItSync: ord.confirmItSync,
+    confirmedAt: ord.confirmedAt,
+    confirmedVia: ord.confirmedVia,
+    cancelledAt: ord.cancelledAt,
+    cancelledVia: ord.cancelledVia,
+    cancellationReason: ord.cancellationReason,
+    notes: ord.notes,
+    internalNotes: ord.internalNotes,
+    auditLogs: ord.auditLogs,
+    confirmationLogs: ord.confirmationLogs,
+    waybillNumber: ord.waybillNumber,
+    bostaTrackingNumber: ord.bostaTrackingNumber,
+    bostaDeliveryId: ord.bostaDeliveryId,
+    shippingAndInsuranceDeducted: ord.shippingAndInsuranceDeducted,
+    inspectionFeeDeducted: ord.inspectionFeeDeducted,
+    returnFeeDeducted: ord.returnFeeDeducted,
+    shippingPointsRefundedAt: ord.shippingPointsRefundedAt,
+    updatedAt: ord.updatedAt
+  });
+
+  const maybeAutoCreateBostaForConfirmIt = async (
+    updatedOrder: any,
+    storeSettings: any,
+    suffix: string | number
+  ): Promise<boolean> => {
+    const isBostaOrder =
+      updatedOrder.shippingCompany === "بوسطة" ||
+      String(updatedOrder.shippingCompany || "").toLowerCase().includes("bosta");
+    if (!isBostaOrder || !storeSettings?.bostaConfig?.apiKey) return false;
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      try {
+        const bostaRes = await fetch(`http://127.0.0.1:${process.env.PORT || 3000}/api/bosta/deliveries/create`, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Origin": storeSettings?.customAppDomain || process.env.APP_URL || "https://app.abdomedi.com"
+          },
+          body: JSON.stringify({
+            order: updatedOrder,
+            config: storeSettings.bostaConfig
+          }),
+          signal: controller.signal
+        });
+        const bostaData: any = await bostaRes.json().catch(() => ({}));
+        if (bostaData?.success && bostaData?.trackingNumber) {
+          const trackingNum = String(bostaData.trackingNumber);
+          const deliveryId = String(bostaData.deliveryId || trackingNum);
+          updatedOrder.waybillNumber = trackingNum;
+          updatedOrder.bostaTrackingNumber = trackingNum;
+          updatedOrder.bostaDeliveryId = deliveryId;
+          const bostaLine = `[Confirm It -> بوسطة] تم إنشاء شحنة بوسطة تلقائياً بعد تأكيد العميل (رقم البوليصة: ${trackingNum})`;
+          updatedOrder.internalNotes = updatedOrder.internalNotes ? `${updatedOrder.internalNotes}\n${bostaLine}` : bostaLine;
+          updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\n${bostaLine}` : bostaLine;
+          updatedOrder.auditLogs = [
+            ...(Array.isArray(updatedOrder.auditLogs) ? updatedOrder.auditLogs : []),
+            {
+              id: `ci_bosta_${Date.now()}_${suffix}`,
+              timestamp: new Date().toISOString(),
+              action: "إنشاء شحنة بوسطة تلقائياً (Confirm It)",
+              details: `تم إنشاء بوليصة بوسطة رقم ${trackingNum} تلقائياً فور تأكيد العميل عبر Confirm It`,
+              userEmail: "Confirm It Bot"
+            }
+          ];
+          console.log(`[CONFIRMIT-BOSTA-AUTO] Created Bosta delivery #${trackingNum} for order #${updatedOrder.orderNumber}`);
+          return true;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch (bostaErr: any) {
+      console.error(`[CONFIRMIT-BOSTA-AUTO] Failed auto-creating Bosta delivery for #${updatedOrder.orderNumber}:`, bostaErr?.message || bostaErr);
+    }
+    return false;
+  };
+
+  const extractConfirmItWebhookCredentials = (c: any, body: any) => {
+    const storeId = String(
+      c.req.query("storeId") ||
+      c.req.header("X-Store-Id") ||
+      body?.storeId ||
+      body?.store_id ||
+      ""
+    ).trim();
+    const authHeader = String(c.req.header("Authorization") || "").trim();
+    const bearerToken = /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, "").trim() : "";
+    const providedSecret = String(
+      c.req.query("token") ||
+      c.req.query("secret") ||
+      c.req.header("X-ConfirmIt-Secret") ||
+      c.req.header("X-Webhook-Secret") ||
+      bearerToken ||
+      ""
+    ).trim();
+    return { storeId, providedSecret };
+  };
+
   const handleConfirmItInboundCallback = async (c: any) => {
-    return c.json({
-      success: false,
-      error: "استقبال callback الوارد متوقف لأسباب أمنية؛ تتم مزامنة الحالات من Confirm It عند فتح سجل الطلبات."
-    }, 410);
     try {
       let body: any = {};
-      try {
-        const contentType = (c.req.header("content-type") || "").toLowerCase();
-        if (contentType.includes("application/x-www-form-urlencoded") || contentType.includes("multipart/form-data")) {
-          body = await c.req.parseBody();
-        } else {
-          body = await c.req.json();
+      if (c.req.method !== "GET") {
+        try {
+          const contentType = (c.req.header("content-type") || "").toLowerCase();
+          if (contentType.includes("application/x-www-form-urlencoded") || contentType.includes("multipart/form-data")) {
+            body = await c.req.parseBody();
+          } else {
+            body = await c.req.json();
+          }
+        } catch {
+          body = {};
         }
-      } catch {
-        body = {};
+      }
+
+      const { storeId, providedSecret } = extractConfirmItWebhookCredentials(c, body);
+      if (!storeId || !providedSecret) {
+        return c.json({
+          success: false,
+          error: "مطلوب تمرير storeId ورمز التحقق (token) في رابط أو ترويسة الـ Webhook."
+        }, 401);
+      }
+
+      const targetStoreDoc = await loadConfirmItStoreData(storeId);
+      if (!targetStoreDoc) {
+        return c.json({ success: false, error: "المتجر غير موجود." }, 404);
+      }
+
+      const cfg = resolveConfirmItConfigFromSettings(targetStoreDoc.settings);
+      if (!cfg.callbackSecret || !timingSafeSecretEqual(providedSecret, cfg.callbackSecret)) {
+        return c.json({ success: false, error: "رمز التحقق (token) الخاص بالـ Webhook غير صالح." }, 403);
+      }
+
+      if (c.req.method === "GET") {
+        return c.json({
+          success: true,
+          ready: true,
+          storeId,
+          service: "Confirm It Inbound Webhook"
+        });
       }
 
       const rawOrderRef =
+        body.external_id ||
         body.order_number ||
         body.orderNumber ||
         body.name ||
@@ -4378,11 +4784,11 @@ async function startServer() {
         body.orderId ||
         body.id ||
         body.reference ||
+        body.data?.external_id ||
         body.data?.order_number ||
         body.data?.order_id ||
         c.req.query("order_number") ||
         c.req.query("order_id");
-
       const orderRefClean = rawOrderRef ? String(rawOrderRef).replace(/^#/, "").trim() : "";
 
       const rawPhone =
@@ -4393,77 +4799,14 @@ async function startServer() {
         body.data?.phone ||
         body.data?.shipping_address?.phone;
 
-      const rawEvent = String(body.event || body.type || body.action || c.req.query("event") || "").toLowerCase();
-      const rawStatus = String(
-        body.status || body.confirmation_status || body.order_status || body.data?.status || c.req.query("status") || ""
-      ).toLowerCase();
-      const rawFinancial = String(body.financial_status || body.data?.financial_status || "").toLowerCase();
-      const cancelReason =
-        body.cancellation_reason || body.cancel_reason || body.reason || body.data?.reason || "";
-      const newAddress =
-        body.new_address ||
-        body.address ||
-        body.customer_address ||
-        body.shipping_address?.address1 ||
-        body.data?.address;
-      const newGovernorate =
-        body.new_governorate ||
-        body.governorate ||
-        body.shipping_address?.province ||
-        body.data?.governorate;
-
-      const storeIdParam = c.req.query("storeId") || c.req.header("X-Store-Id") || body.store_id || "";
-      let targetStoreDoc: any = null;
-      let targetStoreId = "";
-
-      if (storeIdParam) {
-        const sData = await getStoreDataFromD1(cfD1, String(storeIdParam));
-        if (sData) {
-          targetStoreDoc = sData;
-          targetStoreId = String(storeIdParam);
-        }
-      }
-
-      if (!targetStoreDoc && (orderRefClean || rawPhone)) {
-        const ordRes = await cfD1
-          .prepare("SELECT store_id, id, order_number, customer_phone FROM orders ORDER BY updated_at DESC LIMIT 300")
-          .all<any>();
-        const foundRow = (ordRes.results || []).find((o: any) => {
-          const oNum = String(o.order_number || "").replace(/^#/, "").trim();
-          if (orderRefClean && (oNum === orderRefClean || String(o.id) === orderRefClean)) {
-            return true;
-          }
-          if (rawPhone && o.customer_phone) {
-            const p1 = String(o.customer_phone).replace(/\D/g, "");
-            const p2 = String(rawPhone).replace(/\D/g, "");
-            return p1.length >= 9 && p2.length >= 9 && p1.slice(-9) === p2.slice(-9);
-          }
-          return false;
-        });
-        if (foundRow?.store_id) {
-          targetStoreDoc = await getStoreDataFromD1(cfD1, foundRow.store_id);
-          targetStoreId = foundRow.store_id;
-        }
-      }
-
-      if (!targetStoreDoc) {
-        return c.json(
-          {
-            success: false,
-            error: "تعذر العثور على المتجر أو الطلب المرتبط. تأكد من تمرير ?storeId=STORE_ID في رابط الـ Callback."
-          },
-          404
-        );
-      }
-
-      const orders: any[] = targetStoreDoc.orders || [];
+      const orders: any[] = Array.isArray(targetStoreDoc.orders) ? [...targetStoreDoc.orders] : [];
       let orderIndex = -1;
 
       if (orderRefClean) {
         orderIndex = orders.findIndex((o: any) => {
           const oNum = String(o.orderNumber || "").replace(/^#/, "").trim();
           const sentNum = String(o.confirmItSync?.orderNumberSent || "").replace(/^#/, "").trim();
-          return oNum === orderRefClean || o.id === orderRefClean || (sentNum && sentNum === orderRefClean);
+          return oNum === orderRefClean || String(o.id) === orderRefClean || (sentNum && sentNum === orderRefClean);
         });
       }
 
@@ -4478,223 +4821,99 @@ async function startServer() {
       }
 
       if (orderIndex === -1) {
-        return c.json(
-          {
-            success: false,
-            error: `لم يتم العثور على الطلب رقم [${orderRefClean || rawPhone || "غير محدد"}] في المتجر.`
-          },
-          404
-        );
+        return c.json({
+          success: false,
+          error: `لم يتم العثور على الطلب [${orderRefClean || rawPhone || "غير محدد"}] في المتجر.`
+        }, 404);
       }
 
       const currentOrder = orders[orderIndex];
-      const updatedOrder = { ...currentOrder };
-      const nowIso = new Date().toISOString();
+      const rawEvent = String(body.event || body.type || body.action || c.req.query("event") || "").trim();
+      const rawStatus = String(
+        body.status || body.confirmation_status || body.order_status || body.data?.status || c.req.query("status") || rawEvent || ""
+      ).trim();
 
-      // Do not overwrite orders already handed over to or reconciled with shipping carrier
-      const SHIPPING_PROGRESSED_STATUSES = new Set([
-        "قيد_التنفيذ",
-        "تم_الارسال",
-        "قيد_الشحن",
-        "تم_توصيلها",
-        "تم_التوصيل",
-        "تم_التحصيل",
-        "مدفوعة",
-        "مرتجع",
-        "مرتجع_جزئي",
-        "فشل_التوصيل",
-        "مرتجع_بعد_الاستلام",
-        "تم_الاستبدال",
-        "تمت_الاعادة_لشركة_الشحن"
-      ]);
-      const alreadyWithCarrier = SHIPPING_PROGRESSED_STATUSES.has(String(currentOrder.status || ""));
-
-      const isConfirm =
-        rawEvent.includes("confirm") ||
-        rawStatus.includes("confirm") ||
-        rawStatus.includes("مؤكد") ||
-        rawStatus.includes("اتأكد") ||
-        rawStatus.includes("تاكد") ||
-        rawStatus.includes("approved") ||
-        body.confirmed === true;
-
-      const isCancel =
-        rawEvent.includes("cancel") ||
-        rawStatus.includes("cancel") ||
-        rawStatus.includes("ملغي") ||
-        rawStatus.includes("اتلغى") ||
-        rawStatus.includes("رفض") ||
-        body.cancelled === true;
-
-      const isUnreachable =
-        rawEvent.includes("unreachable") ||
-        rawStatus.includes("unreachable") ||
-        rawStatus.includes("no_answer") ||
-        rawStatus.includes("no_reply") ||
-        rawStatus.includes("ميردش") ||
-        rawStatus.includes("لم يرد");
-
-      const isSupportRequest =
-        rawEvent.includes("support") ||
-        rawEvent.includes("help") ||
-        rawStatus.includes("support") ||
-        rawStatus.includes("help") ||
-        rawStatus.includes("طلب مساعدة") ||
-        rawStatus.includes("طلب الدعم") ||
-        body.help_requested === true ||
-        body.support_requested === true ||
-        body.needs_support === true ||
-        String(body.support || "").toLowerCase().includes("help") ||
-        String(body.support || "").includes("مساعدة");
-
-      const isPaidOnline = rawFinancial === "paid" || rawEvent.includes("paid");
-
-      let appliedAction = "updated";
-      const existingLogs = Array.isArray(updatedOrder.confirmationLogs) ? [...updatedOrder.confirmationLogs] : [];
-      const appendNote = (line: string) => {
-        updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\n${line}` : line;
+      const remotePayload = {
+        ...(typeof body === "object" && body ? body : {}),
+        id: body?.id ?? body?.data?.id ?? currentOrder?.confirmItSync?.confirmItOrderId,
+        status: rawStatus,
+        responded_at: body?.responded_at || body?.updated_at || new Date().toISOString(),
+        cancellation_reason: body?.cancellation_reason || body?.cancel_reason || body?.reason || body?.data?.reason || "",
+        help_requested: Boolean(
+          body?.help_requested ||
+          body?.support_requested ||
+          body?.needs_support ||
+          rawEvent.toLowerCase().includes("support") ||
+          rawEvent.toLowerCase().includes("help")
+        )
       };
 
-      if (isConfirm) {
-        if (!alreadyWithCarrier) {
-          updatedOrder.status = "مؤكد";
-          updatedOrder.confirmedAt = nowIso;
-        }
-        updatedOrder.confirmedVia = "Confirm It";
-        appendNote(
-          alreadyWithCarrier
-            ? `[Confirm It] تم استلام تأكيد العميل (الطلب مسلّم بالفعل لشركة الشحن بحالة ${currentOrder.status})`
-            : `[Confirm It] تم تأكيد الطلب آلياً من قِبل العميل`
-        );
-        existingLogs.push({
-          id: `ci_log_${Date.now()}`,
-          timestamp: nowIso,
-          action: "confirmed",
-          note: "تأكيد آلي عبر Confirm It",
-          performedBy: "Confirm It"
-        });
-        appliedAction = "order.confirmed";
-      } else if (isCancel) {
-        const reasonText = cancelReason || "ألغى العميل الطلب عبر Confirm It";
-        if (!alreadyWithCarrier) {
-          updatedOrder.status = "ملغي";
-          updatedOrder.cancelledAt = nowIso;
-          updatedOrder.cancellationReason = reasonText;
-        }
-        updatedOrder.cancelledVia = "Confirm It";
-        appendNote(
-          alreadyWithCarrier
-            ? `[Confirm It] وصل طلب إلغاء (${reasonText}) لكن الطلب قيد الشحن/مغلق (${currentOrder.status})`
-            : `[Confirm It] تم إلغاء الطلب آلياً بواسطة العميل: ${reasonText}`
-        );
-        existingLogs.push({
-          id: `ci_log_${Date.now()}`,
-          timestamp: nowIso,
-          action: "cancelled",
-          note: reasonText,
-          performedBy: "Confirm It"
-        });
-        appliedAction = "order.cancelled";
-      } else if (isUnreachable) {
-        if (!alreadyWithCarrier && ["جاري_المراجعة", "مؤجل", "مجدول"].includes(String(currentOrder.status || ""))) {
-          updatedOrder.status = "في_انتظار_المكالمة";
-        }
-        appendNote("[Confirm It] لم يرد العميل على رسائل الواتساب والمكالمات الآلية (Unreachable)");
-        existingLogs.push({
-          id: `ci_log_${Date.now()}`,
-          timestamp: nowIso,
-          action: "unreachable",
-          note: "لم يرد العميل عبر Confirm It",
-          performedBy: "Confirm It"
-        });
-        appliedAction = "order.unreachable";
+      const nowIso = new Date().toISOString();
+      const extRef = orderRefClean || String(currentOrder.orderNumber || currentOrder.id);
+      const transition = applyConfirmItRemoteState(currentOrder, remotePayload, cfg, nowIso, extRef, orderIndex);
+      const updatedOrder = transition.changed ? { ...transition.updatedOrder } : { ...currentOrder };
+      let extraChanged = false;
+
+      if (transition.shouldAutoCreateBosta) {
+        await maybeAutoCreateBostaForConfirmIt(updatedOrder, targetStoreDoc.settings, `wh_${orderIndex}`);
       }
 
-      if (isSupportRequest) {
-        if (!alreadyWithCarrier && updatedOrder.status !== "ملغي") {
-          updatedOrder.status = "في_انتظار_المكالمة";
-        }
-        updatedOrder.confirmItSync = {
-          ...(updatedOrder.confirmItSync || { status: "sent", sentAt: nowIso }),
-          helpRequested: true,
-          remoteUpdatedAt: nowIso
-        };
-        appendNote("[Confirm It] ضغط العميل «طلب الدعم» على واتساب — يرجى التواصل معه قبل الشحن");
-        existingLogs.push({
-          id: `ci_log_sup_${Date.now()}`,
-          timestamp: nowIso,
-          action: "support_requested",
-          note: "طلب العميل مساعدة / تواصل مع الدعم عبر Confirm It",
-          performedBy: "Confirm It"
-        });
-        appliedAction = isConfirm ? "order.confirmed_with_support_request" : "order.support_requested";
-      }
-
-      if (isPaidOnline) {
+      const rawFinancial = String(body.financial_status || body.data?.financial_status || "").toLowerCase();
+      if (rawFinancial === "paid" || rawEvent.toLowerCase().includes("paid")) {
         updatedOrder.paymentStatus = "مدفوع";
         updatedOrder.paymentMethod = body.gateway || "Confirm It Online Payment";
-        appendNote("[Confirm It] قام العميل بالدفع أونلاين عبر رابط الدفع");
-        if (appliedAction === "updated") appliedAction = "order.paid_online";
+        updatedOrder.internalNotes = updatedOrder.internalNotes
+          ? `${updatedOrder.internalNotes}\n[Confirm It] قام العميل بالدفع أونلاين عبر رابط الدفع`
+          : "[Confirm It] قام العميل بالدفع أونلاين عبر رابط الدفع";
+        extraChanged = true;
       }
 
-      if (newAddress && !alreadyWithCarrier) {
+      const newAddress =
+        body.new_address || body.address || body.customer_address || body.shipping_address?.address1 || body.data?.address;
+      const newGovernorate =
+        body.new_governorate || body.governorate || body.shipping_address?.province || body.data?.governorate;
+      if (newAddress && String(newAddress).trim() !== String(updatedOrder.customerAddress || "").trim()) {
         updatedOrder.customerAddress = String(newAddress).trim();
-        if (newGovernorate) {
-          updatedOrder.governorate = String(newGovernorate).trim();
-        }
-        appendNote(`[Confirm It] تم تحديث العنوان: ${updatedOrder.customerAddress}`);
+        if (newGovernorate) updatedOrder.governorate = String(newGovernorate).trim();
+        updatedOrder.internalNotes = updatedOrder.internalNotes
+          ? `${updatedOrder.internalNotes}\n[Confirm It] تم تحديث العنوان: ${updatedOrder.customerAddress}`
+          : `[Confirm It] تم تحديث العنوان: ${updatedOrder.customerAddress}`;
+        extraChanged = true;
       }
 
-      updatedOrder.confirmationLogs = existingLogs;
-      updatedOrder.updatedAt = nowIso;
-      orders[orderIndex] = updatedOrder;
-
-      targetStoreDoc.orders = cleanUndefined(orders);
-      await saveStoreDataToD1(cfD1, targetStoreId, targetStoreDoc);
-      storeCache.delete(targetStoreId);
-
-      console.log(
-        `[CONFIRMIT-CALLBACK] Order ${updatedOrder.orderNumber} processed (${appliedAction}) -> status: ${updatedOrder.status}`
-      );
+      if (transition.changed || extraChanged) {
+        updatedOrder.updatedAt = nowIso;
+        orders[orderIndex] = updatedOrder;
+        targetStoreDoc.orders = cleanUndefined(orders);
+        await saveConfirmItStoreData(storeId, targetStoreDoc);
+        console.log(`[CONFIRMIT-WEBHOOK] Order #${updatedOrder.orderNumber} updated -> status=${updatedOrder.status}`);
+      }
 
       return c.json({
         success: true,
-        action: appliedAction,
-        preservedCarrierStatus: alreadyWithCarrier,
+        changed: transition.changed || extraChanged,
         orderId: updatedOrder.id,
         orderNumber: updatedOrder.orderNumber,
         newStatus: updatedOrder.status,
-        paymentStatus: updatedOrder.paymentStatus,
+        patch: buildConfirmItOrderPatch(updatedOrder),
         updatedAt: nowIso
       });
     } catch (err: any) {
       console.error("[CONFIRMIT-CALLBACK-ERROR]", err);
-      return c.json(
-        { success: false, error: err?.message || "حدث خطأ أثناء معالجة Callback من Confirm It" },
-        500
-      );
+      return c.json({ success: false, error: err?.message || "حدث خطأ أثناء معالجة Webhook من Confirm It" }, 500);
     }
   };
 
-  const handleConfirmItCallbackPing = async (c: any) => {
-    return c.json({
-      success: false,
-      ready: false,
-      service: "Confirm It Inbound Callback",
-      error: "استقبال callback الوارد متوقف لأسباب أمنية."
-    }, 410);
-  };
-
-  app.get("/api/v1/confirmit/callback", handleConfirmItCallbackPing);
-  app.get("/api/v1/webhooks/confirmit", handleConfirmItCallbackPing);
+  app.get("/api/v1/confirmit/callback", handleConfirmItInboundCallback);
+  app.get("/api/v1/webhooks/confirmit", handleConfirmItInboundCallback);
   app.post("/api/v1/confirmit/callback", handleConfirmItInboundCallback);
   app.post("/api/v1/webhooks/confirmit", handleConfirmItInboundCallback);
 
   // =========================================================================
   // --- CONFIRM IT LIVE STATUS PULL SYNC (GET /brands/:id/orders/ -> المتجر) -
   // =========================================================================
-  const syncConfirmItStatusesForStore = async (storeId: string) => {
-    const targetStoreDoc = await getStoreDataFromD1(cfD1, storeId);
+  const syncConfirmItStatusesForStore = async (storeId: string, storeDocOverride?: any) => {
+    const targetStoreDoc = storeDocOverride || await loadConfirmItStoreData(storeId);
     if (!targetStoreDoc) {
       return { success: false, statusCode: 404, error: "المتجر غير موجود" };
     }
@@ -4713,7 +4932,7 @@ async function startServer() {
     let nextUrl: string | null = cfg.resolved.url;
     let pageGuard = 0;
 
-    while (nextUrl && pageGuard < 5) {
+    while (nextUrl && pageGuard < 20) {
       pageGuard++;
       let parsedNext: URL;
       try {
@@ -4721,21 +4940,36 @@ async function startServer() {
       } catch {
         break;
       }
-      if (!["www.confirmit-eg.com", "confirmit-eg.com"].includes(parsedNext.hostname.toLowerCase())) {
+      if (parsedNext.protocol !== "https:" || !["www.confirmit-eg.com", "confirmit-eg.com"].includes(parsedNext.hostname.toLowerCase())) {
         break;
       }
 
       const controller = new AbortController();
       const timeoutId = setTimeout(() => controller.abort(), 12000);
       let res: Response;
+      let resText = "";
       try {
         res = await fetch(parsedNext.toString(), {
           method: "GET",
-          headers: { Accept: "application/json" },
+          redirect: "manual",
+          headers: {
+            Accept: "application/json",
+            ...(cfg.sessionCookie ? { Cookie: cfg.sessionCookie } : {})
+          },
           signal: controller.signal
         });
+        resText = await res.text().catch(() => "");
       } finally {
         clearTimeout(timeoutId);
+      }
+
+      if (isConfirmItLoginOrRedirectResponse(res, resText)) {
+        return {
+          success: false,
+          requiresAuth: true,
+          statusCode: 401,
+          error: "يتطلب سحب الحالات من Confirm It تسجيل الدخول بحساب Confirm It في إعدادات التطبيق أو ربط رابط الـ Webhook المؤمَّن."
+        };
       }
 
       if (!res.ok) {
@@ -4746,33 +4980,44 @@ async function startServer() {
         };
       }
 
-      const payload = await res.json().catch(() => null);
+      let payload: any = null;
+      try { payload = JSON.parse(resText); } catch {}
+      if (!payload || typeof payload !== "object") {
+        return {
+          success: false,
+          requiresAuth: true,
+          statusCode: 401,
+          error: "أعاد Confirm It استجابة غير صالحة عند قراءة الطلبات؛ يرجى إعادة ربط جلسة Confirm It في إعدادات التطبيق."
+        };
+      }
+
       if (Array.isArray(payload)) {
         remoteOrders.push(...payload);
         nextUrl = null;
-      } else if (payload && Array.isArray(payload.results)) {
+      } else if (Array.isArray(payload.results)) {
         remoteOrders.push(...payload.results);
-        nextUrl = typeof payload.next === "string" && payload.next.startsWith("http") ? payload.next : null;
+        if (typeof payload.next === "string" && payload.next.trim()) {
+          try {
+            const nextResolved = new URL(payload.next.trim(), parsedNext.origin);
+            nextUrl = nextResolved.protocol === "https:" && ["www.confirmit-eg.com", "confirmit-eg.com"].includes(nextResolved.hostname.toLowerCase())
+              ? nextResolved.toString()
+              : null;
+          } catch {
+            nextUrl = null;
+          }
+        } else {
+          nextUrl = null;
+        }
+      } else if (Array.isArray(payload.orders)) {
+        remoteOrders.push(...payload.orders);
+        nextUrl = null;
+      } else if (Array.isArray(payload.data)) {
+        remoteOrders.push(...payload.data);
+        nextUrl = null;
       } else {
         nextUrl = null;
       }
     }
-
-    const SHIPPING_PROGRESSED_STATUSES = new Set([
-      "قيد_التنفيذ",
-      "تم_الارسال",
-      "قيد_الشحن",
-      "تم_توصيلها",
-      "تم_التوصيل",
-      "تم_التحصيل",
-      "مدفوعة",
-      "مرتجع",
-      "مرتجع_جزئي",
-      "فشل_التوصيل",
-      "مرتجع_بعد_الاستلام",
-      "تم_الاستبدال",
-      "تمت_الاعادة_لشركة_الشحن"
-    ]);
 
     const orders: any[] = Array.isArray(targetStoreDoc.orders) ? [...targetStoreDoc.orders] : [];
     const orderIndexByRef = new Map<string, number>();
@@ -4790,9 +5035,12 @@ async function startServer() {
     let cancelledCount = 0;
     let unreachableCount = 0;
     let preservedCarrierCount = 0;
+    let bostaAutoCreatedCount = 0;
+    const updatedOrderPatches: Array<Record<string, any>> = [];
+    const syncedOrderSnapshots: Array<Record<string, any>> = [];
 
     for (const remote of remoteOrders) {
-      const extRef = String(remote?.external_id || "").replace(/^#/, "").trim();
+      const extRef = String(remote?.external_id || remote?.order_number || remote?.reference || "").replace(/^#/, "").trim();
       if (!extRef) continue;
       const idx = orderIndexByRef.get(extRef);
       if (idx === undefined) continue;
@@ -4809,115 +5057,27 @@ async function startServer() {
       if (!remoteStatus && !remoteHelpRequested) continue;
 
       const currentOrder = orders[idx];
-      const prevSync = currentOrder.confirmItSync || {};
-      if (
-        prevSync.remoteStatus === remoteStatus &&
-        Boolean(prevSync.helpRequested) === remoteHelpRequested &&
-        prevSync.confirmItOrderId === remote?.id
-      ) {
+      const transition = applyConfirmItRemoteState(currentOrder, remote, cfg, nowIso, extRef, idx);
+      if (!transition.changed) {
+        syncedOrderSnapshots.push(buildConfirmItOrderPatch(currentOrder));
         continue;
       }
 
-      const updatedOrder = { ...currentOrder };
-      const existingLogs = Array.isArray(updatedOrder.confirmationLogs) ? [...updatedOrder.confirmationLogs] : [];
-      const appendNote = (line: string) => {
-        updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\n${line}` : line;
-      };
+      const updatedOrder = transition.updatedOrder;
+      confirmedCount += transition.confirmedIncrement;
+      cancelledCount += transition.cancelledIncrement;
+      unreachableCount += transition.unreachableIncrement;
+      preservedCarrierCount += transition.preservedCarrierIncrement;
 
-      const alreadyWithCarrier = SHIPPING_PROGRESSED_STATUSES.has(String(currentOrder.status || ""));
-      const preserveLocalStatus = alreadyWithCarrier || isConfirmItTerminalOrderStatus(currentOrder.status);
-      let statusTransitioned = false;
-
-      if (prevSync.remoteStatus !== remoteStatus) {
-        if (remoteStatus === "confirmed") {
-          if (!preserveLocalStatus) {
-            if (updatedOrder.status !== "مؤكد") {
-              updatedOrder.status = "مؤكد";
-              updatedOrder.confirmedAt = remote?.responded_at || nowIso;
-              updatedOrder.confirmedVia = "Confirm It";
-              appendNote("[Confirm It] تم تأكيد الطلب آلياً عبر Confirm It");
-              existingLogs.push({
-                id: `ci_sync_${Date.now()}_${idx}`,
-                timestamp: remote?.responded_at || nowIso,
-                action: "confirmed",
-                note: "تأكيد آلي عبر Confirm It",
-                performedBy: "Confirm It"
-              });
-              confirmedCount++;
-              statusTransitioned = true;
-            }
-          } else if (alreadyWithCarrier) {
-            preservedCarrierCount++;
-          }
-        } else if (remoteStatus === "cancelled") {
-          if (!preserveLocalStatus) {
-            if (updatedOrder.status !== "ملغي") {
-              updatedOrder.status = "ملغي";
-              updatedOrder.cancelledAt = remote?.responded_at || nowIso;
-              updatedOrder.cancelledVia = "Confirm It";
-              updatedOrder.cancellationReason = updatedOrder.cancellationReason || "ألغى العميل الطلب عبر Confirm It";
-              appendNote("[Confirm It] تم إلغاء الطلب آلياً عبر Confirm It");
-              existingLogs.push({
-                id: `ci_sync_${Date.now()}_${idx}`,
-                timestamp: remote?.responded_at || nowIso,
-                action: "cancelled",
-                note: "إلغاء آلي عبر Confirm It",
-                performedBy: "Confirm It"
-              });
-              cancelledCount++;
-              statusTransitioned = true;
-            }
-          } else if (alreadyWithCarrier) {
-            preservedCarrierCount++;
-          }
-        } else if (remoteStatus === "unreachable") {
-          if (!preserveLocalStatus && ["جاري_المراجعة", "مؤجل", "مجدول"].includes(String(currentOrder.status || ""))) {
-            updatedOrder.status = "في_انتظار_المكالمة";
-            appendNote("[Confirm It] لم يرد العميل على رسائل ومكالمات Confirm It (Unreachable)");
-            existingLogs.push({
-              id: `ci_sync_${Date.now()}_${idx}`,
-              timestamp: nowIso,
-              action: "unreachable",
-              note: "لم يرد العميل عبر Confirm It",
-              performedBy: "Confirm It"
-            });
-            unreachableCount++;
-            statusTransitioned = true;
-          }
-        }
-      }
-
-      if (remoteHelpRequested && !prevSync.helpRequested) {
-        if (!preserveLocalStatus) {
-          updatedOrder.status = "في_انتظار_المكالمة";
-          statusTransitioned = true;
-        }
-        appendNote("[Confirm It] العميل ضغط «طلب الدعم» على واتساب (طلب مساعدة)");
-        existingLogs.push({
-          id: `ci_sync_sup_${Date.now()}_${idx}`,
-          timestamp: nowIso,
-          action: "support_requested",
-          note: "طلب العميل مساعدة / تواصل مع الدعم عبر Confirm It",
-          performedBy: "Confirm It"
-        });
-      }
-
-      updatedOrder.confirmationLogs = existingLogs;
-      updatedOrder.confirmItSync = {
-        status: prevSync.status || "sent",
-        sentAt: prevSync.sentAt || remote?.created_at || nowIso,
-        orderNumberSent: prevSync.orderNumberSent || extRef,
-        statusCode: prevSync.statusCode || 201,
-        remoteStatus,
-        remoteUpdatedAt: remote?.responded_at || nowIso,
-        confirmItOrderId: typeof remote?.id === "number" ? remote.id : prevSync.confirmItOrderId,
-        helpRequested: remoteHelpRequested || Boolean(prevSync.helpRequested)
-      };
-      if (statusTransitioned) {
-        updatedOrder.updatedAt = nowIso;
+      if (transition.shouldAutoCreateBosta) {
+        const created = await maybeAutoCreateBostaForConfirmIt(updatedOrder, targetStoreDoc.settings, idx);
+        if (created) bostaAutoCreatedCount++;
       }
 
       orders[idx] = updatedOrder;
+      const orderPatch = buildConfirmItOrderPatch(updatedOrder);
+      updatedOrderPatches.push(orderPatch);
+      syncedOrderSnapshots.push(orderPatch);
       updatedCount++;
     }
 
@@ -4926,10 +5086,9 @@ async function startServer() {
       if (targetStoreDoc.settings?.platformConfigs?.confirmit) {
         targetStoreDoc.settings.platformConfigs.confirmit.lastSync = new Date().toLocaleString("ar-EG");
       }
-      await saveStoreDataToD1(cfD1, storeId, targetStoreDoc);
-      storeCache.delete(storeId);
+      await saveConfirmItStoreData(storeId, targetStoreDoc);
       console.log(
-        `[CONFIRMIT-SYNC] Store ${storeId}: synced ${updatedCount} order(s) (confirmed=${confirmedCount}, cancelled=${cancelledCount}, unreachable=${unreachableCount}, carrierPreserved=${preservedCarrierCount})`
+        `[CONFIRMIT-SYNC] Store ${storeId}: synced ${updatedCount} order(s) (confirmed=${confirmedCount}, cancelled=${cancelledCount}, unreachable=${unreachableCount}, carrierPreserved=${preservedCarrierCount}, bostaAutoCreated=${bostaAutoCreatedCount})`
       );
     }
 
@@ -4941,22 +5100,161 @@ async function startServer() {
       cancelledCount,
       unreachableCount,
       preservedCarrierCount,
+      updatedOrders: updatedOrderPatches,
+      syncedOrders: syncedOrderSnapshots,
       maskedUrl: cfg.resolved.maskedUrl
     };
+  };
+
+  app.post("/api/v1/confirmit/connect-session", async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const storeId = String(body?.storeId || "").trim();
+      const email = String(body?.email || "").trim();
+      const password = String(body?.password || "");
+      const targetKeyOrUrl = String(body?.targetKeyOrUrl || "").trim();
+      if (!storeId) return c.json({ success: false, error: "storeId مطلوب" }, 400);
+
+      const access = await requireConfirmItStoreAccess(c, storeId);
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
+
+      const storeDoc = await loadConfirmItStoreData(storeId);
+      if (!storeDoc) return c.json({ success: false, error: "المتجر غير موجود" }, 404);
+
+      const resolved = targetKeyOrUrl
+        ? resolveConfirmItTarget(targetKeyOrUrl)
+        : resolveConfirmItConfigFromSettings(storeDoc.settings).resolved;
+      if (!resolved.valid || !resolved.url) {
+        return c.json({ success: false, error: resolved.error || "يرجى إدخال معرّف متجر Confirm It أولاً." }, 400);
+      }
+
+      const loginRes = await signInConfirmItSession({
+        email,
+        password,
+        ordersEndpointUrl: resolved.url
+      });
+      if (!loginRes.ok || !loginRes.sessionCookie) {
+        return c.json({
+          success: false,
+          statusCode: loginRes.statusCode,
+          error: loginRes.error || "فشل ربط حساب Confirm It."
+        }, loginRes.statusCode === 401 ? 401 : 400);
+      }
+
+      const nowIso = new Date().toISOString();
+      const existingCi = storeDoc.settings?.confirmItConfig || {};
+      const callbackSecret = String(existingCi.callbackSecret || "").trim() || generateConfirmItSecretHex(24);
+      storeDoc.settings = {
+        ...(storeDoc.settings || {}),
+        confirmItConfig: {
+          ...existingCi,
+          isActive: true,
+          storeKey: resolved.storeKey,
+          endpointUrl: resolved.url,
+          sessionCookie: loginRes.sessionCookie,
+          sessionConnectedEmail: email,
+          sessionConnectedAt: nowIso,
+          callbackSecret
+        }
+      };
+      await saveConfirmItStoreData(storeId, storeDoc);
+
+      const syncResult = await syncConfirmItStatusesForStore(storeId, storeDoc);
+      return c.json({
+        success: true,
+        sessionConnected: true,
+        sessionConnectedEmail: email,
+        sessionConnectedAt: nowIso,
+        callbackSecret,
+        ordersCount: loginRes.ordersCount ?? 0,
+        syncResult,
+        message: `تم ربط حساب Confirm It بنجاح ومزامنة ${syncResult.updatedCount || 0} طلب.`
+      });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || "تعذر ربط جلسة Confirm It" }, 500);
+    }
+  });
+
+  app.post("/api/v1/confirmit/disconnect-session", async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const storeId = String(body?.storeId || "").trim();
+      if (!storeId) return c.json({ success: false, error: "storeId مطلوب" }, 400);
+
+      const access = await requireConfirmItStoreAccess(c, storeId);
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
+
+      const storeDoc = await loadConfirmItStoreData(storeId);
+      if (!storeDoc) return c.json({ success: false, error: "المتجر غير موجود" }, 404);
+
+      const existingCi = storeDoc.settings?.confirmItConfig || {};
+      const { sessionCookie: _c, sessionConnectedEmail: _e, sessionConnectedAt: _a, ...restCi } = existingCi;
+      storeDoc.settings = {
+        ...(storeDoc.settings || {}),
+        confirmItConfig: {
+          ...restCi,
+          __clearSessionCookie: true
+        }
+      };
+      await saveConfirmItStoreData(storeId, storeDoc);
+      return c.json({ success: true, sessionConnected: false });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || "تعذر فصل جلسة Confirm It" }, 500);
+    }
+  });
+
+  app.post("/api/v1/confirmit/webhook-secret", async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const storeId = String(body?.storeId || "").trim();
+      if (!storeId) return c.json({ success: false, error: "storeId مطلوب" }, 400);
+
+      const access = await requireConfirmItStoreAccess(c, storeId);
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
+
+      const storeDoc = await loadConfirmItStoreData(storeId);
+      if (!storeDoc) return c.json({ success: false, error: "المتجر غير موجود" }, 404);
+
+      const existingCi = storeDoc.settings?.confirmItConfig || {};
+      const nextSecret = body?.rotate || !existingCi.callbackSecret
+        ? generateConfirmItSecretHex(24)
+        : String(existingCi.callbackSecret).trim();
+      storeDoc.settings = {
+        ...(storeDoc.settings || {}),
+        confirmItConfig: {
+          ...existingCi,
+          callbackSecret: nextSecret
+        }
+      };
+      await saveConfirmItStoreData(storeId, storeDoc);
+      return c.json({ success: true, callbackSecret: nextSecret });
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || "تعذر إنشاء رمز Webhook لـ Confirm It" }, 500);
+    }
+  });
+
+  const handleConfirmItSyncRequest = async (c: any, storeId: string) => {
+    if (!storeId) return c.json({ success: false, error: "storeId مطلوب" }, 400);
+    const access = await requireConfirmItStoreAccess(c, storeId);
+    if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
+    const res = await syncConfirmItStatusesForStore(storeId);
+    const httpStatus = res.success || res.skipped
+      ? 200
+      : res.statusCode === 401
+      ? 401
+      : res.statusCode === 404
+      ? 404
+      : res.statusCode && res.statusCode >= 400 && res.statusCode < 500
+      ? 400
+      : 502;
+    return c.json(res, httpStatus as any);
   };
 
   app.post("/api/v1/confirmit/sync-statuses", async (c) => {
     try {
       const body = await c.req.json().catch(() => ({}));
       const storeId = String(body?.storeId || c.req.query("storeId") || "").trim();
-      if (!storeId) {
-        return c.json({ success: false, error: "storeId مطلوب" }, 400);
-      }
-      const access = await requireConfirmItStoreAccess(c, storeId);
-      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
-      const res = await syncConfirmItStatusesForStore(storeId);
-      const httpStatus = res.success || res.skipped ? 200 : res.statusCode === 404 ? 404 : (res.statusCode && res.statusCode >= 400 && res.statusCode < 500 ? 400 : 502);
-      return c.json(res, httpStatus);
+      return handleConfirmItSyncRequest(c, storeId);
     } catch (err: any) {
       return c.json({ success: false, error: err?.message || "فشل مزامنة حالات Confirm It" }, 500);
     }
@@ -4965,14 +5263,7 @@ async function startServer() {
   app.get("/api/v1/confirmit/sync-statuses", async (c) => {
     try {
       const storeId = String(c.req.query("storeId") || "").trim();
-      if (!storeId) {
-        return c.json({ success: false, error: "storeId مطلوب" }, 400);
-      }
-      const access = await requireConfirmItStoreAccess(c, storeId);
-      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
-      const res = await syncConfirmItStatusesForStore(storeId);
-      const httpStatus = res.success || res.skipped ? 200 : res.statusCode === 404 ? 404 : (res.statusCode && res.statusCode >= 400 && res.statusCode < 500 ? 400 : 502);
-      return c.json(res, httpStatus);
+      return handleConfirmItSyncRequest(c, storeId);
     } catch (err: any) {
       return c.json({ success: false, error: err?.message || "فشل مزامنة حالات Confirm It" }, 500);
     }
@@ -8536,11 +8827,53 @@ Rules:
       // Calculate Cash On Delivery (COD)
       let codAmount = 0;
       if (order.paymentStatus !== "مدفوع") {
-        const total = order.totalPrice !== undefined 
-          ? order.totalPrice 
-          : ((order.productPrice || 0) + (order.shippingFee || 0));
-        const advance = order.advancePayment || 0;
-        codAmount = Math.max(0, total - advance);
+        const hasOverride =
+          order.totalAmountOverride !== undefined &&
+          order.totalAmountOverride !== null &&
+          String(order.totalAmountOverride).trim() !== "";
+        if (hasOverride) {
+          codAmount = Math.max(0, Math.round(Number(order.totalAmountOverride) || 0));
+        } else if (
+          order.shipmentType === "cash_collection" &&
+          (order.cashCollectionAmount !== undefined || order.customShipmentPrice !== undefined)
+        ) {
+          const baseCash = Number(order.cashCollectionAmount ?? order.customShipmentPrice ?? 0) || 0;
+          const shipping = Number(order.shippingFee) || 0;
+          const discount = Number(order.discount) || 0;
+          const advance = Number(order.advancePayment) || 0;
+          codAmount = Math.max(0, Math.round(baseCash + shipping - discount - advance));
+        } else if (order.productPrice !== undefined || order.maintenanceCost !== undefined) {
+          const isDeferPickup = order.shipmentType === "maintenance_pickup" && order.deferPaymentToReturn;
+          if (isDeferPickup) {
+            codAmount = 0;
+          } else {
+            const basePrice = order.orderType === "maintenance"
+              ? (Number(order.maintenanceCost) || Number(order.productPrice) || 0)
+              : (Number(order.productPrice) || 0);
+            const shipping = Number(order.shippingFee) || 0;
+            const tax = Number(order.tax) || 0;
+            const inspection =
+              order.includeInspectionFee !== false &&
+              order.allowOpenShipment !== false &&
+              order.inspectionFeePaidByCustomer !== false
+                ? Math.max(0, Number(order.inspectionFee) || 0)
+                : 0;
+            const discount = Number(order.discount) || 0;
+            const advance = Number(order.advancePayment) || 0;
+            const credit = Number(order.creditAmount) || 0;
+            const returnCash =
+              order.returnCashToCustomer && order.cashToReturnAmount
+                ? Number(order.cashToReturnAmount) || 0
+                : 0;
+            codAmount = Math.max(
+              0,
+              Math.round(basePrice + shipping + tax + inspection - discount - advance - credit - returnCash)
+            );
+          }
+        } else if (order.totalPrice !== undefined && order.totalPrice !== null) {
+          // totalPrice is already net COD when stored from order creation/edit
+          codAmount = Math.max(0, Math.round(Number(order.totalPrice) || 0));
+        }
       }
 
       // Clean phone number: format as Egyptian 11-digit (e.g. 010xxxxxxxx)
@@ -8570,29 +8903,90 @@ Rules:
         deliveryType = 10; // 10 represents standard Deliver
       }
 
-      // Package specs
-      let description = order.productName || 'منتجات المتجر';
+      // Package specs (respect merchant AWB description format preference)
+      let description =
+        (order.shipmentType === 'cash_collection' && (order.cashCollectionReason || order.shipmentDescription)) ||
+        order.shipmentDescription ||
+        order.productName ||
+        (order.shipmentType === 'cash_collection' ? 'بوليصة تحصيل نقدي من العميل' : 'منتجات المتجر');
       let itemsCount = 1;
+      const descFormat: 'inline_plus' | 'newline' | 'braces_bullet' =
+        config?.awbDescriptionFormat === 'newline' || config?.awbDescriptionFormat === 'braces_bullet'
+          ? config.awbDescriptionFormat
+          : 'inline_plus';
       if (order.items && Array.isArray(order.items) && order.items.length > 0) {
-        description = order.items.map((it: any) => `${it.name || it.productName || ''}${it.variantDescription || it.variantName ? ` (${it.variantDescription || it.variantName})` : ''} × ${it.quantity || 1}`).join(' + ');
+        const formattedItems = order.items.map((it: any) => {
+          const itemStr = `${it.name || it.productName || ''}${it.variantDescription || it.variantName ? ` (${it.variantDescription || it.variantName})` : ''} × ${it.quantity || 1}`.trim();
+          return descFormat === 'braces_bullet' ? `{${itemStr}}` : itemStr;
+        });
+        description =
+          descFormat === 'newline'
+            ? formattedItems.join('\n')
+            : descFormat === 'braces_bullet'
+              ? formattedItems.join(' • ')
+              : formattedItems.join(' + ');
         itemsCount = order.items.reduce((s: number, it: any) => s + (Number(it.quantity) || 1), 0);
       }
 
-      // Bosta allow to open package support
-      const deliveryImageUrls = [
-        ...(Array.isArray(order.images) ? order.images : []),
-        ...(Array.isArray(order.items) ? order.items.flatMap((it: any) => [it.image, it.imageUrl, ...(Array.isArray(it.images) ? it.images : [])]) : [])
-      ].filter((url: any): url is string => typeof url === "string" && /^https?:\/\//i.test(url.trim())).slice(0, 10);
-      
-      const allowToOpenPackage = (
+      const resolvedPackageType = order.bostaPackageType || config?.defaultPackageType || "Parcel";
+      const resolvedPackageSize = order.bostaPackageSize || config?.defaultPackageSize || "SMALL";
+      const parcelsCount = Math.max(1, Math.round(Number(order.bostaParcelsCount) || 1));
+      if (parcelsCount > 1 && !String(description).includes('عدد الطرود')) {
+        description = `${description} [عدد الطرود: ${parcelsCount} طرد]`;
+      }
+
+      // Bosta allow to open package support (Bosta error 2150 requires 1-10 valid public image URLs whenever allowToOpenPackage is true)
+      const explicitShippingImages = [
+        ...(Array.isArray((order as any).shippingImages) ? (order as any).shippingImages : []),
+        ...(Array.isArray(order.items)
+          ? order.items.flatMap((it: any) => (Array.isArray(it.shippingImages) ? it.shippingImages : []))
+          : [])
+      ].filter((u: any) => typeof u === "string" && u.trim().length > 0);
+
+      const rawCandidateImages = explicitShippingImages.length > 0
+        ? explicitShippingImages
+        : [
+            ...(Array.isArray(order.images) ? order.images : []),
+            (order as any).thumbnail,
+            (order as any).productImage,
+            (order as any).imageUrl,
+            ...(Array.isArray(order.items)
+              ? order.items.flatMap((it: any) => [
+                  it.thumbnail,
+                  it.image,
+                  it.imageUrl,
+                  ...(Array.isArray(it.images) ? it.images : [])
+                ])
+              : [])
+          ];
+      const deliveryImageUrls = Array.from(
+        new Set(
+          rawCandidateImages
+            .map((u: any) => (typeof u === "string" ? u.trim() : ""))
+            .filter(Boolean)
+            .map((u: string) => (u.startsWith("/images/") ? `https://abdomedi.com${u}` : u))
+            .filter((u: string) => /^https?:\/\//i.test(u) && !u.includes("localhost") && !u.includes("127.0.0.1"))
+        )
+      ).slice(0, 10);
+
+      const policyDefaultAllowOpen =
+        config?.openPackagePolicy === 'reject'
+          ? false
+          : config?.openPackagePolicy === 'accept'
+            ? true
+            : config?.allowToOpenPackage !== undefined
+              ? Boolean(config.allowToOpenPackage)
+              : true;
+
+      const requestedAllowToOpenPackage = (
         order.allowOpenShipment !== undefined ? Boolean(order.allowOpenShipment) :
         order.includeInspectionFee !== undefined ? Boolean(order.includeInspectionFee) :
         order.allowToOpenPackage !== undefined ? Boolean(order.allowToOpenPackage) :
         order.allowOpenPackage !== undefined ? Boolean(order.allowOpenPackage) :
         order.openPackage !== undefined ? Boolean(order.openPackage) :
-        config?.allowToOpenPackage !== undefined ? Boolean(config.allowToOpenPackage) :
-        true
+        policyDefaultAllowOpen
       );
+      const allowToOpenPackage = requestedAllowToOpenPackage && deliveryImageUrls.length > 0;
 
       // Orders can come from the form, imported platforms, or older persisted
       // records. Accept both camelCase/snake_case and a previously saved
@@ -8705,10 +9099,11 @@ Rules:
       const bostaPayload: any = {
         type: deliveryType,
         specs: {
-          packageType: config?.defaultPackageType || "Parcel",
-          size: config?.defaultPackageSize || "SMALL",
+          packageType: resolvedPackageType,
+          size: resolvedPackageSize,
           packageDetails: {
             itemsCount: itemsCount,
+            ...(parcelsCount > 1 ? { parcelsCount, numberOfParcels: parcelsCount } : {}),
             description: description.substring(0, 200),
             goodsValue: totalGoodsValue,
             declaredValue: totalGoodsValue,
@@ -8726,18 +9121,31 @@ Rules:
         declaredValue: totalGoodsValue,
         packageValue: totalGoodsValue,
         cod: codAmount,
-        dropOffAddress: {
-          firstLine: customerAddressLine,
-          secondLine: String((order as any).customerAddressDetails || (order as any).addressDetails || specificArea || "غير محدد").substring(0, 120),
-          city: bostaLocationInfo.cityName || city,
-          cityId: resolvedCityId,
-          districtName: resolvedDistrictName || undefined,
-          districtId: resolvedDistrictId,
-          zoneId: resolvedZoneId,
-          buildingNumber: (order.buildingNumber || (order as any).building) ? String(order.buildingNumber || (order as any).building) : "1",
-          floor: (order.floor || (order as any).floorNumber) ? String(order.floor || (order as any).floorNumber) : "1",
-          apartment: (order.apartment || (order as any).apartmentNumber) ? String(order.apartment || (order as any).apartmentNumber) : "1"
-        },
+        dropOffAddress: (() => {
+          const explicitLandmark = String(
+            (order as any).landmark ||
+            (order as any).addressLandmark ||
+            (order as any).customerLandmark ||
+            (order as any).customerAddressDetails ||
+            (order as any).addressDetails ||
+            ""
+          ).trim();
+          const explicitBuilding = String(order.buildingNumber || (order as any).building || "").trim();
+          const explicitFloor = String(order.floor || (order as any).floorNumber || "").trim();
+          const explicitApartment = String(order.apartment || (order as any).apartmentNumber || "").trim();
+          return {
+            firstLine: customerAddressLine,
+            ...(explicitLandmark ? { secondLine: explicitLandmark.substring(0, 120) } : {}),
+            city: bostaLocationInfo.cityName || city,
+            cityId: resolvedCityId,
+            districtName: resolvedDistrictName || undefined,
+            districtId: resolvedDistrictId,
+            zoneId: resolvedZoneId,
+            ...(explicitBuilding ? { buildingNumber: explicitBuilding } : {}),
+            ...(explicitFloor ? { floor: explicitFloor } : {}),
+            ...(explicitApartment ? { apartment: explicitApartment } : {}),
+          };
+        })(),
         receiver: {
           firstName: firstName,
           lastName: lastName,
@@ -8746,10 +9154,42 @@ Rules:
           email: order.customerEmail || undefined
         },
         businessReference: order.orderNumber ? String(order.orderNumber) : String(order.id),
-        notes: order.notes ? String(order.notes).substring(0, 250) : '',
+        notes: (() => {
+          const rawWaybillNote = String((order as any).shippingNotes || (order as any).deliveryNotes || order.notes || "");
+          const cleanedNote = rawWaybillNote
+            .split(/\r?\n/)
+            .map((line) => line.replace(/\[(?:Confirm It|واتساب|Akked|أكّد|تأكيد|مساعد الاعتراضات)\][^\n|]*/gi, "").trim())
+            .filter(Boolean)
+            .join(" - ");
+          const multiParcelPrefix = parcelsCount > 1 ? `[شحنة متعددة الطرود: ${parcelsCount} طرد] ` : "";
+          return `${multiParcelPrefix}${cleanedNote}`.trim().substring(0, 250);
+        })(),
         allowToOpenPackage,
         webhookUrl: webhookEndpoint
       };
+
+      // Attach returnSpecs for Exchange (Type 30) and Customer Return Pickup (Type 25)
+      if (deliveryType === 30 || deliveryType === 25) {
+        const returnDescription = String(
+          order.bostaReturnDescription ||
+          order.exchangeDetails ||
+          order.returnReason ||
+          order.shipmentDescription ||
+          `مرتجع من العميل - ${description}`
+        ).trim().substring(0, 200);
+        const returnItemsCount = Math.max(
+          1,
+          Math.round(Number(order.bostaReturnItemsCount) || itemsCount || 1)
+        );
+        bostaPayload.returnSpecs = {
+          packageType: resolvedPackageType,
+          size: resolvedPackageSize,
+          packageDetails: {
+            itemsCount: returnItemsCount,
+            description: returnDescription,
+          },
+        };
+      }
 
       // Bosta's official format requires districtId, or districtName together
       // with cityId. Validate the final payload before making the API call so
@@ -8785,19 +9225,22 @@ Rules:
         order.enableFlexShip ||
         order.isFlexShipEnabled ||
         order.flexShip ||
-        order.flexShippingInfo?.isOrderEligible
+        order.flexShippingInfo?.isOrderEligible ||
+        (config?.flexShipEnabledOnOpenPackage && allowToOpenPackage)
       );
 
       if (isFlexShip) {
-        const flexFee = Number(
+        const rawFlexFee = Number(
           order.flexShipFee ??
           order.flexShippingAmount ??
           order.flexShippingInfo?.amountToBeCollected ??
-          100
+          config?.bostaFlexShipAmount ??
+          75
         );
+        const clampedFlexFee = rawFlexFee > 0 ? Math.min(250, rawFlexFee) : 75;
         bostaPayload.flexShippingInfo = {
           isOrderEligible: true,
-          amountToBeCollected: flexFee > 0 ? flexFee : 100
+          amountToBeCollected: clampedFlexFee
         };
       }
 
@@ -8808,10 +9251,158 @@ Rules:
         };
       }
 
-      // Business Location ID validation
-      let effectiveBusinessLocationId = order.bostaBusinessLocationId || config?.defaultBusinessLocationId || config?.businessLocationId;
-      if (!effectiveBusinessLocationId && config?.businessLocations && Array.isArray(config.businessLocations) && config.businessLocations.length > 0) {
-        const validLoc = config.businessLocations.find((l: any) => isValidBostaReferenceId(l.id) || isValidBostaReferenceId(l._id));
+      const isStaging = config?.environment === 'staging';
+      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+
+      // Business Location ID validation & Official Bosta Brand Manager (مدير المتاجر) Resolution
+      const normalizeBrandText = (val: any): string =>
+        String(val || "")
+          .trim()
+          .toLowerCase()
+          .replace(/[أإآ]/g, "ا")
+          .replace(/ة/g, "ه")
+          .replace(/ى/g, "ي")
+          .replace(/\s+/g, " ");
+
+      const configuredBrands = Array.isArray(config?.bostaBrands) ? config.bostaBrands : [];
+      const defaultConfiguredBrand = config?.defaultBrandId
+        ? configuredBrands.find((b: any) => b && !b.isArchived && (b._id === config.defaultBrandId || b.id === config.defaultBrandId))
+        : undefined;
+      const orderBrandName = String(
+        (order as any).subSenderName ||
+        (order as any).merchantBrandName ||
+        (order as any).merchantName ||
+        (order as any).storeName ||
+        config?.defaultBrandName ||
+        defaultConfiguredBrand?.brandName ||
+        defaultConfiguredBrand?.name ||
+        config?.storeName ||
+        ""
+      ).trim();
+      const explicitBrandId = String((order as any).bostaBrandId || config?.defaultBrandId || "").trim();
+      const normOrderBrand = normalizeBrandText(orderBrandName);
+      const businessLocationsList = Array.isArray(config?.businessLocations) ? config.businessLocations : [];
+
+      let matchedBrandLocationId: string | undefined;
+      if (normOrderBrand && businessLocationsList.length > 0) {
+        const exactBrandLoc = businessLocationsList.find((l: any) => {
+          const lid = l?._id || l?.id || l?.businessLocationId;
+          if (!isValidBostaReferenceId(lid)) return false;
+          return normalizeBrandText(l?.locationName || l?.name) === normOrderBrand;
+        });
+        if (exactBrandLoc) {
+          matchedBrandLocationId = exactBrandLoc._id || exactBrandLoc.id || exactBrandLoc.businessLocationId;
+        } else {
+          const partialBrandLoc = businessLocationsList.find((l: any) => {
+            const lid = l?._id || l?.id || l?.businessLocationId;
+            if (!isValidBostaReferenceId(lid)) return false;
+            const locName = normalizeBrandText(l?.locationName || l?.name);
+            return locName.length >= 4 && (normOrderBrand.includes(locName) || locName.includes(normOrderBrand));
+          });
+          if (partialBrandLoc) {
+            matchedBrandLocationId = partialBrandLoc._id || partialBrandLoc.id || partialBrandLoc.businessLocationId;
+          }
+        }
+      }
+
+      // Fetch live brands from Bosta Brand Manager (/api/v2/businesses/brands)
+      let liveBrands: any[] = Array.isArray(config?.bostaBrands) ? config.bostaBrands : [];
+      if (apiKey && (orderBrandName || explicitBrandId)) {
+        try {
+          const brandsRes = await safeBostaFetch(`${baseUrl}/api/v2/businesses/brands`, {
+            headers: { "Authorization": apiKey }
+          });
+          if (brandsRes.ok && brandsRes.data) {
+            const rawBrands = brandsRes.data?.data?.list || brandsRes.data?.data || brandsRes.data?.brands || brandsRes.data;
+            if (Array.isArray(rawBrands)) {
+              liveBrands = rawBrands;
+            }
+          }
+        } catch {
+          // Non-blocking fallback to configured brands
+        }
+      }
+
+      const activeBrands = liveBrands.filter((b: any) => b && !b.isArchived && (b._id || b.id));
+      let resolvedBrand: any = undefined;
+      if (explicitBrandId) {
+        resolvedBrand = activeBrands.find((b: any) => (b._id || b.id) === explicitBrandId);
+      }
+      if (!resolvedBrand && normOrderBrand) {
+        resolvedBrand =
+          activeBrands.find((b: any) => normalizeBrandText(b.brandName || b.name) === normOrderBrand) ||
+          activeBrands.find((b: any) => {
+            const bn = normalizeBrandText(b.brandName || b.name);
+            return bn.length >= 4 && (normOrderBrand.includes(bn) || bn.includes(normOrderBrand));
+          });
+      }
+
+      // Auto-create the brand on Bosta Brand Manager if not present yet
+      if (!resolvedBrand && orderBrandName && apiKey) {
+        try {
+          const candidateReturnLocId =
+            (isValidBostaReferenceId(order.bostaReturnLocationId) ? order.bostaReturnLocationId : undefined) ||
+            matchedBrandLocationId ||
+            (isValidBostaReferenceId(order.bostaBusinessLocationId) ? order.bostaBusinessLocationId : undefined) ||
+            (isValidBostaReferenceId(config?.defaultReturnLocationId) ? config.defaultReturnLocationId : undefined) ||
+            (isValidBostaReferenceId(config?.defaultBusinessLocationId) ? config.defaultBusinessLocationId : undefined);
+          const createBrandRes = await safeBostaFetch(`${baseUrl}/api/v2/businesses/brands`, {
+            method: "POST",
+            headers: { "Authorization": apiKey },
+            body: JSON.stringify({
+              brandName: orderBrandName.slice(0, 20),
+              ...(candidateReturnLocId ? { returnLocationId: candidateReturnLocId } : {})
+            })
+          });
+          if (createBrandRes.ok && createBrandRes.data) {
+            const created = createBrandRes.data?.data || createBrandRes.data;
+            if (created && (created._id || created.id)) {
+              resolvedBrand = created;
+            }
+          }
+        } catch {
+          // Non-blocking best-effort brand creation
+        }
+      }
+
+      const resolvedBrandId =
+        resolvedBrand?._id ||
+        resolvedBrand?.id ||
+        (isValidBostaReferenceId(explicitBrandId) ? explicitBrandId : undefined);
+      if (resolvedBrandId) {
+        bostaPayload.brandId = resolvedBrandId;
+      }
+
+      if (resolvedBrand && !resolvedBrand.returnLocationId && resolvedBrandId && apiKey) {
+        try {
+          const detailRes = await safeBostaFetch(`${baseUrl}/api/v2/businesses/brands/${encodeURIComponent(resolvedBrandId)}`, {
+            headers: { "Authorization": apiKey }
+          });
+          if (detailRes.ok && detailRes.data) {
+            const detail = detailRes.data?.data || detailRes.data;
+            const detailRetId = detail?.returnLocation?._id || detail?.returnLocationId;
+            if (detailRetId) {
+              resolvedBrand.returnLocationId = detailRetId;
+            }
+          }
+        } catch {
+          // Non-blocking fallback
+        }
+      }
+
+      const resolvedBrandReturnLocId = isValidBostaReferenceId(resolvedBrand?.returnLocationId || resolvedBrand?.returnLocation?._id)
+        ? (resolvedBrand.returnLocationId || resolvedBrand.returnLocation?._id)
+        : undefined;
+
+      let effectiveBusinessLocationId =
+        resolvedBrandReturnLocId ||
+        matchedBrandLocationId ||
+        order.bostaBusinessLocationId ||
+        (order as any).businessLocationId ||
+        config?.defaultBusinessLocationId ||
+        config?.businessLocationId;
+      if (!effectiveBusinessLocationId && businessLocationsList.length > 0) {
+        const validLoc = businessLocationsList.find((l: any) => isValidBostaReferenceId(l.id) || isValidBostaReferenceId(l._id));
         if (validLoc) {
           effectiveBusinessLocationId = validLoc._id || validLoc.id;
         }
@@ -8841,11 +9432,13 @@ Rules:
         };
       }
 
-      // Return Location ID fallback
-      let effectiveReturnLocationId = order.bostaReturnLocationId || config?.defaultReturnLocationId || config?.returnAddress?.businessLocationId;
-      if (!effectiveReturnLocationId && effectiveBusinessLocationId) {
-        effectiveReturnLocationId = effectiveBusinessLocationId;
-      }
+      // Return Location ID prioritization: explicit order return location -> Brand's linked returnLocationId -> pickup location -> default
+      let effectiveReturnLocationId =
+        order.bostaReturnLocationId ||
+        resolvedBrandReturnLocId ||
+        effectiveBusinessLocationId ||
+        config?.defaultReturnLocationId ||
+        config?.returnAddress?.businessLocationId;
 
       // Resolve returnAddress as a fully manual address object to prevent Bosta validation from throwing "returnAddress.firstLine is required".
       // Bosta API v2 expects a physical address structure with firstLine and city for the returnAddress field.
@@ -8864,9 +9457,9 @@ Rules:
             firstLine: returnLine,
             city: normalizeBostaCity(matchedReturnLoc.city || 'Cairo'),
             districtId: matchedReturnLoc.districtId || undefined,
-            buildingNumber: matchedReturnLoc.buildingNumber ? String(matchedReturnLoc.buildingNumber) : "1",
-            floor: matchedReturnLoc.floor ? String(matchedReturnLoc.floor) : "1",
-            apartment: matchedReturnLoc.apartment ? String(matchedReturnLoc.apartment) : "1"
+            ...(matchedReturnLoc.buildingNumber ? { buildingNumber: String(matchedReturnLoc.buildingNumber) } : {}),
+            ...(matchedReturnLoc.floor ? { floor: String(matchedReturnLoc.floor) } : {}),
+            ...(matchedReturnLoc.apartment ? { apartment: String(matchedReturnLoc.apartment) } : {})
           };
           returnAddressResolved = true;
         }
@@ -8886,9 +9479,9 @@ Rules:
             firstLine: returnLine,
             city: normalizeBostaCity(matchedPickupLoc.city || 'Cairo'),
             districtId: matchedPickupLoc.districtId || undefined,
-            buildingNumber: matchedPickupLoc.buildingNumber ? String(matchedPickupLoc.buildingNumber) : "1",
-            floor: matchedPickupLoc.floor ? String(matchedPickupLoc.floor) : "1",
-            apartment: matchedPickupLoc.apartment ? String(matchedPickupLoc.apartment) : "1"
+            ...(matchedPickupLoc.buildingNumber ? { buildingNumber: String(matchedPickupLoc.buildingNumber) } : {}),
+            ...(matchedPickupLoc.floor ? { floor: String(matchedPickupLoc.floor) } : {}),
+            ...(matchedPickupLoc.apartment ? { apartment: String(matchedPickupLoc.apartment) } : {})
           };
           returnAddressResolved = true;
         }
@@ -8903,9 +9496,9 @@ Rules:
             firstLine: returnLine,
             city: normalizeBostaCity(config.returnAddress.city || 'Cairo'),
             districtId: config.returnAddress.districtId || undefined,
-            buildingNumber: config.returnAddress.buildingNumber ? String(config.returnAddress.buildingNumber) : "1",
-            floor: config.returnAddress.floor ? String(config.returnAddress.floor) : "1",
-            apartment: config.returnAddress.apartment ? String(config.returnAddress.apartment) : "1"
+            ...(config.returnAddress.buildingNumber ? { buildingNumber: String(config.returnAddress.buildingNumber) } : {}),
+            ...(config.returnAddress.floor ? { floor: String(config.returnAddress.floor) } : {}),
+            ...(config.returnAddress.apartment ? { apartment: String(config.returnAddress.apartment) } : {})
           };
           returnAddressResolved = true;
         } else if (config?.pickupAddress?.firstLine) {
@@ -8915,9 +9508,9 @@ Rules:
             firstLine: returnLine,
             city: normalizeBostaCity(config.pickupAddress.city || 'Cairo'),
             districtId: config.pickupAddress.districtId || undefined,
-            buildingNumber: config.pickupAddress.buildingNumber ? String(config.pickupAddress.buildingNumber) : "1",
-            floor: config.pickupAddress.floor ? String(config.pickupAddress.floor) : "1",
-            apartment: config.pickupAddress.apartment ? String(config.pickupAddress.apartment) : "1"
+            ...(config.pickupAddress.buildingNumber ? { buildingNumber: String(config.pickupAddress.buildingNumber) } : {}),
+            ...(config.pickupAddress.floor ? { floor: String(config.pickupAddress.floor) } : {}),
+            ...(config.pickupAddress.apartment ? { apartment: String(config.pickupAddress.apartment) } : {})
           };
           returnAddressResolved = true;
         }
@@ -8932,14 +9525,33 @@ Rules:
         };
       }
 
-      const isStaging = config?.environment === 'staging';
-      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
-
       let resResult = await safeBostaFetch(`${baseUrl}/api/v2/deliveries?apiVersion=1`, {
         method: "POST",
         headers: { "Authorization": apiKey },
         body: JSON.stringify(bostaPayload)
       });
+
+      if (!resResult.ok) {
+        const rawErrStr = JSON.stringify(resResult.data || {}).toLowerCase();
+        const errCode = Number(resResult.data?.errorCode || resResult.data?.code || 0);
+        if (
+          errCode === 2150 ||
+          errCode === 2151 ||
+          errCode === 2152 ||
+          rawErrStr.includes("allowtoopenpackage") ||
+          rawErrStr.includes("product images are required") ||
+          rawErrStr.includes("delivery image")
+        ) {
+          console.warn("[BOSTA-RETRY] Product images rejected for allowToOpenPackage (2150/2151/2152). Retrying with allowToOpenPackage=false...");
+          bostaPayload.allowToOpenPackage = false;
+          delete bostaPayload.deliveryImages;
+          resResult = await safeBostaFetch(`${baseUrl}/api/v2/deliveries?apiVersion=1`, {
+            method: "POST",
+            headers: { "Authorization": apiKey },
+            body: JSON.stringify(bostaPayload)
+          });
+        }
+      }
 
       if (!resResult.ok) {
         const rawErrStr = JSON.stringify(resResult.data || {}).toLowerCase();
@@ -9485,6 +10097,9 @@ Rules:
         businessLocationId,
         numberOfParcels,
         packageType,
+        hasFragileItems,
+        hasBigItems,
+        trackingNumbers,
         repeatedData
       } = await c.req.json();
       const apiKey = resolveBostaKey(c, config?.apiKey);
@@ -9493,20 +10108,31 @@ Rules:
         return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
       }
 
-      const effectiveLocationId = businessLocationId || config?.defaultBusinessLocationId || config?.pickupAddress?.businessLocationId;
+      const cleanLocId = (val?: string) => (val && !String(val).startsWith("loc_")) ? String(val).trim() : undefined;
+      const effectiveLocationId = cleanLocId(businessLocationId) || cleanLocId(config?.defaultBusinessLocationId) || cleanLocId(config?.pickupAddress?.businessLocationId);
+
+      const rawPhone = String(contactPerson?.phone || "").trim();
+      const cleanPhone = rawPhone.startsWith("+") ? `+${rawPhone.slice(1).replace(/\D/g, "")}` : rawPhone.replace(/\D/g, "");
+      const rawSecPhone = String(contactPerson?.secPhone || "").trim();
+      const cleanSecPhone = rawSecPhone
+        ? (rawSecPhone.startsWith("+") ? `+${rawSecPhone.slice(1).replace(/\D/g, "")}` : rawSecPhone.replace(/\D/g, ""))
+        : undefined;
 
       const payload: any = {
         scheduledDate: scheduledDate,
         scheduledSlot: scheduledSlot || "10:00 to 13:00",
         contactPerson: {
           name: contactPerson?.name || "مسؤول المتجر",
-          phone: (contactPerson?.phone || '').toString().replace(/\D/g, ''),
-          secPhone: contactPerson?.secPhone ? contactPerson.secPhone.replace(/\D/g, '') : undefined,
-          email: contactPerson?.email || undefined
+          phone: cleanPhone,
+          ...(cleanSecPhone ? { secPhone: cleanSecPhone } : {}),
+          ...(contactPerson?.email ? { email: String(contactPerson.email).trim() } : {})
         },
         notes: notes || "",
-        numberOfParcels: Number(numberOfParcels) || 1,
+        numberOfParcels: Number(numberOfParcels) || (Array.isArray(trackingNumbers) && trackingNumbers.length > 0 ? trackingNumbers.length : 1),
         packageType: packageType || "Normal", // Normal, Light Bulky, Heavy Bulky
+        ...(typeof hasFragileItems === "boolean" ? { hasFragileItems } : {}),
+        ...(typeof hasBigItems === "boolean" ? { hasBigItems } : {}),
+        ...(Array.isArray(trackingNumbers) && trackingNumbers.length > 0 ? { trackingNumbers } : {}),
         repeatedData: repeatedData || {
           repeatedType: "One Time"
         }
@@ -9517,13 +10143,13 @@ Rules:
       } else {
         payload.pickupAddress = {
           firstLine: pickupAddress?.firstLine || "عنوان المتجر الرئيسي",
-          secondLine: pickupAddress?.secondLine || pickupAddress?.districtName || "غير محدد",
+          ...(pickupAddress?.secondLine ? { secondLine: String(pickupAddress.secondLine) } : {}),
           city: normalizeBostaCity(pickupAddress?.city || "Cairo"),
           districtId: pickupAddress?.districtId || undefined,
           zoneId: pickupAddress?.zoneId || undefined,
-          buildingNumber: pickupAddress?.buildingNumber ? String(pickupAddress.buildingNumber) : "1",
-          floor: pickupAddress?.floor ? String(pickupAddress.floor) : "1",
-          apartment: pickupAddress?.apartment ? String(pickupAddress.apartment) : "1"
+          ...(pickupAddress?.buildingNumber ? { buildingNumber: String(pickupAddress.buildingNumber) } : {}),
+          ...(pickupAddress?.floor ? { floor: String(pickupAddress.floor) } : {}),
+          ...(pickupAddress?.apartment ? { apartment: String(pickupAddress.apartment) } : {})
         };
       }
 
@@ -9776,10 +10402,10 @@ Rules:
           locationName: safeAddressString(loc.locationName, "المستودع الرئيسي"),
           districtId: loc.districtId || "zoJP71_5Ca1",
           firstLine: line,
-          buildingNumber: loc.buildingNumber ? String(loc.buildingNumber) : "1",
-          floor: loc.floor ? String(loc.floor) : "1",
-          apartment: loc.apartment ? String(loc.apartment) : "1",
-          secondLine: safeAddressString(loc.secondLine, "")
+          ...(loc.buildingNumber ? { buildingNumber: String(loc.buildingNumber) } : {}),
+          ...(loc.floor ? { floor: String(loc.floor) } : {}),
+          ...(loc.apartment ? { apartment: String(loc.apartment) } : {}),
+          ...(loc.secondLine ? { secondLine: safeAddressString(loc.secondLine, "") } : {})
         };
       });
 
@@ -9947,27 +10573,77 @@ Rules:
   // 8.3.4 Update Delivery (docs.bosta.co/api#/operations/update-delivery)
   app.put("/api/bosta/deliveries/:id", async (c) => {
     try {
-      const id = c.req.param("id");
+      const id = (c.req.param("id") || "").trim();
       const { updatePayload, config } = await c.req.json();
       const apiKey = resolveBostaKey(c, config?.apiKey);
       const isStaging = config?.environment === "staging";
-      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+      const baseUrls = isStaging ? ["https://stg-app.bosta.co"] : ["https://app.bosta.co", "https://api.bosta.co"];
 
       if (!apiKey) {
         return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
       }
 
-      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/deliveries/${encodeURIComponent(id)}`, {
-        method: "PUT",
-        headers: { "Authorization": apiKey },
-        body: JSON.stringify(updatePayload)
-      });
+      const authHeaders: Record<string, string> = {
+        "Authorization": apiKey,
+        "x-api-key": apiKey,
+        "Content-Type": "application/json",
+      };
 
-      if (!resResult.ok) {
-        return c.json({ success: false, error: resResult.data?.message || resResult.rawError || "فشل تعديل الشحنة" }, 500);
+      // If id looks like a numeric tracking number rather than a 24-hex Bosta delivery _id,
+      // resolve its _id first so Bosta's PUT /deliveries/:id endpoint accepts it reliably.
+      let targetDeliveryId = id;
+      if (/^\d+$/.test(id)) {
+        for (const baseUrl of baseUrls) {
+          const lookupRes = await safeBostaFetch(`${baseUrl}/api/v0/deliveries/${encodeURIComponent(id)}`, {
+            headers: authHeaders,
+          });
+          const resolvedObj = lookupRes.data?.data || lookupRes.data?.delivery || lookupRes.data;
+          if (lookupRes.ok && resolvedObj?._id) {
+            targetDeliveryId = String(resolvedObj._id);
+            break;
+          }
+        }
       }
 
-      return c.json({ success: true, delivery: resResult.data?.data || resResult.data, message: "تم تعديل الشحنة بنجاح في بوسطة" });
+      const candidateIds = Array.from(new Set([targetDeliveryId, id].filter(Boolean)));
+      let updatedDelivery: any = null;
+      let lastError = "فشل تعديل الشحنة في بوسطة";
+
+      for (const baseUrl of baseUrls) {
+        if (updatedDelivery) break;
+        for (const candidateId of candidateIds) {
+          if (updatedDelivery) break;
+          const endpoints = [
+            `${baseUrl}/api/v2/deliveries/${encodeURIComponent(candidateId)}`,
+            `${baseUrl}/api/v1/deliveries/${encodeURIComponent(candidateId)}`,
+            `${baseUrl}/api/v0/deliveries/${encodeURIComponent(candidateId)}`,
+          ];
+          for (const url of endpoints) {
+            const resResult = await safeBostaFetch(url, {
+              method: "PUT",
+              headers: authHeaders,
+              body: JSON.stringify(updatePayload),
+            });
+            if (resResult.ok) {
+              updatedDelivery = resResult.data?.data || resResult.data || { _id: candidateId };
+              break;
+            } else if (resResult.data?.message || resResult.rawError) {
+              lastError = resResult.data?.message || resResult.rawError || lastError;
+            }
+          }
+        }
+      }
+
+      if (!updatedDelivery) {
+        return c.json({ success: false, error: lastError }, 500);
+      }
+
+      return c.json({
+        success: true,
+        delivery: updatedDelivery,
+        bostaDeliveryId: updatedDelivery?._id || targetDeliveryId,
+        message: "تم تعديل بيانات البوليصة بنجاح على خوادم بوسطة",
+      });
     } catch (err: any) {
       return c.json({ success: false, error: err.message }, 500);
     }
@@ -10077,28 +10753,59 @@ Rules:
       const apiKey = resolveBostaKey(c, c.req.query("apiKey"));
       const isStaging = c.req.query("staging") === "true";
       const page = c.req.query("page") || "1";
-      const limit = c.req.query("limit") || "20";
+      const perPage = c.req.query("perPage") || c.req.query("limit") || "50";
       const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
 
       if (!apiKey) {
         return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
       }
 
-      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/pickups?page=${page}&limit=${limit}`, {
+      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/pickups?page=${encodeURIComponent(page)}&perPage=${encodeURIComponent(perPage)}`, {
         headers: { "Authorization": apiKey }
       });
 
       if (!resResult.ok) {
-        return c.json({ success: false, error: resResult.data?.message || "تعذر جلب قائمة طلبات الاستلام" }, 500);
+        return c.json({ success: false, error: resResult.data?.message || "تعذر جلب قائمة طلبات الاستلام" }, 400);
       }
 
-      return c.json({ success: true, pickups: resResult.data?.data || resResult.data });
+      const rawData = resResult.data?.data || resResult.data;
+      const list = Array.isArray(rawData)
+        ? rawData
+        : (rawData?.pickups || rawData?.list || []);
+
+      return c.json({ success: true, pickups: Array.isArray(list) ? list : [], data: rawData });
     } catch (err: any) {
       return c.json({ success: false, error: err.message }, 500);
     }
   });
 
-  // 8.3.8 View / Cancel Single Pickup Request (docs.bosta.co/api#/paths/pickups-id/delete)
+  // 8.3.8 View / Cancel Single Pickup Request (docs.bosta.co/api#/paths/pickups-id/get & delete)
+  app.get("/api/bosta/pickups/:id", async (c) => {
+    try {
+      const id = c.req.param("id");
+      const apiKey = resolveBostaKey(c, c.req.query("apiKey"));
+      const isStaging = c.req.query("staging") === "true";
+      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+
+      if (!apiKey) {
+        return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
+      }
+
+      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/pickups/${encodeURIComponent(id)}`, {
+        headers: { "Authorization": apiKey }
+      });
+
+      if (!resResult.ok) {
+        return c.json({ success: false, error: resResult.data?.message || "تعذر جلب تفاصيل طلب الاستلام" }, 400);
+      }
+
+      const pickupData = resResult.data?.data || resResult.data;
+      return c.json({ success: true, pickup: pickupData });
+    } catch (err: any) {
+      return c.json({ success: false, error: err.message }, 500);
+    }
+  });
+
   app.delete("/api/bosta/pickups/:id", async (c) => {
     try {
       const id = c.req.param("id");
@@ -10144,10 +10851,39 @@ Rules:
       });
 
       if (!resResult.ok) {
-        return c.json({ success: false, error: resResult.data?.message || "فشل إضافة موقع الاستلام" }, 500);
+        return c.json({ success: false, error: resResult.data?.message || resResult.rawError || "فشل إضافة موقع الاستلام" }, 400);
       }
 
       return c.json({ success: true, location: resResult.data?.data || resResult.data, message: "تمت إضافة موقع الاستلام بنجاح" });
+    } catch (err: any) {
+      return c.json({ success: false, error: err.message }, 500);
+    }
+  });
+
+  // 8.3.9.0 Update Pickup Location on Bosta
+  app.put("/api/bosta/pickup-locations/:id", async (c) => {
+    try {
+      const id = c.req.param("id");
+      const { location, config } = await c.req.json();
+      const apiKey = resolveBostaKey(c, config?.apiKey);
+      const isStaging = config?.environment === "staging";
+      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+
+      if (!apiKey) {
+        return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
+      }
+
+      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/pickup-locations/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        headers: { "Authorization": apiKey },
+        body: JSON.stringify(location)
+      });
+
+      if (!resResult.ok) {
+        return c.json({ success: false, error: resResult.data?.message || resResult.rawError || "فشل تحديث موقع الاستلام في بوسطة" }, 400);
+      }
+
+      return c.json({ success: true, location: resResult.data?.data || resResult.data, message: "تم تحديث موقع الاستلام بنجاح" });
     } catch (err: any) {
       return c.json({ success: false, error: err.message }, 500);
     }
@@ -10230,6 +10966,213 @@ Rules:
       return c.json({ success: true, products: resResult.data?.data || resResult.data || [] });
     } catch (err: any) {
       return c.json({ success: true, products: [] });
+    }
+  });
+
+  // 8.3.10b Bosta Brand Manager (مدير المتاجر - العلامات التجارية)
+  app.get("/api/bosta/brands", async (c) => {
+    try {
+      const apiKey = resolveBostaKey(c, c.req.query("apiKey"));
+      const isStaging = c.req.query("staging") === "true";
+      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+
+      if (!apiKey) {
+        return c.json({ success: false, brands: [], error: "مفتاح الربط غير متوفر." }, 400);
+      }
+
+      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/businesses/brands`, {
+        headers: { "Authorization": apiKey }
+      });
+
+      if (!resResult.ok) {
+        return c.json({ success: false, brands: [], error: resResult.data?.message || "تعذر جلب العلامات التجارية من بوسطة" }, 400);
+      }
+
+      const rawList = resResult.data?.data?.list || resResult.data?.data || resResult.data?.brands || resResult.data;
+      const baseBrands = Array.isArray(rawList) ? rawList : [];
+      const enrichedBrands = await Promise.all(
+        baseBrands.map(async (b: any) => {
+          const bid = b?._id || b?.id;
+          if (!bid || b.returnLocationId) return b;
+          try {
+            const detailRes = await safeBostaFetch(`${baseUrl}/api/v2/businesses/brands/${encodeURIComponent(bid)}`, {
+              headers: { "Authorization": apiKey }
+            });
+            if (detailRes.ok && detailRes.data) {
+              const detail = detailRes.data?.data || detailRes.data;
+              return {
+                ...b,
+                ...detail,
+                _id: bid,
+                returnLocationId: detail?.returnLocation?._id || detail?.returnLocationId || b?.returnLocationId
+              };
+            }
+          } catch {}
+          return b;
+        })
+      );
+      return c.json({ success: true, brands: enrichedBrands });
+    } catch (err: any) {
+      return c.json({ success: false, brands: [], error: err.message }, 500);
+    }
+  });
+
+  app.post("/api/bosta/brands", async (c) => {
+    try {
+      const { brand, config } = await c.req.json();
+      const apiKey = resolveBostaKey(c, config?.apiKey);
+      const isStaging = config?.environment === "staging";
+      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+
+      if (!apiKey) {
+        return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
+      }
+      const brandName = String(brand?.brandName || "").trim();
+      if (!brandName) {
+        return c.json({ success: false, error: "يرجى إدخال اسم العلامة التجارية / المتجر." }, 400);
+      }
+
+      const payload: any = {
+        brandName: brandName.slice(0, 20),
+        ...(brand?.brandIndustry ? { brandIndustry: brand.brandIndustry } : {}),
+        ...(brand?.returnLocationId ? { returnLocationId: brand.returnLocationId } : {})
+      };
+
+      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/businesses/brands`, {
+        method: "POST",
+        headers: { "Authorization": apiKey },
+        body: JSON.stringify(payload)
+      });
+
+      if (!resResult.ok) {
+        return c.json({ success: false, error: resResult.data?.message || resResult.rawError || "فشل إنشاء العلامة التجارية في بوسطة" }, 400);
+      }
+
+      return c.json({ success: true, brand: resResult.data?.data || resResult.data });
+    } catch (err: any) {
+      return c.json({ success: false, error: err.message }, 500);
+    }
+  });
+
+  app.put("/api/bosta/brands/:id", async (c) => {
+    try {
+      const id = c.req.param("id");
+      const { brand, config } = await c.req.json();
+      const apiKey = resolveBostaKey(c, config?.apiKey);
+      const isStaging = config?.environment === "staging";
+      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+
+      if (!apiKey) {
+        return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
+      }
+
+      const brandName = String(brand?.brandName || "").trim();
+      const payload: any = {
+        ...(brandName ? { brandName: brandName.slice(0, 20) } : {}),
+        ...(brand?.brandIndustry ? { brandIndustry: brand.brandIndustry } : { removeBrandIndustry: true }),
+        ...(brand?.returnLocationId ? { returnLocationId: brand.returnLocationId } : {}),
+        ...(brand?.useBrandLogoOnAwb !== undefined ? { useBrandLogoOnAwb: Boolean(brand.useBrandLogoOnAwb) } : {}),
+        ...(brand?.isBrandLogoUploaded !== undefined ? { isBrandLogoUploaded: Boolean(brand.isBrandLogoUploaded) } : {})
+      };
+
+      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/businesses/brands/${encodeURIComponent(id)}`, {
+        method: "PUT",
+        headers: { "Authorization": apiKey },
+        body: JSON.stringify(payload)
+      });
+
+      if (!resResult.ok) {
+        return c.json({ success: false, error: resResult.data?.message || resResult.rawError || "فشل تحديث العلامة التجارية في بوسطة" }, 400);
+      }
+
+      return c.json({ success: true, brand: resResult.data?.data || resResult.data });
+    } catch (err: any) {
+      return c.json({ success: false, error: err.message }, 500);
+    }
+  });
+
+  app.post("/api/bosta/brands/:id/logo", async (c) => {
+    try {
+      const id = c.req.param("id");
+      const { imageDataUrl, mimeType: rawMimeType, config } = await c.req.json();
+      const apiKey = resolveBostaKey(c, config?.apiKey);
+      const isStaging = config?.environment === "staging";
+      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+
+      if (!apiKey) {
+        return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
+      }
+      if (!imageDataUrl || typeof imageDataUrl !== "string") {
+        return c.json({ success: false, error: "بيانات الصورة غير صالحة." }, 400);
+      }
+
+      const dataUrlMatch = imageDataUrl.match(/^data:([^;]+);base64,(.+)$/);
+      const mimeType = rawMimeType || dataUrlMatch?.[1] || "image/png";
+      const base64Data = dataUrlMatch ? dataUrlMatch[2] : imageDataUrl;
+      const imageBuffer = Buffer.from(base64Data, "base64");
+
+      const signedRes = await safeBostaFetch(
+        `${baseUrl}/api/v2/businesses/brands/${encodeURIComponent(id)}/generate-brand-logo-signed-url-for-upload`,
+        {
+          method: "POST",
+          headers: { "Authorization": apiKey }
+        }
+      );
+
+      if (!signedRes.ok) {
+        return c.json({ success: false, error: signedRes.data?.message || "تعذر الحصول على رابط رفع الشعار من بوسطة" }, 400);
+      }
+
+      const rawSigned = signedRes.data?.data || signedRes.data;
+      const signedUrl = typeof rawSigned === "string"
+        ? rawSigned
+        : (rawSigned?.signedUrl || rawSigned?.url || rawSigned?.data);
+
+      if (!signedUrl || typeof signedUrl !== "string") {
+        return c.json({ success: false, error: "لم تُرجع بوسطة رابط رفع صالح للشعار." }, 400);
+      }
+
+      const uploadRes = await fetch(signedUrl, {
+        method: "PUT",
+        headers: { "Content-Type": mimeType },
+        body: imageBuffer
+      });
+
+      if (!uploadRes.ok) {
+        return c.json({ success: false, error: `فشل رفع صورة الشعار إلى خادم التخزين (${uploadRes.status})` }, 400);
+      }
+
+      return c.json({ success: true });
+    } catch (err: any) {
+      return c.json({ success: false, error: err.message }, 500);
+    }
+  });
+
+  app.patch("/api/bosta/brands/:id/archive-status", async (c) => {
+    try {
+      const id = c.req.param("id");
+      const { isArchived, config } = await c.req.json();
+      const apiKey = resolveBostaKey(c, config?.apiKey);
+      const isStaging = config?.environment === "staging";
+      const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
+
+      if (!apiKey) {
+        return c.json({ success: false, error: "مفتاح الربط غير متوفر." }, 400);
+      }
+
+      const resResult = await safeBostaFetch(`${baseUrl}/api/v2/businesses/brands/${encodeURIComponent(id)}/archive-status`, {
+        method: "PATCH",
+        headers: { "Authorization": apiKey },
+        body: JSON.stringify({ isArchived: Boolean(isArchived) })
+      });
+
+      if (!resResult.ok) {
+        return c.json({ success: false, error: resResult.data?.message || "فشل تحديث حالة أرشفة العلامة التجارية" }, 400);
+      }
+
+      return c.json({ success: true });
+    } catch (err: any) {
+      return c.json({ success: false, error: err.message }, 500);
     }
   });
 
@@ -10872,7 +11815,7 @@ Rules:
     ).toString().trim();
     const effectiveApartment = rawApartment || "-";
 
-    // 3. Shipping Notes: strictly shipping/delivery notes from user, removed any auto-invoice or store string
+    // 3. Shipping Notes: strictly shipping/delivery notes from user, removed any auto-invoice or store string or confirmation log
     const userNotes = [
       order.shippingNotes,
       order.deliveryNotes,
@@ -10880,8 +11823,9 @@ Rules:
       order.customerNotes
     ]
       .filter((n: any) => typeof n === "string" && n.trim().length > 0)
-      .map((n: string) => n.trim())
-      .filter((n: string) => n !== "شحنة متجر تربو" && !n.includes("رقم الفاتورة") && !n.includes("رقم الفاتوره") && !n.includes("طرد تجاري"))
+      .flatMap((n: string) => n.split(/\r?\n/))
+      .map((n: string) => n.replace(/\[(?:Confirm It|واتساب|Akked|أكّد|تأكيد|مساعد الاعتراضات)\][^\n|]*/gi, "").trim())
+      .filter((n: string) => n.length > 0 && n !== "شحنة متجر تربو" && !n.includes("رقم الفاتورة") && !n.includes("رقم الفاتوره") && !n.includes("طرد تجاري"))
       .join(" | ");
 
     // 4. Invoice Number: displayed in top waybill spot, and sent to invoice_number
@@ -11754,7 +12698,14 @@ Rules:
       const codAmount = Number(order.totalPrice || order.productPrice || turboInfo.amount_to_be_collected || 1000.00);
       const invoiceNumber = order.orderNumber || order.invoiceNumber || turboInfo.invoice_number || "238";
       const rawNotes = (order.shippingNotes || order.deliveryNotes || order.notes || order.customerNotes || turboInfo.notes || "").toString().trim();
-      const cleanNotes = rawNotes.replace(/طرد تجاري/g, "").replace(/شحنة متجر تربو/g, "").trim();
+      const cleanNotes = rawNotes
+        .split(/\r?\n/)
+        .map((line: string) => line.replace(/\[(?:Confirm It|واتساب|Akked|أكّد|تأكيد|مساعد الاعتراضات)\][^\n|]*/gi, "").trim())
+        .filter(Boolean)
+        .join(" - ")
+        .replace(/طرد تجاري/g, "")
+        .replace(/شحنة متجر تربو/g, "")
+        .trim();
       const allowOpen = order.allowOpenPackage !== false && config.allowOpenPackage !== false;
 
       // Item contents description
@@ -12212,12 +13163,36 @@ Rules:
 
       let stateValue = "";
       let stateCode: number | null = null;
-      let reason = body?.reason || body?.notes || body?.data?.reason || "";
+      let reason =
+        body?.exceptionReason ||
+        body?.latestExceptionReason ||
+        body?.returnReason ||
+        body?.delayReason ||
+        body?.reason ||
+        body?.notes ||
+        body?.data?.exceptionReason ||
+        body?.data?.reason ||
+        body?.delivery?.exceptionReason ||
+        "";
+      let promiseDate =
+        body?.deliveryPromiseDate ||
+        body?.promiseDate ||
+        body?.nextAttemptDate ||
+        body?.scheduledDate ||
+        body?.rescheduledDate ||
+        body?.data?.deliveryPromiseDate ||
+        body?.delivery?.deliveryPromiseDate ||
+        "";
 
       if (typeof stateObj === "object" && stateObj !== null) {
         stateValue = stateObj.value || stateObj.status || "";
         stateCode = typeof stateObj.code === "number" ? stateObj.code : (stateObj.code ? Number(stateObj.code) : null);
-        if (!reason && stateObj.reason) reason = stateObj.reason;
+        if (!reason && (stateObj.exceptionReason || stateObj.reason)) {
+          reason = stateObj.exceptionReason || stateObj.reason;
+        }
+        if (!promiseDate && (stateObj.deliveryPromiseDate || stateObj.nextAttemptDate)) {
+          promiseDate = stateObj.deliveryPromiseDate || stateObj.nextAttemptDate;
+        }
       } else if (typeof stateObj === "string") {
         stateValue = stateObj;
       }
@@ -12524,7 +13499,7 @@ Rules:
                   }
 
                   // 2. Refund VAT
-                  const bostaVatAmount = Number(currentData.bostaVatAmount) || 0;
+                  const bostaVatAmount = Number(currentData.bostaVatAmount ?? currentData.vatValue) || 0;
                   if (bostaVatAmount > 0) {
                     refundTransactions.push({
                       id: `revert_vat_${orderDoc.id}_${Date.now()}`,
@@ -12594,16 +13569,34 @@ Rules:
           }
 
           const nowIso = new Date().toISOString();
+          const nextTimeline = appendShippingTimeline(currentData, shippingUpdate, eventKey);
+          const explicitBostaAttempts =
+            body?.deliveryAttemptsCount ??
+            body?.attemptsCount ??
+            body?.numberOfAttempts ??
+            body?.data?.deliveryAttemptsCount ??
+            body?.data?.attemptsCount ??
+            body?.delivery?.deliveryAttemptsCount;
+          const nextDeliveryAttempts = deriveDeliveryAttemptsCount({
+            explicitCount: explicitBostaAttempts,
+            timeline: nextTimeline,
+            status: mappedStatus || currentData.status,
+            stateCode,
+            stateValue,
+            previousCount: currentData.deliveryAttempts,
+          });
           const updatePayload: any = {
             shippingAndInsuranceDeducted: currentData.shippingAndInsuranceDeducted || false,
             inspectionFeeDeducted: currentData.inspectionFeeDeducted || false,
             bostaStatus: stateValue || currentData.bostaStatus || "",
             bostaStatusCode: stateCode !== null ? stateCode : (currentData.bostaStatusCode || null),
             bostaReason: reason || currentData.bostaReason || "",
+            bostaPromiseDate: promiseDate || currentData.bostaPromiseDate || "",
             bostaLastWebhookAt: nowIso,
             lastShippingEventAt: eventAt,
             lastShippingEventKey: eventKey,
-            shipmentTimeline: appendShippingTimeline(currentData, shippingUpdate, eventKey),
+            shipmentTimeline: nextTimeline,
+            deliveryAttempts: nextDeliveryAttempts,
             updatedAt: nowIso
           };
 
@@ -12968,6 +13961,20 @@ Rules:
         const oldStatus = currentData.status;
         const newStatus = mappedStatus || oldStatus;
         const nowIso = new Date().toISOString();
+        const nextTimeline = appendShippingTimeline(currentData, shippingUpdate, eventKey);
+        const explicitTurboAttempts =
+          body?.attempts_count ??
+          body?.attemptsCount ??
+          body?.delivery_attempts ??
+          body?.deliveryAttemptsCount;
+        const nextDeliveryAttempts = deriveDeliveryAttemptsCount({
+          explicitCount: explicitTurboAttempts,
+          timeline: nextTimeline,
+          status: mappedStatus || currentData.status,
+          stateCode: turboStatus,
+          stateValue: body.status_text || body.status || body.state,
+          previousCount: currentData.deliveryAttempts,
+        });
 
         const updatePayload: any = {
           turboStatus: turboStatus,
@@ -12978,7 +13985,8 @@ Rules:
           turboLastWebhookAt: nowIso,
           lastShippingEventAt: eventAt,
           lastShippingEventKey: eventKey,
-          shipmentTimeline: appendShippingTimeline(currentData, shippingUpdate, eventKey),
+          shipmentTimeline: nextTimeline,
+          deliveryAttempts: nextDeliveryAttempts,
           updatedAt: nowIso
         };
 

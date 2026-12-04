@@ -10,6 +10,7 @@ import {
   maskConfirmItTarget,
   buildConfirmItOrderPayload,
 } from './confirmit';
+import { getCfAuthToken } from '../services/cloudflareClient';
 
 const RECENT_WEBHOOK_DEDUP = new Map<string, number>();
 const RECENT_CONFIRMIT_DEDUP = new Map<string, number>();
@@ -79,11 +80,15 @@ export const triggerWebhooks = async (
       isOrderPaidOnlineForConfirmIt(order);
     const confirmDedupKey = `${resolvedStoreId}:${orderKey}`;
 
-    if (!skipOnlinePaid && !isRecentlyTriggered(RECENT_CONFIRMIT_DEDUP, confirmDedupKey)) {
+    const cfAuthToken = getCfAuthToken();
+    if (!skipOnlinePaid && cfAuthToken && !isRecentlyTriggered(RECENT_CONFIRMIT_DEDUP, confirmDedupKey)) {
       try {
         const res = await fetch('/api/v1/confirmit/send-order', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${cfAuthToken}`,
+          },
           body: JSON.stringify({
             storeId: resolvedStoreId,
             order,

@@ -17,7 +17,11 @@ import {
 } from 'lucide-react';
 import { Order, OrderItem, OrderStatus, PaymentStatus, Product, Settings, ShippingOption } from '../types';
 import { generateBostaShippingOptions } from '../constants';
-import { SheetAuditRow, normalizeTrackingCode } from '../utils/codReconciliation';
+import {
+  resolveSheetFlexShipOrderFields,
+  SheetAuditRow,
+  normalizeTrackingCode
+} from '../utils/codReconciliation';
 import {
   calculateBostaVat,
   calculateCodFee,
@@ -60,6 +64,11 @@ export interface SheetOrderImportPayload {
   pickedFromInventory?: boolean;
   warehouseId?: string;
   notes: string;
+  enableFlexShip?: boolean;
+  flexShipFee?: number;
+  flexShipCompanyFee?: number;
+  flexShipFeePaidByCustomer?: boolean;
+  flexShipTransactionAdded?: boolean;
 }
 
 export interface SheetOrderLinkUpdatePayload {
@@ -72,6 +81,11 @@ export interface SheetOrderLinkUpdatePayload {
   itemsToDeduct?: OrderItem[];
   warehouseId?: string;
   notes?: string;
+  enableFlexShip?: boolean;
+  flexShipFee?: number;
+  flexShipCompanyFee?: number;
+  flexShipFeePaidByCustomer?: boolean;
+  flexShipTransactionAdded?: boolean;
 }
 
 export interface SheetOrderUpdatePayload {
@@ -101,6 +115,11 @@ export interface SheetOrderUpdatePayload {
   status: OrderStatus;
   paymentStatus: PaymentStatus;
   notes: string;
+  enableFlexShip?: boolean;
+  flexShipFee?: number;
+  flexShipCompanyFee?: number;
+  flexShipFeePaidByCustomer?: boolean;
+  flexShipTransactionAdded?: boolean;
 }
 
 export interface SheetOrderLinkAndImportModalProps {
@@ -764,6 +783,21 @@ export default function SheetOrderLinkAndImportModal({
   );
   const [applyReturnFixedFee, setApplyReturnFixedFee] = useState<boolean>(applyFixedReturnSetting);
 
+  // FlexShip metadata extracted from Bosta sheet (Has FlexShip, Flex Ship Payment Status, Value, Fees)
+  const initialSheetFlex = useMemo(
+    () => resolveSheetFlexShipOrderFields(sheetRow, settings, resolvedMatchedOrder),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
+  const [enableFlexShip, setEnableFlexShip] = useState<boolean>(initialSheetFlex.enableFlexShip);
+  const [flexShipFeeStr, setFlexShipFeeStr] = useState<string>(String(initialSheetFlex.flexShipFee || 0));
+  const [flexShipCompanyFeeStr, setFlexShipCompanyFeeStr] = useState<string>(
+    String(initialSheetFlex.flexShipCompanyFee || 0)
+  );
+  const [flexShipPaidByCustomer, setFlexShipPaidByCustomer] = useState<boolean>(
+    initialSheetFlex.flexShipFeePaidByCustomer
+  );
+
   // Unified Inventory Picker & Deduction state + Smart Auto-Detection
   const products: Product[] = settings.products || [];
   const warehouses = settings.warehouses || [];
@@ -1109,7 +1143,15 @@ export default function SheetOrderLinkAndImportModal({
       deductFromInventory: deductFromInventory && pickedItems.length > 0,
       pickedFromInventory: pickedItems.length > 0,
       warehouseId: selectedWarehouseId,
-      notes: mergedNotes
+      notes: mergedNotes,
+      enableFlexShip,
+      flexShipFee: enableFlexShip ? round2(Math.max(0, parseFloat(flexShipFeeStr) || 0)) : 0,
+      flexShipCompanyFee: enableFlexShip
+        ? round2(Math.max(0, parseFloat(flexShipCompanyFeeStr) || 0))
+        : 0,
+      flexShipFeePaidByCustomer: enableFlexShip && flexShipPaidByCustomer,
+      flexShipTransactionAdded:
+        enableFlexShip && flexShipPaidByCustomer && walletShippingSource === 'carrier'
     });
     onClose();
   };
@@ -1145,7 +1187,17 @@ export default function SheetOrderLinkAndImportModal({
       shippingSpread,
       status: orderStatus,
       paymentStatus,
-      notes: settlementNotes.trim()
+      notes: settlementNotes.trim(),
+      enableFlexShip,
+      flexShipFee: enableFlexShip ? round2(Math.max(0, parseFloat(flexShipFeeStr) || 0)) : 0,
+      flexShipCompanyFee: enableFlexShip
+        ? round2(Math.max(0, parseFloat(flexShipCompanyFeeStr) || 0))
+        : 0,
+      flexShipFeePaidByCustomer: enableFlexShip && flexShipPaidByCustomer,
+      flexShipTransactionAdded:
+        enableFlexShip && flexShipPaidByCustomer && walletShippingSource === 'carrier'
+          ? true
+          : resolvedMatchedOrder.flexShipTransactionAdded
     });
     onClose();
   };
@@ -1179,7 +1231,19 @@ export default function SheetOrderLinkAndImportModal({
         deductFromInventory: Boolean(deductFromInventory && !selectedExistingOrder.stockDeducted),
         itemsToDeduct,
         warehouseId: selectedWarehouseId,
-        notes: settlementNotes.trim() || undefined
+        notes: settlementNotes.trim() || undefined,
+        ...(initialSheetFlex.hasExplicitSheetSignal || enableFlexShip
+          ? {
+              enableFlexShip,
+              flexShipFee: enableFlexShip ? round2(Math.max(0, parseFloat(flexShipFeeStr) || 0)) : 0,
+              flexShipCompanyFee: enableFlexShip
+                ? round2(Math.max(0, parseFloat(flexShipCompanyFeeStr) || 0))
+                : 0,
+              flexShipFeePaidByCustomer: enableFlexShip && flexShipPaidByCustomer,
+              flexShipTransactionAdded:
+                enableFlexShip && flexShipPaidByCustomer && walletShippingSource === 'carrier'
+            }
+          : {})
       });
     } else {
       onLocalManualLinkOnly(sheetRow.trackingKey, selectedExistingOrder.id);
@@ -1555,6 +1619,71 @@ export default function SheetOrderLinkAndImportModal({
                   />
                 </div>
               </div>
+
+              {(initialSheetFlex.hasExplicitSheetSignal || enableFlexShip) && (
+                <div className="p-3 rounded-xl border border-violet-200/80 dark:border-violet-800/60 bg-violet-50/50 dark:bg-violet-950/20 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="inline-flex items-center gap-2 cursor-pointer select-none font-black text-violet-900 dark:text-violet-200">
+                      <input
+                        type="checkbox"
+                        checked={enableFlexShip}
+                        onChange={e => setEnableFlexShip(e.target.checked)}
+                        className="w-4 h-4 rounded accent-violet-600 cursor-pointer"
+                      />
+                      <span>خدمة فليكس شيب (FlexShip) — مقرؤة من الشيت</span>
+                    </label>
+                    {sheetRow.hasFlexShip !== undefined && (
+                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-white/80 dark:bg-slate-900 border border-violet-200 dark:border-violet-800 text-violet-700 dark:text-violet-300">
+                        {sheetRow.hasFlexShip ? 'Has FlexShip: TRUE' : 'Has FlexShip: FALSE'}
+                        {sheetRow.flexShipPaid !== undefined
+                          ? ` · الدفع: ${sheetRow.flexShipPaid ? 'مدفوعة' : 'غير مدفوع'}`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                  {enableFlexShip && (
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          رسوم فليكس شيب للعميل (Flex Ship Value)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.5"
+                          value={flexShipFeeStr}
+                          onChange={e => setFlexShipFeeStr(e.target.value)}
+                          className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono tabular-nums font-bold text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[10px] font-bold text-slate-600 dark:text-slate-300 mb-1">
+                          عمولة شركة الشحن (Flex Ship Fees)
+                        </label>
+                        <input
+                          type="number"
+                          min={0}
+                          step="0.5"
+                          value={flexShipCompanyFeeStr}
+                          onChange={e => setFlexShipCompanyFeeStr(e.target.value)}
+                          className="w-full px-3 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono tabular-nums font-bold text-slate-900 dark:text-white"
+                        />
+                      </div>
+                      <label className="inline-flex items-center gap-2 px-3 py-1.5 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={flexShipPaidByCustomer}
+                          onChange={e => setFlexShipPaidByCustomer(e.target.checked)}
+                          className="w-4 h-4 rounded accent-emerald-600 cursor-pointer"
+                        />
+                        <span className="font-bold text-slate-800 dark:text-slate-100">
+                          العميل سدد رسوم فليكس شيب
+                        </span>
+                      </label>
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* LIVE STORE WALLET IMPACT PREVIEW */}
               <div className="p-3.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900/60 space-y-2.5">

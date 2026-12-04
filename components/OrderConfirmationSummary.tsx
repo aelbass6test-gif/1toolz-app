@@ -1,6 +1,13 @@
 import React from 'react';
 import { Order, Settings } from '../types';
-import { calculateInsuranceFee, getStandardShippingFee, getAdvancePaymentCustodyName, calculateCodFee } from '../utils/financials';
+import {
+    calculateBostaVat,
+    calculateInsuranceFee,
+    getAdvancePaymentCustodyName,
+    getEffectiveInspectionFee,
+    getEffectiveInsuranceRate,
+    getOrderCollectionAmount
+} from '../utils/financials';
 import { generateInvoiceHTML } from '../utils/invoiceGenerator';
 import { printHTMLDirectly } from '../utils/printHelper';
 import { generateShippingLabelHTML } from '../utils/shippingLabelGenerator';
@@ -16,37 +23,23 @@ interface OrderConfirmationSummaryProps {
 
 export const OrderConfirmationSummary: React.FC<OrderConfirmationSummaryProps> = ({ order, settings, onClose, storeName }) => {
     const compFees = settings?.companySpecificFees?.[order.shippingCompany];
-    const inspectionFee = (order.includeInspectionFee !== false && order.allowOpenShipment !== false) ? (compFees?.useCustomFees ? compFees.inspectionFee : (settings.enableInspection ? settings.inspectionFee : 0)) : 0;
+    const useCustom = compFees?.useCustomFees ?? false;
+    const isCompanyBosta = order.shippingCompany ? (order.shippingCompany.toLowerCase().includes('bosta') || order.shippingCompany.includes('بوسطة') || order.shippingCompany.includes('بوسطه')) : false;
+    const defaultVatRate = isCompanyBosta ? 0.14 : 0;
+    const vatRate = useCustom ? (compFees?.shippingVatRate ?? defaultVatRate) : (settings?.enableGlobalFinancials ? (settings?.shippingVatRate ?? defaultVatRate) : 0);
+    const allowInspection = order.includeInspectionFee !== false && order.allowOpenShipment !== false;
+    const inspectionFee = (allowInspection && order.inspectionFeePaidByCustomer !== false)
+        ? getEffectiveInspectionFee(order, settings)
+        : 0;
     
-    // Insurance
-    const insuranceRate = order.isInsured ? (compFees?.useCustomFees ? compFees.insuranceFeePercent : (settings?.enableInsurance ? settings.insuranceFeePercent : 0)) : 0;
+    // Insurance & VAT (carrier cost breakdown)
+    const insuranceRate = order.isInsured ? getEffectiveInsuranceRate(order, settings) : 0;
     const insuranceFee = calculateInsuranceFee(order, insuranceRate, settings);
-    
-    // VAT (Logistics)
-    const useCustomFees = compFees?.useCustomFees ?? false;
-    const vatRate = useCustomFees ? (compFees?.shippingVatRate ?? 0.14) : (settings.shippingVatRate ?? 0.14);
-    const isVatEnabled = compFees?.enableVat !== false;
-    const vatBasis = useCustomFees ? (compFees?.vatBasis || 'shipping_only') : 'shipping_only';
-    const useStandard = order.vatOnStandardShipping === true;
-    const standardShippingFee = useStandard ? getStandardShippingFee(order, settings) : (order.shippingFee || 0);
-    const insuranceValueForVat = (vatBasis === 'shipping_and_insurance' || vatBasis === 'shipping_insurance_and_cod') ? insuranceFee : 0;
-    const codValueForVat = vatBasis === 'shipping_insurance_and_cod' ? calculateCodFee(order, settings) : 0;
-    const taxableBase = standardShippingFee + inspectionFee + insuranceValueForVat + codValueForVat;
-    const vatAmount = (isVatEnabled && vatRate > 0) ? Math.round(taxableBase * vatRate * 100) / 100 : 0;
+    const vatAmount = calculateBostaVat(order, insuranceFee, settings);
     
     const safeAdvance = Number(order.advancePayment) || 0;
     const credit = (order as any).creditAmount || 0;
-    
-    // Total calculation
-    let total = order.productPrice + order.shippingFee + inspectionFee + insuranceFee + vatAmount - (order.discount || 0) - safeAdvance - credit;
-    
-    if (order.returnCashToCustomer && (order as any).cashToReturnAmount) {
-        total -= Number((order as any).cashToReturnAmount);
-    }
-    
-    const finalTotal = order.totalAmountOverride !== undefined && order.totalAmountOverride !== null
-        ? Math.max(0, Math.round(Number(order.totalAmountOverride) - safeAdvance - credit))
-        : Math.max(0, Math.round(total));
+    const finalTotal = getOrderCollectionAmount(order, settings, 'cod');
 
     // Prepare Direct WhatsApp Link
     const template = (settings.whatsappTemplates || []).find(t => t.id === 'new_order_interactive' || t.id === 'confirm' || t.label?.includes('تأكيد') || t.label?.includes('جديد'));

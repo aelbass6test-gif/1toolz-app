@@ -98,6 +98,7 @@ import {
   LinkedCashoutAdjustmentItem,
   normalizeTrackingCode,
   parseExcelOrCsvFiles,
+  resolveSheetFlexShipOrderFields,
   runTwoWayCodAudit,
   SheetAuditRow,
   TransactionCashoutEntry,
@@ -247,6 +248,12 @@ export interface CodHunterWorkspaceProps {
       orderId: string;
       waybillNumber?: string;
       codOperations: OrderCodOperationsSnapshot;
+      flexShip?: {
+        enableFlexShip: boolean;
+        flexShipFee: number;
+        flexShipCompanyFee: number;
+        flexShipFeePaidByCustomer: boolean;
+      };
     }>
   ) => number;
 }
@@ -3221,6 +3228,12 @@ export default function CodHunterWorkspace({
       orderId: string;
       waybillNumber?: string;
       codOperations: OrderCodOperationsSnapshot;
+      flexShip?: {
+        enableFlexShip: boolean;
+        flexShipFee: number;
+        flexShipCompanyFee: number;
+        flexShipFeePaidByCustomer: boolean;
+      };
     }> = [];
     const seenOrderIds = new Set<string>();
     const sigParts: string[] = [];
@@ -3241,13 +3254,27 @@ export default function CodHunterWorkspace({
         settings: settingsWithLivePlatformTreasury
       });
       const snapshot = buildOrderCodOperationsSnapshot(dossier);
+      const resolvedFlex = resolveSheetFlexShipOrderFields(
+        row,
+        settingsWithLivePlatformTreasury,
+        ord
+      );
+      const flexPayload = resolvedFlex.hasExplicitSheetSignal
+        ? {
+            enableFlexShip: resolvedFlex.enableFlexShip,
+            flexShipFee: resolvedFlex.flexShipFee,
+            flexShipCompanyFee: resolvedFlex.flexShipCompanyFee,
+            flexShipFeePaidByCustomer: resolvedFlex.flexShipFeePaidByCustomer
+          }
+        : undefined;
       updates.push({
         orderId: ord.id,
         waybillNumber: row.trackingKey || undefined,
-        codOperations: snapshot
+        codOperations: snapshot,
+        ...(flexPayload ? { flexShip: flexPayload } : {})
       });
       sigParts.push(
-        `${ord.id}:${snapshot.lifecycleStage}:${snapshot.cashoutId || ''}:${snapshot.bankVerified ? 1 : 0}:${snapshot.treasuryDeposited ? 1 : 0}:${snapshot.treasuryAccountName || ''}:${snapshot.sheetNetPayout}:${snapshot.adjustmentsTotal || 0}:${snapshot.activeClaimId || ''}`
+        `${ord.id}:${snapshot.lifecycleStage}:${snapshot.cashoutId || ''}:${snapshot.bankVerified ? 1 : 0}:${snapshot.treasuryDeposited ? 1 : 0}:${snapshot.treasuryAccountName || ''}:${snapshot.sheetNetPayout}:${snapshot.adjustmentsTotal || 0}:${snapshot.activeClaimId || ''}:${flexPayload ? `${flexPayload.enableFlexShip ? 1 : 0},${flexPayload.flexShipFee},${flexPayload.flexShipCompanyFee},${flexPayload.flexShipFeePaidByCustomer ? 1 : 0}` : ''}`
       );
     }
 

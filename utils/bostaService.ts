@@ -1,4 +1,4 @@
-import { Order, BostaConfig, BostaPickupRequest } from '../types';
+import { Order, BostaConfig, BostaPickupRequest, BostaBrand } from '../types';
 
 export const DEFAULT_BOSTA_BUSINESS_LOCATIONS = [
   {
@@ -52,6 +52,65 @@ export function ensureSingleDefaultLocation<T extends { _id?: string; id?: strin
   });
 }
 
+export function normalizeBostaBrandText(val: any): string {
+  return String(val || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .replace(/\s+/g, " ");
+}
+
+export function resolveBostaLocationIdForBrand(brandName?: string, locations?: any[]): string | undefined {
+  const normBrand = normalizeBostaBrandText(brandName);
+  if (!normBrand || !Array.isArray(locations) || locations.length === 0) return undefined;
+
+  // 1. Exact normalized match
+  const exactLoc = locations.find((loc: any) => {
+    const locName = normalizeBostaBrandText(loc?.locationName || loc?.name);
+    return locName && locName === normBrand;
+  });
+  if (exactLoc) return exactLoc._id || exactLoc.id || exactLoc.businessLocationId;
+
+  // 2. Partial/prefix normalized match (e.g. "دكتور الصنعة للعدد" <-> "دكتور الصنعة")
+  const partialLoc = locations.find((loc: any) => {
+    const locName = normalizeBostaBrandText(loc?.locationName || loc?.name);
+    return locName.length >= 4 && (normBrand.includes(locName) || locName.includes(normBrand));
+  });
+  if (partialLoc) return partialLoc._id || partialLoc.id || partialLoc.businessLocationId;
+
+  return undefined;
+}
+
+export function resolveBostaBrandMatch(
+  brandName?: string,
+  brands?: BostaBrand[],
+  explicitBrandId?: string
+): BostaBrand | undefined {
+  if (!Array.isArray(brands) || brands.length === 0) return undefined;
+  const activeBrands = brands.filter((b) => b && !b.isArchived && (b._id || b.id));
+
+  if (explicitBrandId) {
+    const byId = activeBrands.find((b) => (b._id || b.id) === explicitBrandId);
+    if (byId) return byId;
+  }
+
+  const normTarget = normalizeBostaBrandText(brandName);
+  if (!normTarget) return undefined;
+
+  const exact = activeBrands.find(
+    (b) => normalizeBostaBrandText(b.brandName) === normTarget
+  );
+  if (exact) return exact;
+
+  const partial = activeBrands.find((b) => {
+    const bn = normalizeBostaBrandText(b.brandName);
+    return bn.length >= 4 && (normTarget.includes(bn) || bn.includes(normTarget));
+  });
+  return partial;
+}
+
 export interface BostaCity {
   _id: string;
   name: string;
@@ -78,13 +137,54 @@ export interface BostaDistrict {
   cityOtherName?: string;
   districtName?: string;
   districtNameAr?: string;
+  districtOtherName?: string;
   name?: string;
   nameAr?: string;
   zoneName?: string;
   zoneNameAr?: string;
+  zoneOtherName?: string;
   cityNameAr?: string;
   pickupAvailability?: boolean;
   dropOffAvailability?: boolean;
+}
+
+export function flattenBostaDistrictsList(rawList: any[]): BostaDistrict[] {
+  if (!Array.isArray(rawList)) return [];
+  const flattened: BostaDistrict[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== 'object') continue;
+    if (Array.isArray(item.districts)) {
+      const cityId = item.cityId || item._id || item.id || '';
+      const cityName = item.cityName || item.name || '';
+      const cityOtherName = item.cityOtherName || item.nameAr || item.cityNameAr || '';
+      for (const dist of item.districts) {
+        if (!dist || typeof dist !== 'object') continue;
+        flattened.push({
+          ...dist,
+          _id: dist._id || dist.districtId || dist.id || '',
+          districtId: dist.districtId || dist._id || dist.id || '',
+          cityId: dist.cityId || cityId,
+          cityName: dist.cityName || cityName,
+          cityOtherName: dist.cityOtherName || cityOtherName,
+          cityNameAr: dist.cityNameAr || cityOtherName || cityName,
+          districtName: dist.districtName || dist.name || '',
+          districtNameAr: dist.districtNameAr || dist.districtOtherName || dist.nameAr || dist.districtName || dist.name || '',
+          zoneName: dist.zoneName || '',
+          zoneNameAr: dist.zoneNameAr || dist.zoneOtherName || dist.zoneName || '',
+        });
+      }
+    } else {
+      flattened.push({
+        ...item,
+        _id: item._id || item.districtId || item.id || '',
+        districtId: item.districtId || item._id || item.id || '',
+        cityNameAr: item.cityNameAr || item.cityOtherName || item.cityName || '',
+        districtNameAr: item.districtNameAr || item.districtOtherName || item.nameAr || item.districtName || item.name || '',
+        zoneNameAr: item.zoneNameAr || item.zoneOtherName || item.zoneName || '',
+      });
+    }
+  }
+  return flattened;
 }
 
 export interface BostaBusinessPickupAddress {
@@ -273,6 +373,127 @@ export const bostaService = {
     return res?.success ? res : { success: false, error: res?.error || 'فشل حذف موقع الاستلام' };
   },
 
+  async createPickupLocation(location: any, apiKey: string, isStaging: boolean = false): Promise<any> {
+    if (!apiKey) return { success: false, error: 'مفتاح الربط غير متوفر' };
+    const res = await safeFetchJson('/api/bosta/pickup-locations', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        location,
+        config: { apiKey, environment: isStaging ? 'staging' : 'production' }
+      })
+    }, 'فشل إضافة موقع الاستلام في بوسطة');
+    return res?.success ? res : { success: false, error: res?.error || 'فشل إضافة موقع الاستلام' };
+  },
+
+  async updatePickupLocation(locationId: string, location: any, apiKey: string, isStaging: boolean = false): Promise<any> {
+    if (!apiKey) return { success: false, error: 'مفتاح الربط غير متوفر' };
+    if (!locationId) return { success: false, error: 'معرف موقع الاستلام غير محدد' };
+    const res = await safeFetchJson(`/api/bosta/pickup-locations/${encodeURIComponent(locationId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        location,
+        config: { apiKey, environment: isStaging ? 'staging' : 'production' }
+      })
+    }, 'فشل تحديث موقع الاستلام في بوسطة');
+    return res?.success ? res : { success: false, error: res?.error || 'فشل تحديث موقع الاستلام في بوسطة' };
+  },
+
+  async getBrands(apiKey: string, isStaging: boolean = false): Promise<{ success: boolean; brands: BostaBrand[]; error?: string }> {
+    const query = new URLSearchParams({ apiKey: (apiKey || '').trim() });
+    if (isStaging) query.set('staging', 'true');
+    const res = await safeFetchJson(`/api/bosta/brands?${query.toString()}`, undefined, 'فشل جلب العلامات التجارية من بوسطة');
+    if (res?.success && Array.isArray(res.brands)) {
+      return { success: true, brands: res.brands };
+    }
+    return { success: false, brands: [], error: res?.error || 'فشل جلب العلامات التجارية من بوسطة' };
+  },
+
+  async createBrand(
+    payload: { brandName: string; brandIndustry?: string; returnLocationId?: string },
+    apiKey: string,
+    isStaging: boolean = false
+  ): Promise<{ success: boolean; brand?: BostaBrand; error?: string }> {
+    if (!apiKey) return { success: false, error: 'مفتاح الربط غير متوفر' };
+    const res = await safeFetchJson('/api/bosta/brands', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        brand: payload,
+        config: { apiKey, environment: isStaging ? 'staging' : 'production' }
+      })
+    }, 'فشل إنشاء العلامة التجارية في بوسطة');
+    return res?.success ? res : { success: false, error: res?.error || 'فشل إنشاء العلامة التجارية في بوسطة' };
+  },
+
+  async updateBrand(
+    brandId: string,
+    payload: {
+      brandName: string;
+      brandIndustry?: string;
+      removeBrandIndustry?: boolean;
+      returnLocationId?: string;
+      useBrandLogoOnAwb?: boolean;
+      isBrandLogoUploaded?: boolean;
+    },
+    apiKey: string,
+    isStaging: boolean = false
+  ): Promise<{ success: boolean; brand?: BostaBrand; error?: string }> {
+    if (!apiKey) return { success: false, error: 'مفتاح الربط غير متوفر' };
+    if (!brandId) return { success: false, error: 'معرف العلامة التجارية غير محدد' };
+    const res = await safeFetchJson(`/api/bosta/brands/${encodeURIComponent(brandId)}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        brand: payload,
+        config: { apiKey, environment: isStaging ? 'staging' : 'production' }
+      })
+    }, 'فشل تحديث العلامة التجارية في بوسطة');
+    return res?.success ? res : { success: false, error: res?.error || 'فشل تحديث العلامة التجارية في بوسطة' };
+  },
+
+  async uploadBrandLogo(
+    brandId: string,
+    imageDataUrl: string,
+    mimeType: string,
+    apiKey: string,
+    isStaging: boolean = false
+  ): Promise<{ success: boolean; error?: string }> {
+    if (!apiKey) return { success: false, error: 'مفتاح الربط غير متوفر' };
+    if (!brandId) return { success: false, error: 'معرف العلامة التجارية غير محدد' };
+    if (!imageDataUrl) return { success: false, error: 'بيانات الصورة غير صالحة' };
+    const res = await safeFetchJson(`/api/bosta/brands/${encodeURIComponent(brandId)}/logo`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        imageDataUrl,
+        mimeType,
+        config: { apiKey, environment: isStaging ? 'staging' : 'production' }
+      })
+    }, 'فشل رفع شعار العلامة التجارية في بوسطة');
+    return res?.success ? res : { success: false, error: res?.error || 'فشل رفع شعار العلامة التجارية في بوسطة' };
+  },
+
+  async archiveBrand(
+    brandId: string,
+    isArchived: boolean,
+    apiKey: string,
+    isStaging: boolean = false
+  ): Promise<{ success: boolean; error?: string }> {
+    if (!apiKey) return { success: false, error: 'مفتاح الربط غير متوفر' };
+    if (!brandId) return { success: false, error: 'معرف العلامة التجارية غير محدد' };
+    const res = await safeFetchJson(`/api/bosta/brands/${encodeURIComponent(brandId)}/archive-status`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        isArchived,
+        config: { apiKey, environment: isStaging ? 'staging' : 'production' }
+      })
+    }, 'فشل تغيير حالة أرشفة العلامة التجارية');
+    return res?.success ? res : { success: false, error: res?.error || 'فشل تغيير حالة أرشفة العلامة التجارية' };
+  },
+
   async verifyConnection(apiKey: string, environment?: 'production' | 'staging'): Promise<BostaVerifyResponse> {
     const cleanKey = (apiKey || '').trim().replace(/^["']|["']$/g, '');
     const bareKey = cleanKey.replace(/^bearer\s+/i, '').trim();
@@ -334,10 +555,22 @@ export const bostaService = {
     return { success: false, error: `${res?.error || 'فشل إنشاء الشحنة عبر خادم الربط مع بوسطة'}${details}` };
   },
 
-  async getAwb(deliveryIdOrTrackingNumber: string, apiKey?: string, isStaging?: boolean): Promise<{ success: boolean; data?: string; error?: string }> {
+  async getAwb(
+    deliveryIdOrTrackingNumber: string,
+    apiKey?: string,
+    isStaging?: boolean,
+    brandName?: string,
+    businessId?: string,
+    requestedAwbType: 'A4' | 'A6' = 'A4',
+    lang: 'ar' | 'en' = 'ar'
+  ): Promise<{ success: boolean; data?: string; error?: string }> {
     const params = new URLSearchParams();
     if (apiKey) params.append('apiKey', apiKey);
     if (isStaging) params.append('staging', 'true');
+    if (brandName && brandName.trim()) params.append('brandName', brandName.trim());
+    if (businessId && businessId.trim()) params.append('businessId', businessId.trim());
+    params.append('type', requestedAwbType || 'A4');
+    params.append('lang', lang || 'ar');
     const query = params.toString() ? `?${params.toString()}` : '';
 
     const res = await safeFetchJson(`/api/bosta/deliveries/${encodeURIComponent(deliveryIdOrTrackingNumber)}/awb${query}`, {}, 'تعذر جلب بوليصة الشحن من بوسطة');
@@ -353,12 +586,14 @@ export const bostaService = {
     apiKey?: string, 
     isStaging?: boolean,
     requestedAwbType: 'A4' | 'A6' = 'A4',
-    lang: 'ar' | 'en' = 'ar'
+    lang: 'ar' | 'en' = 'ar',
+    brandName?: string,
+    businessId?: string
   ): Promise<{ success: boolean; data?: string; error?: string }> {
     const res = await safeFetchJson('/api/bosta/deliveries/mass-awb', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ trackingNumbers, apiKey, staging: isStaging, requestedAwbType, lang }),
+      body: JSON.stringify({ trackingNumbers, apiKey, staging: isStaging, requestedAwbType, lang, brandName, businessId }),
     }, 'تعذر جلب البوالص المجمعة من بوسطة');
 
     if (res && res.success && !res.isHtmlResponse && res.data) {
@@ -404,6 +639,49 @@ export const bostaService = {
     return { success: false, error: res.error || 'فشل إنشاء إذن الاستلام' };
   },
 
+  async getPickups(apiKey: string, isStaging: boolean = false, page: number = 1, perPage: number = 50): Promise<{ success: boolean; pickups: any[]; error?: string }> {
+    const params = new URLSearchParams({
+      apiKey: (apiKey || '').trim(),
+      page: String(page),
+      perPage: String(perPage)
+    });
+    if (isStaging) params.set('staging', 'true');
+    const res = await safeFetchJson(`/api/bosta/pickups?${params.toString()}`, undefined, 'تعذر جلب سجل طلبات الاستلام من بوسطة');
+    if (res?.success) {
+      const list = Array.isArray(res.pickups)
+        ? res.pickups
+        : (res.pickups?.pickups || res.pickups?.list || res.data?.pickups || res.data?.list || []);
+      return { success: true, pickups: Array.isArray(list) ? list : [] };
+    }
+    return { success: false, pickups: [], error: res?.error || 'تعذر جلب سجل طلبات الاستلام من بوسطة' };
+  },
+
+  async getPickupDetails(pickupId: string, apiKey: string, isStaging: boolean = false): Promise<{ success: boolean; pickup?: any; error?: string }> {
+    if (!pickupId) return { success: false, error: 'معرف طلب الاستلام غير محدد' };
+    const params = new URLSearchParams({ apiKey: (apiKey || '').trim() });
+    if (isStaging) params.set('staging', 'true');
+    const res = await safeFetchJson(`/api/bosta/pickups/${encodeURIComponent(pickupId)}?${params.toString()}`, undefined, 'تعذر جلب تفاصيل طلب الاستلام');
+    return res?.success ? { success: true, pickup: res.pickup || res.data || res } : { success: false, error: res?.error || 'تعذر جلب تفاصيل طلب الاستلام' };
+  },
+
+  async cancelPickup(pickupId: string, apiKey: string, isStaging: boolean = false): Promise<{ success: boolean; error?: string }> {
+    if (!pickupId) return { success: false, error: 'معرف طلب الاستلام غير محدد' };
+    const params = new URLSearchParams({ apiKey: (apiKey || '').trim() });
+    if (isStaging) params.set('staging', 'true');
+    const res = await safeFetchJson(`/api/bosta/pickups/${encodeURIComponent(pickupId)}?${params.toString()}`, {
+      method: 'DELETE'
+    }, 'فشل إلغاء طلب الاستلام في بوسطة');
+    return res?.success ? { success: true } : { success: false, error: res?.error || 'فشل إلغاء طلب الاستلام في بوسطة' };
+  },
+
+  async getAvailablePickupDates(apiKey: string, businessLocationId?: string, isStaging: boolean = false): Promise<{ success: boolean; dates?: any; error?: string }> {
+    const params = new URLSearchParams({ apiKey: (apiKey || '').trim() });
+    if (businessLocationId && !String(businessLocationId).startsWith('loc_')) params.set('businessLocationId', businessLocationId);
+    if (isStaging) params.set('staging', 'true');
+    const res = await safeFetchJson(`/api/bosta/pickups/available-dates?${params.toString()}`, undefined, 'تعذر جلب التواريخ المتاحة');
+    return res?.success ? res : { success: false, error: res?.error };
+  },
+
   async getCities(): Promise<{ success: boolean; list: BostaCity[]; error?: string }> {
     const res = await safeFetchJson(`/api/bosta/cities`, {}, 'فشل جلب مدن بوسطة');
     if (res.success && Array.isArray(res.list) && res.list.length > 0) {
@@ -414,8 +692,12 @@ export const bostaService = {
 
   async getDistricts(): Promise<{ success: boolean; data?: any[]; error?: string }> {
     const res = await safeFetchJson('/api/bosta/districts', {}, 'فشل جلب مناطق بوسطة');
-    if (res.success && Array.isArray(res.data) && res.data.length > 0) {
-      return res;
+    const rawList = Array.isArray(res?.data)
+      ? res.data
+      : (Array.isArray(res?.districts) ? res.districts : (Array.isArray(res?.data?.data) ? res.data.data : []));
+    const list = flattenBostaDistrictsList(rawList);
+    if (res?.success && list.length > 0) {
+      return { success: true, data: list };
     }
     return { success: false, data: [], error: res?.error || 'فشل جلب قائمة المناطق عبر خادم الربط' };
   },
@@ -518,6 +800,34 @@ export const bostaService = {
     }
   },
 
+  async updateDelivery(
+    id: string,
+    updatePayload: Record<string, any>,
+    config?: Partial<BostaConfig>
+  ): Promise<{ success: boolean; delivery?: any; message?: string; error?: string }> {
+    try {
+      const res = await safeFetchJson(
+        `/api/bosta/deliveries/${encodeURIComponent(id)}`,
+        {
+          method: 'PUT',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ updatePayload, config }),
+        },
+        'تعذر تعديل بيانات الشحنة في بوسطة'
+      );
+      if (res && res.success) {
+        return {
+          success: true,
+          delivery: res.delivery,
+          message: res.message || 'تم تعديل الشحنة بنجاح في بوسطة',
+        };
+      }
+      return { success: false, error: res?.error || 'تعذر تعديل بيانات الشحنة في بوسطة' };
+    } catch (err: any) {
+      return { success: false, error: err.message || 'تعذر تعديل بيانات الشحنة في بوسطة' };
+    }
+  },
+
   async terminateDelivery(id: string, config?: BostaConfig): Promise<{ success: boolean; message?: string; error?: string }> {
     try {
       const res = await safeFetchJson(`/api/bosta/deliveries/${encodeURIComponent(id)}/terminate`, {
@@ -537,32 +847,6 @@ export const bostaService = {
     } catch (err: any) {
       return { success: false, error: err.message || 'فشل إلغاء الشحنة في بوسطة' };
     }
-  },
-
-  async getAvailablePickupDates(businessLocationId?: string, apiKey?: string, isStaging?: boolean): Promise<{ success: boolean; dates?: any[]; error?: string }> {
-    const params = new URLSearchParams();
-    if (businessLocationId) params.set('businessLocationId', businessLocationId);
-    if (apiKey) params.set('apiKey', apiKey);
-    if (isStaging) params.set('staging', 'true');
-    const data = await safeFetchJson(`/api/bosta/pickups/available-dates?${params.toString()}`, undefined, 'تعذر جلب مواعيد الاستلام من بوسطة');
-    return data?.success ? data : { success: false, dates: [], error: data?.error || 'تعذر جلب مواعيد الاستلام من بوسطة' };
-  },
-
-  async getPickupsList(page: number = 1, limit: number = 20, apiKey?: string, isStaging?: boolean): Promise<{ success: boolean; pickups?: any[]; error?: string }> {
-    const params = new URLSearchParams({ page: String(page), limit: String(limit) });
-    if (apiKey) params.set('apiKey', apiKey);
-    if (isStaging) params.set('staging', 'true');
-    const data = await safeFetchJson(`/api/bosta/pickups?${params.toString()}`, undefined, 'تعذر جلب طلبات الاستلام من بوسطة');
-    return data?.success ? data : { success: false, pickups: [], error: data?.error || 'تعذر جلب طلبات الاستلام من بوسطة' };
-  },
-
-  async cancelPickup(id: string, apiKey?: string, isStaging?: boolean): Promise<{ success: boolean; message?: string; error?: string }> {
-    const params = new URLSearchParams();
-    if (apiKey) params.set('apiKey', apiKey);
-    if (isStaging) params.set('staging', 'true');
-    const suffix = params.toString() ? `?${params.toString()}` : '';
-    const data = await safeFetchJson(`/api/bosta/pickups/${encodeURIComponent(id)}${suffix}`, { method: 'DELETE' }, 'فشل إلغاء طلب الاستلام في بوسطة');
-    return data?.success ? data : { success: false, error: data?.error || 'فشل إلغاء طلب الاستلام في بوسطة' };
   },
 
   async getCustomerDeliveryRate(phone: string, apiKey?: string, isStaging: boolean = false): Promise<any> {

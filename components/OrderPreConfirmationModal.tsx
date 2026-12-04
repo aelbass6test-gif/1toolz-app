@@ -1,6 +1,12 @@
 import React from 'react';
 import { Order, Settings } from '../types';
-import { calculateInsuranceFee, getStandardShippingFee, calculateCodFee } from '../utils/financials';
+import {
+    calculateBostaVat,
+    calculateInsuranceFee,
+    getEffectiveInspectionFee,
+    getEffectiveInsuranceRate,
+    getOrderCollectionAmount
+} from '../utils/financials';
 import { findBostaOutOfCoverageMatches, isBostaCarrierName } from '../utils/bostaOutOfCoverage';
 import {
     calculateOrderShippingPointsCost,
@@ -18,38 +24,23 @@ interface OrderPreConfirmationModalProps {
 
 export const OrderPreConfirmationModal: React.FC<OrderPreConfirmationModalProps> = ({ order, settings, onConfirm, onCancel }) => {
     const compFees = settings?.companySpecificFees?.[order.shippingCompany];
-    const inspectionFee = order.includeInspectionFee ? (compFees?.useCustomFees ? compFees.inspectionFee : settings.inspectionFee) : 0;
-    const insuranceRate = order.isInsured ? (compFees?.useCustomFees ? compFees.insuranceFeePercent : settings.insuranceFeePercent) : 0;
-    const insuranceFee = calculateInsuranceFee(order as Order, insuranceRate, settings);
-    const safeAdvance = Number((order as any).advancePayment) || 0;
-    
-    // Logic matching OrderForm VAT
     const useCustom = compFees?.useCustomFees ?? false;
-    const vatRate = useCustom ? (compFees?.shippingVatRate ?? 0.14) : (settings.shippingVatRate ?? 0.14);
-    const vatBasis = useCustom ? (compFees?.vatBasis || 'shipping_only') : 'shipping_only';
-    const hasVat = compFees?.enableVat !== false;
-    const insuranceValueForVat = (vatBasis === 'shipping_and_insurance' || vatBasis === 'shipping_insurance_and_cod') ? insuranceFee : 0;
-    const codValueForVat = vatBasis === 'shipping_insurance_and_cod' ? calculateCodFee(order as Order, settings) : 0;
-    const useStandard = order.vatOnStandardShipping === true;
-    const standardShippingFee = useStandard ? getStandardShippingFee(order as Order, settings) : (order.shippingFee || 0);
-    const taxableBase = standardShippingFee + inspectionFee + insuranceValueForVat + codValueForVat;
-    const vatValue = (hasVat && vatRate > 0) ? (Math.round(taxableBase * vatRate * 100) / 100) : 0;
-
+    const isCompanyBosta = order.shippingCompany ? (order.shippingCompany.toLowerCase().includes('bosta') || order.shippingCompany.includes('بوسطة') || order.shippingCompany.includes('بوسطه')) : false;
+    const defaultVatRate = isCompanyBosta ? 0.14 : 0;
+    const vatRate = useCustom ? (compFees?.shippingVatRate ?? defaultVatRate) : (settings?.enableGlobalFinancials ? (settings?.shippingVatRate ?? defaultVatRate) : 0);
     const isMaintenance = order.orderType === 'maintenance';
-    const basePrice = isMaintenance ? (Number((order as any).maintenanceCost) || 0) : (order.productPrice - (order.discount || 0));
-    const baseTotal = basePrice + order.shippingFee - safeAdvance + inspectionFee + insuranceFee + vatValue;
-    const credit = (order as any).creditAmount || 0;
-    const returnCash = (order.returnCashToCustomer && (order as any).cashToReturnAmount) ? Number((order as any).cashToReturnAmount) : 0;
-    const hasOverride = (order as any).totalAmountOverride !== undefined && 
-                        (order as any).totalAmountOverride !== null && 
-                        String((order as any).totalAmountOverride).trim() !== '';
-    const total = hasOverride
-        ? Math.max(0, Math.round(Number((order as any).totalAmountOverride)))
-        : baseTotal;
+    const safeAdvance = Number((order as any).advancePayment) || 0;
+    const allowInspection = order.includeInspectionFee !== false && order.allowOpenShipment !== false;
+    const rawInspectionFee = allowInspection ? getEffectiveInspectionFee(order as Order, settings) : 0;
+    const inspectionFee = allowInspection && order.inspectionFeePaidByCustomer !== false ? rawInspectionFee : 0;
+    const insuranceRate = order.isInsured ? getEffectiveInsuranceRate(order as Order, settings) : 0;
+    const insuranceFee = calculateInsuranceFee(order as Order, insuranceRate, settings);
+    const vatValue = calculateBostaVat(order as Order, insuranceFee, settings);
+    const total = getOrderCollectionAmount(order as Order, settings, 'cod');
 
     const isPointsBilling = isShippingPointsPaidOrder(order);
     const pointsCost = isPointsBilling
-        ? calculateOrderShippingPointsCost({ ...order, totalPrice: total, vatValue, insuranceFee, inspectionFee }, settings)
+        ? calculateOrderShippingPointsCost({ ...order, totalPrice: total, vatValue, insuranceFee, inspectionFee: rawInspectionFee }, settings)
         : null;
     const currentPointsBalance = getShippingPointsBalance(settings, order.store_id);
     const insufficientPoints = Boolean(isPointsBilling && pointsCost && pointsCost.totalPoints > currentPointsBalance);

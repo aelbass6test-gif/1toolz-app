@@ -1,5 +1,5 @@
 import React, { useState, useMemo, useEffect, useRef } from 'react';
-import { Package, Plus, Trash2, Edit3, Save, XCircle, Search, AlertCircle, Barcode, DollarSign, Scale, Wallet, RefreshCw, ServerOff, Image as ImageIcon, CheckCircle, Clock, Download, Layers, Grid3x3, Wand2, FileText, Copy, ChevronsUpDown, Percent, Upload, FileUp, ListChecks, FileWarning, HandCoins, Info, Calendar, ChevronLeft, ChevronRight, Eye, EyeOff, Sparkles, TrendingUp, Box, Sliders, Tag, Zap, Check, Share2, Globe, ShieldCheck, LayoutGrid, Calculator, HelpCircle, Lightbulb, ArrowRight, ArrowLeft, ArrowUp, ArrowDown, Printer, ExternalLink } from 'lucide-react';
+import { Package, Plus, Trash2, Edit3, Save, XCircle, Search, AlertCircle, Barcode, DollarSign, Scale, Wallet, RefreshCw, ServerOff, Image as ImageIcon, CheckCircle, Clock, Download, Layers, Grid3x3, Wand2, FileText, Copy, ChevronsUpDown, Percent, Upload, FileUp, ListChecks, FileWarning, HandCoins, Info, Calendar, ChevronLeft, ChevronRight, Eye, EyeOff, Sparkles, TrendingUp, Box, Sliders, Tag, Zap, Check, Share2, Globe, ShieldCheck, LayoutGrid, Calculator, HelpCircle, Lightbulb, ArrowRight, ArrowLeft, ArrowUp, ArrowDown, Printer, ExternalLink, Truck } from 'lucide-react';
 import { Settings, Product, ProductVariant, Order } from '../types';
 import { motion, Variants, AnimatePresence } from 'framer-motion';
 import { audioSynth } from '../utils/audioSynth';
@@ -877,6 +877,13 @@ const ProductsPage: React.FC<ProductsPageProps> = React.memo(({ settings, setSet
     const finalImages = uniqueRawImages.length > 0 
         ? uniqueRawImages 
         : (finalThumbnail ? [finalThumbnail] : []);
+    const allAvailableImages = Array.from(new Set([finalThumbnail, ...finalImages].filter(Boolean)));
+    const rawShippingImages = Array.isArray(productData.shippingImages)
+        ? productData.shippingImages.filter(url => allAvailableImages.includes(url))
+        : [];
+    const finalShippingImages = rawShippingImages.length > 0
+        ? Array.from(new Set(rawShippingImages))
+        : (finalThumbnail ? [finalThumbnail] : allAvailableImages.slice(0, 1));
 
     const productToSave: Product = {
         id: productData.id || `prod-${Date.now()}`,
@@ -893,6 +900,7 @@ const ProductsPage: React.FC<ProductsPageProps> = React.memo(({ settings, setSet
         description: productData.description || '',
         images: finalImages,
         thumbnail: finalThumbnail,
+        shippingImages: finalShippingImages,
         hasVariants: productData.hasVariants || false,
         options: productData.hasVariants ? (productData.options || []) : [],
         variants: productData.hasVariants ? (productData.variants || []) : [],
@@ -1444,6 +1452,7 @@ const ProductsPage: React.FC<ProductsPageProps> = React.memo(({ settings, setSet
       description: '',
       images: [],
       thumbnail: '',
+      shippingImages: [],
       hasVariants: false,
       options: [],
       variants: [],
@@ -1460,12 +1469,17 @@ const ProductsPage: React.FC<ProductsPageProps> = React.memo(({ settings, setSet
   };
 
   const openEditModal = (product: Product) => {
+    const allProductImgs = Array.from(new Set([product.thumbnail, ...(product.images || [])].filter(Boolean))) as string[];
+    const initialShippingImgs = Array.isArray(product.shippingImages) && product.shippingImages.length > 0
+      ? product.shippingImages.filter(u => allProductImgs.includes(u))
+      : (product.thumbnail ? [product.thumbnail] : allProductImgs.slice(0, 1));
     const productToEdit = {
         ...product,
         collectionId: product.collectionId ?? '',
         description: product.description ?? '',
         thumbnail: product.thumbnail ?? '',
         images: product.images ?? [],
+        shippingImages: initialShippingImgs,
         profitMode: product.profitMode || (product.useProfitPercentage ? 'margin' : 'manual'),
         profitPercentage: product.profitPercentage ?? 0,
         basePrice: product.basePrice ?? 0,
@@ -2903,10 +2917,15 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
             if (target === 'thumbnail') {
                 const thumbUrl = uploaded[0]?.url || '';
                 setProductData((prev: Product) => {
+                    const prevShipping = Array.isArray(prev.shippingImages) ? prev.shippingImages : [];
+                    const nextShipping = prevShipping.length > 0
+                        ? prevShipping
+                        : (thumbUrl ? [thumbUrl] : []);
                     return {
                         ...prev,
                         thumbnail: thumbUrl,
-                        images: prev.images || []
+                        images: prev.images || [],
+                        shippingImages: nextShipping
                     };
                 });
             } else {
@@ -2914,10 +2933,15 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
                 setProductData((prev: Product) => {
                     const nextImages = [...(prev.images || []), ...uploadedUrls];
                     const nextThumb = prev.thumbnail || nextImages[0] || '';
+                    const prevShipping = Array.isArray(prev.shippingImages) ? prev.shippingImages : [];
+                    const nextShipping = prevShipping.length > 0
+                        ? prevShipping
+                        : (nextThumb ? [nextThumb] : []);
                     return {
                         ...prev,
                         images: nextImages,
-                        thumbnail: nextThumb
+                        thumbnail: nextThumb,
+                        shippingImages: nextShipping
                     };
                 });
             }
@@ -2943,10 +2967,13 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
             if (nextThumb === removed) {
                 nextThumb = currentImages[0] || '';
             }
+            const remainingPool = Array.from(new Set([nextThumb, ...currentImages].filter(Boolean))) as string[];
+            const filteredShipping = (prev.shippingImages || []).filter(u => remainingPool.includes(u));
             return {
                 ...prev,
                 images: currentImages,
-                thumbnail: nextThumb
+                thumbnail: nextThumb,
+                shippingImages: filteredShipping.length > 0 ? filteredShipping : (nextThumb ? [nextThumb] : [])
             };
         });
         if (removedUrl) {
@@ -2954,6 +2981,28 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
                 console.warn('[STORAGE] Failed to delete image from R2 storage:', err);
             });
         }
+    };
+
+    const toggleShippingImage = (imgUrl: string, e?: React.MouseEvent) => {
+        if (e) e.stopPropagation();
+        if (!imgUrl) return;
+        setProductData((prev: Product) => {
+            const allImgs = Array.from(new Set([prev.thumbnail, ...(prev.images || [])].filter(Boolean))) as string[];
+            const currentSelected = Array.isArray(prev.shippingImages) && prev.shippingImages.length > 0
+                ? prev.shippingImages.filter(u => allImgs.includes(u))
+                : (prev.thumbnail ? [prev.thumbnail] : allImgs.slice(0, 1));
+            const exists = currentSelected.includes(imgUrl);
+            let nextSelected: string[];
+            if (exists) {
+                nextSelected = currentSelected.filter(u => u !== imgUrl);
+            } else {
+                nextSelected = [...currentSelected, imgUrl].slice(0, 10);
+            }
+            return {
+                ...prev,
+                shippingImages: nextSelected
+            };
+        });
     };
 
     const reorderGalleryImage = (fromIndex: number, toIndex: number) => {
@@ -2974,10 +3023,12 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
         setProductData((prev: Product) => {
             const nextImages = [...(prev.images || []), trimmed];
             const nextThumb = prev.thumbnail || nextImages[0] || '';
+            const prevShipping = Array.isArray(prev.shippingImages) ? prev.shippingImages : [];
             return {
                 ...prev,
                 images: nextImages,
-                thumbnail: nextThumb
+                thumbnail: nextThumb,
+                shippingImages: prevShipping.length > 0 ? prevShipping : (nextThumb ? [nextThumb] : [])
             };
         });
         setNewImageUrl('');
@@ -3883,136 +3934,180 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
                                 {/* Visual Image Grid */}
                                 <div className="grid grid-cols-2 sm:grid-cols-4 md:grid-cols-5 gap-3">
                                     {/* Thumbnail Cover Card */}
-                                    <div 
-                                        onClick={() => thumbnailInputRef.current?.click()}
-                                        className="aspect-square rounded-2xl border-2 border-dashed border-indigo-300 dark:border-indigo-800 bg-indigo-50/30 dark:bg-indigo-950/10 hover:bg-indigo-50/80 transition-all cursor-pointer relative overflow-hidden flex flex-col items-center justify-center p-2 group"
-                                    >
-                                        {productData.thumbnail ? (
-                                            <>
-                                                <ProductImage 
-                                                  src={productData.thumbnail} 
-                                                  alt="الصورة الرئيسية" 
-                                                  containerClassName="w-full h-full rounded-xl" 
-                                                  fallbackIconSize={24} 
-                                                />
-                                                <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-[11px] font-black pointer-events-none">
-                                                    تغيير الصورة الرئيسية
-                                                </div>
-                                                <span className="absolute bottom-1.5 right-1.5 bg-indigo-600 text-white text-[9px] font-black px-2 py-0.5 rounded-md shadow z-10">الرئيسية</span>
-                                                <div className="absolute top-1.5 left-1.5 flex gap-1 z-10">
-                                                    <button
-                                                        type="button"
-                                                        onClick={(e) => {
-                                                            e.stopPropagation();
-                                                            const oldThumb = productData.thumbnail;
-                                                            updateField('thumbnail', '');
-                                                            if (oldThumb) {
-                                                                deleteProductImage(oldThumb).catch((err) => {
-                                                                    console.warn('[STORAGE] Failed to delete thumbnail from R2:', err);
-                                                                });
-                                                            }
-                                                        }}
-                                                        className="w-7 h-7 rounded-lg bg-red-600 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all hover:bg-red-700 shadow-lg"
-                                                        title="حذف الصورة الرئيسية وتفريغها من التخزين"
-                                                    >
-                                                        <Trash2 size={12} />
-                                                    </button>
-                                                    <button
-                                                        type="button"
-                                                        onClick={(e) => copyImageUrlToClipboard(productData.thumbnail!, e)}
-                                                        className="w-7 h-7 rounded-lg bg-black/75 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all hover:bg-indigo-600 shadow-lg"
-                                                        title="نسخ رابط الصورة المباشر"
-                                                    >
-                                                        {copiedImageUrl === productData.thumbnail ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
-                                                    </button>
-                                                </div>
-                                            </>
-                                        ) : (
-                                            <div className="text-center text-indigo-500">
-                                                <FileUp size={24} className="mx-auto mb-1 group-hover:scale-110 transition-transform" />
-                                                <span className="text-[11px] font-extrabold block">الصورة الرئيسية</span>
-                                                <span className="text-[9px] text-slate-400 block mt-0.5">اضغط للرفع</span>
-                                            </div>
-                                        )}
-                                    </div>
+                                    {(() => {
+                                        const allProductImages = Array.from(new Set([productData.thumbnail, ...(productData.images || [])].filter(Boolean))) as string[];
+                                        const activeShippingImages = Array.isArray(productData.shippingImages) && productData.shippingImages.length > 0
+                                            ? productData.shippingImages.filter(u => allProductImages.includes(u))
+                                            : (productData.thumbnail ? [productData.thumbnail] : allProductImages.slice(0, 1));
+                                        const isThumbSelectedForShipping = Boolean(productData.thumbnail && activeShippingImages.includes(productData.thumbnail));
 
-                                    {/* Gallery Images */}
-                                    {(productData.images || []).map((imgUrl, index) => (
-                                        <div
-                                            key={`${imgUrl}-${index}`}
-                                            draggable={!isUploadingProductImages}
-                                            onDragStart={(event) => {
-                                                setDraggedGalleryImageIndex(index);
-                                                event.dataTransfer.effectAllowed = 'move';
-                                                event.dataTransfer.setData('text/plain', String(index));
-                                            }}
-                                            onDragOver={(event) => {
-                                                event.preventDefault();
-                                                event.dataTransfer.dropEffect = 'move';
-                                            }}
-                                            onDrop={(event) => {
-                                                event.preventDefault();
-                                                const fromIndex = draggedGalleryImageIndex ?? Number(event.dataTransfer.getData('text/plain'));
-                                                if (Number.isInteger(fromIndex)) reorderGalleryImage(fromIndex, index);
-                                                setDraggedGalleryImageIndex(null);
-                                            }}
-                                            onDragEnd={() => setDraggedGalleryImageIndex(null)}
-                                            title="اسحب لترتيب الصورة"
-                                            className={`aspect-square rounded-2xl border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-slate-800 relative overflow-hidden group shadow-sm cursor-grab active:cursor-grabbing transition-all ${draggedGalleryImageIndex === index ? 'opacity-50 scale-95' : ''}`}
-                                        >
-                                            <ProductImage 
-                                              src={imgUrl} 
-                                              alt={`صورة المعرض ${index + 1}`} 
-                                              containerClassName="w-full h-full rounded-2xl" 
-                                              fallbackIconSize={20} 
-                                            />
-                                            <button 
-                                                type="button" 
-                                                onClick={() => removeImage(index)}
-                                                className="absolute top-1.5 left-1.5 w-7 h-7 rounded-full bg-red-600 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:scale-110 shadow-lg z-10"
-                                                title="حذف الصورة"
-                                            >
-                                                <Trash2 size={13} />
-                                            </button>
-                                            <div className="absolute top-1.5 right-1.5 flex gap-1 z-10">
-                                                <button
-                                                    type="button"
-                                                    onClick={(e) => copyImageUrlToClipboard(imgUrl, e)}
-                                                    className="w-7 h-7 rounded-lg bg-black/70 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-indigo-600"
-                                                    title="نسخ رابط الصورة المباشر"
+                                        return (
+                                            <>
+                                                <div 
+                                                    onClick={() => thumbnailInputRef.current?.click()}
+                                                    className={`aspect-square rounded-2xl border-2 ${isThumbSelectedForShipping ? 'border-emerald-500 ring-2 ring-emerald-500/20' : 'border-dashed border-indigo-300 dark:border-indigo-800'} bg-indigo-50/30 dark:bg-indigo-950/10 hover:bg-indigo-50/80 transition-all cursor-pointer relative overflow-hidden flex flex-col items-center justify-center p-2 group`}
                                                 >
-                                                    {copiedImageUrl === imgUrl ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => moveGalleryImage(index, -1)}
-                                                    disabled={index === 0 || isUploadingProductImages}
-                                                    className="w-7 h-7 rounded-lg bg-black/70 text-white flex items-center justify-center disabled:opacity-40 hover:bg-indigo-600"
-                                                    title="نقل الصورة إلى موضع أسبق"
-                                                    aria-label="نقل الصورة إلى موضع أسبق"
-                                                >
-                                                    <ArrowUp size={13} />
-                                                </button>
-                                                <button
-                                                    type="button"
-                                                    onClick={() => moveGalleryImage(index, 1)}
-                                                    disabled={index === (productData.images || []).length - 1 || isUploadingProductImages}
-                                                    className="w-7 h-7 rounded-lg bg-black/70 text-white flex items-center justify-center disabled:opacity-40 hover:bg-indigo-600"
-                                                    title="نقل الصورة إلى موضع لاحق"
-                                                    aria-label="نقل الصورة إلى موضع لاحق"
-                                                >
-                                                    <ArrowDown size={13} />
-                                                </button>
-                                            </div>
-                                            <button 
-                                                type="button" 
-                                                onClick={() => updateField('thumbnail', imgUrl)}
-                                                className="absolute bottom-1.5 inset-x-1.5 py-1 bg-black/70 text-white text-[9px] font-extrabold rounded-lg opacity-0 group-hover:opacity-100 transition-opacity text-center hover:bg-indigo-600 z-10"
-                                            >
-                                                تعيين كرئيسية
-                                            </button>
-                                        </div>
-                                    ))}
+                                                    {productData.thumbnail ? (
+                                                        <>
+                                                            <ProductImage 
+                                                              src={productData.thumbnail} 
+                                                              alt="الصورة الرئيسية" 
+                                                              containerClassName="w-full h-full rounded-xl" 
+                                                              fallbackIconSize={24} 
+                                                            />
+                                                            <div className="absolute inset-0 bg-black/50 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white text-[11px] font-black pointer-events-none">
+                                                                تغيير الصورة الرئيسية
+                                                            </div>
+                                                            <span className="absolute bottom-1.5 right-1.5 bg-indigo-600 text-white text-[9px] font-black px-2 py-0.5 rounded-md shadow z-10">الرئيسية</span>
+                                                            <button
+                                                                type="button"
+                                                                onClick={(e) => toggleShippingImage(productData.thumbnail!, e)}
+                                                                className={`absolute bottom-1.5 left-1.5 px-2 py-0.5 rounded-md text-[9px] font-black shadow z-10 flex items-center gap-1 transition-all ${
+                                                                    isThumbSelectedForShipping
+                                                                        ? 'bg-emerald-600 text-white'
+                                                                        : 'bg-black/70 text-slate-200 hover:bg-emerald-600 hover:text-white'
+                                                                }`}
+                                                                title="تحديد / إلغاء تحديد الصورة لإرسالها لشركة الشحن عند فتح الشحنة"
+                                                            >
+                                                                <Truck size={10} />
+                                                                {isThumbSelectedForShipping ? 'تُرسل للشحن ✓' : 'تحديد للشحن'}
+                                                            </button>
+                                                            <div className="absolute top-1.5 left-1.5 flex gap-1 z-10">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => {
+                                                                        e.stopPropagation();
+                                                                        const oldThumb = productData.thumbnail;
+                                                                        updateField('thumbnail', '');
+                                                                        if (oldThumb) {
+                                                                            updateField('shippingImages', (productData.shippingImages || []).filter(u => u !== oldThumb));
+                                                                            deleteProductImage(oldThumb).catch((err) => {
+                                                                                console.warn('[STORAGE] Failed to delete thumbnail from R2:', err);
+                                                                            });
+                                                                        }
+                                                                    }}
+                                                                    className="w-7 h-7 rounded-lg bg-red-600 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all hover:bg-red-700 shadow-lg"
+                                                                    title="حذف الصورة الرئيسية وتفريغها من التخزين"
+                                                                >
+                                                                    <Trash2 size={12} />
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => copyImageUrlToClipboard(productData.thumbnail!, e)}
+                                                                    className="w-7 h-7 rounded-lg bg-black/75 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all hover:bg-indigo-600 shadow-lg"
+                                                                    title="نسخ رابط الصورة المباشر"
+                                                                >
+                                                                    {copiedImageUrl === productData.thumbnail ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                                                                </button>
+                                                            </div>
+                                                        </>
+                                                    ) : (
+                                                        <div className="text-center text-indigo-500">
+                                                            <FileUp size={24} className="mx-auto mb-1 group-hover:scale-110 transition-transform" />
+                                                            <span className="text-[11px] font-extrabold block">الصورة الرئيسية</span>
+                                                            <span className="text-[9px] text-slate-400 block mt-0.5">اضغط للرفع</span>
+                                                        </div>
+                                                    )}
+                                                </div>
+
+                                                {/* Gallery Images */}
+                                                {(productData.images || []).map((imgUrl, index) => {
+                                                    const isSelectedForShipping = activeShippingImages.includes(imgUrl);
+                                                    return (
+                                                        <div
+                                                            key={`${imgUrl}-${index}`}
+                                                            draggable={!isUploadingProductImages}
+                                                            onDragStart={(event) => {
+                                                                setDraggedGalleryImageIndex(index);
+                                                                event.dataTransfer.effectAllowed = 'move';
+                                                                event.dataTransfer.setData('text/plain', String(index));
+                                                            }}
+                                                            onDragOver={(event) => {
+                                                                event.preventDefault();
+                                                                event.dataTransfer.dropEffect = 'move';
+                                                            }}
+                                                            onDrop={(event) => {
+                                                                event.preventDefault();
+                                                                const fromIndex = draggedGalleryImageIndex ?? Number(event.dataTransfer.getData('text/plain'));
+                                                                if (Number.isInteger(fromIndex)) reorderGalleryImage(fromIndex, index);
+                                                                setDraggedGalleryImageIndex(null);
+                                                            }}
+                                                            onDragEnd={() => setDraggedGalleryImageIndex(null)}
+                                                            title="اسحب لترتيب الصورة"
+                                                            className={`aspect-square rounded-2xl border-2 ${isSelectedForShipping ? 'border-emerald-500 ring-2 ring-emerald-500/20' : 'border-slate-200 dark:border-slate-800'} bg-slate-100 dark:bg-slate-800 relative overflow-hidden group shadow-sm cursor-grab active:cursor-grabbing transition-all ${draggedGalleryImageIndex === index ? 'opacity-50 scale-95' : ''}`}
+                                                        >
+                                                            <ProductImage 
+                                                              src={imgUrl} 
+                                                              alt={`صورة المعرض ${index + 1}`} 
+                                                              containerClassName="w-full h-full rounded-2xl" 
+                                                              fallbackIconSize={20} 
+                                                            />
+                                                            <button 
+                                                                type="button" 
+                                                                onClick={() => removeImage(index)}
+                                                                className="absolute top-1.5 left-1.5 w-7 h-7 rounded-full bg-red-600 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:scale-110 shadow-lg z-10"
+                                                                title="حذف الصورة"
+                                                            >
+                                                                <Trash2 size={13} />
+                                                            </button>
+                                                            <div className="absolute top-1.5 right-1.5 flex gap-1 z-10">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => copyImageUrlToClipboard(imgUrl, e)}
+                                                                    className="w-7 h-7 rounded-lg bg-black/70 text-white flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity hover:bg-indigo-600"
+                                                                    title="نسخ رابط الصورة المباشر"
+                                                                >
+                                                                    {copiedImageUrl === imgUrl ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => moveGalleryImage(index, -1)}
+                                                                    disabled={index === 0 || isUploadingProductImages}
+                                                                    className="w-7 h-7 rounded-lg bg-black/70 text-white flex items-center justify-center disabled:opacity-40 hover:bg-indigo-600"
+                                                                    title="نقل الصورة إلى موضع أسبق"
+                                                                    aria-label="نقل الصورة إلى موضع أسبق"
+                                                                >
+                                                                    <ArrowUp size={13} />
+                                                                </button>
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => moveGalleryImage(index, 1)}
+                                                                    disabled={index === (productData.images || []).length - 1 || isUploadingProductImages}
+                                                                    className="w-7 h-7 rounded-lg bg-black/70 text-white flex items-center justify-center disabled:opacity-40 hover:bg-indigo-600"
+                                                                    title="نقل الصورة إلى موضع لاحق"
+                                                                    aria-label="نقل الصورة إلى موضع لاحق"
+                                                                >
+                                                                    <ArrowDown size={13} />
+                                                                </button>
+                                                            </div>
+                                                            <div className="absolute bottom-1.5 inset-x-1.5 flex items-center justify-between gap-1 z-10">
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={(e) => toggleShippingImage(imgUrl, e)}
+                                                                    className={`px-2 py-1 rounded-lg text-[9px] font-black shadow flex items-center gap-1 transition-all ${
+                                                                        isSelectedForShipping
+                                                                            ? 'bg-emerald-600 text-white'
+                                                                            : 'bg-black/75 text-slate-200 hover:bg-emerald-600 hover:text-white'
+                                                                    }`}
+                                                                    title="تحديد / إلغاء تحديد الصورة لإرسالها لشركة الشحن"
+                                                                >
+                                                                    <Truck size={10} />
+                                                                    {isSelectedForShipping ? 'للشحن ✓' : 'تحديد للشحن'}
+                                                                </button>
+                                                                <button 
+                                                                    type="button" 
+                                                                    onClick={() => updateField('thumbnail', imgUrl)}
+                                                                    className="px-2 py-1 bg-black/75 text-white text-[9px] font-extrabold rounded-lg opacity-0 group-hover:opacity-100 transition-opacity text-center hover:bg-indigo-600"
+                                                                >
+                                                                    كرئيسية
+                                                                </button>
+                                                            </div>
+                                                        </div>
+                                                    );
+                                                })}
+                                            </>
+                                        );
+                                    })()}
 
                                     {/* Add More Photo Box */}
                                     <div 
@@ -4023,6 +4118,51 @@ const ProductFormModal: React.FC<ProductFormModalProps> = ({ isOpen, onClose, on
                                         <span className="text-[11px] font-bold">إضافة المزيد</span>
                                     </div>
                                 </div>
+
+                                {/* Default Shipping Carrier Images Control Box */}
+                                {(() => {
+                                    const allProductImages = Array.from(new Set([productData.thumbnail, ...(productData.images || [])].filter(Boolean))) as string[];
+                                    if (allProductImages.length === 0) return null;
+                                    const activeShippingImages = Array.isArray(productData.shippingImages) && productData.shippingImages.length > 0
+                                        ? productData.shippingImages.filter(u => allProductImages.includes(u))
+                                        : (productData.thumbnail ? [productData.thumbnail] : allProductImages.slice(0, 1));
+                                    return (
+                                        <div className="p-4 rounded-2xl bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                                            <div className="flex items-start gap-2.5">
+                                                <div className="p-2 rounded-xl bg-emerald-600 text-white shrink-0 mt-0.5">
+                                                    <Truck size={15} />
+                                                </div>
+                                                <div>
+                                                    <h5 className="text-xs font-black text-emerald-950 dark:text-emerald-200 flex items-center gap-2">
+                                                        <span>صور المعاينة المرسلة تلقائياً لشركة الشحن (بوسطة)</span>
+                                                        <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-black">
+                                                            محدد {activeShippingImages.length} من {allProductImages.length}
+                                                        </span>
+                                                    </h5>
+                                                    <p className="text-[11px] text-emerald-800/80 dark:text-emerald-300/80 mt-0.5">
+                                                        اضغط على زر «تحديد للشحن» أسفل أي صورة أعلاه لاختيار صورة أو أكثر تُرسل تلقائياً لشركة الشحن عند إنشاء أي أوردر لهذا المنتج (مع إمكانية تغييرها داخل الأوردر نفسه).
+                                                    </p>
+                                                </div>
+                                            </div>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                                <button
+                                                    type="button"
+                                                    onClick={() => updateField('shippingImages', allProductImages.slice(0, 10))}
+                                                    className="px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black transition-colors cursor-pointer"
+                                                >
+                                                    تحديد كل الصور ({Math.min(10, allProductImages.length)})
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => updateField('shippingImages', productData.thumbnail ? [productData.thumbnail] : allProductImages.slice(0, 1))}
+                                                    className="px-3 py-1.5 rounded-xl bg-white dark:bg-slate-800 hover:bg-slate-100 text-slate-700 dark:text-slate-200 border border-emerald-300 dark:border-emerald-700 text-[11px] font-bold transition-colors cursor-pointer"
+                                                >
+                                                    الرئيسية فقط
+                                                </button>
+                                            </div>
+                                        </div>
+                                    );
+                                })()}
                             </div>
                         </div>
                     )}

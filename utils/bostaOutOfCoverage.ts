@@ -505,47 +505,67 @@ export function mergeBostaCoverageAreas(bostaConfig?: Partial<BostaConfig> | nul
   return [...mergedCustom, ...mergedDefaults];
 }
 
-export function findBostaOutOfCoverageMatches(
-  input: {
-    governorate?: string | null;
-    city?: string | null;
-    shippingArea?: string | null;
-    customerAddress?: string | null;
-  },
-  bostaConfig?: Partial<BostaConfig> | null
-): BostaCoverageMatchResult[] {
-  const rawGov = input.governorate || input.shippingArea || '';
-  const normGov = resolveCanonicalGovernorate(rawGov);
-  const normCity = normalizeArabicGeoText(input.city);
-  const normAddr = normalizeArabicGeoText(input.customerAddress);
-  const combinedLocationText = [normCity, normAddr].filter(Boolean).join(' ');
+interface CompiledOutOfCoverageEntry {
+  item: BostaCoverageAreaItem;
+  itemGov: string;
+  specificPhrases: string[];
+  centerBoundPhrases: string[];
+  normalizedCenter: string;
+  isWholeCenterItem: boolean;
+}
 
-  if (!combinedLocationText && !normGov) return [];
+function compileCoverageEntry(item: BostaCoverageAreaItem): CompiledOutOfCoverageEntry {
+  const itemGov = resolveCanonicalGovernorate(item.governorate);
+  const {
+    specificPhrases,
+    centerBoundPhrases,
+    normalizedCenter,
+    isWholeCenterItem,
+  } = buildAreaSearchPhrases(item);
+  return {
+    item,
+    itemGov,
+    specificPhrases,
+    centerBoundPhrases,
+    normalizedCenter,
+    isWholeCenterItem,
+  };
+}
 
-  const allItems = mergeBostaCoverageAreas(bostaConfig).filter((item) => !item.isCovered);
-  const results: BostaCoverageMatchResult[] = [];
+export function createBostaOutOfCoverageMatcher(bostaConfig?: Partial<BostaConfig> | null) {
+  const allOutItems = mergeBostaCoverageAreas(bostaConfig).filter((item) => !item.isCovered);
+  const byGov = new Map<string, CompiledOutOfCoverageEntry[]>();
+  const globalEntries: CompiledOutOfCoverageEntry[] = [];
 
-  for (const item of allItems) {
-    const itemGov = resolveCanonicalGovernorate(item.governorate);
-    if (normGov && itemGov && normGov !== itemGov) {
-      continue;
+  for (const item of allOutItems) {
+    const entry = compileCoverageEntry(item);
+    if (entry.itemGov) {
+      const bucket = byGov.get(entry.itemGov);
+      if (bucket) bucket.push(entry);
+      else byGov.set(entry.itemGov, [entry]);
+    } else {
+      globalEntries.push(entry);
     }
+  }
 
-    const {
-      specificPhrases,
-      centerBoundPhrases,
-      normalizedCenter,
-      isWholeCenterItem,
-    } = buildAreaSearchPhrases(item);
+  const allCompiledEntries: CompiledOutOfCoverageEntry[] = Array.from(byGov.values()).flat().concat(globalEntries);
 
-    const hasCenterInText = Boolean(normalizedCenter && containsWholePhrase(combinedLocationText, normalizedCenter));
-    const hasExactGov = Boolean(normGov && itemGov && normGov === itemGov);
+  const scoreEntry = (
+    entry: CompiledOutOfCoverageEntry,
+    normGov: string,
+    normCity: string,
+    normAddr: string,
+    combinedLocationText: string
+  ): BostaCoverageMatchResult | null => {
+    const hasCenterInText = Boolean(
+      entry.normalizedCenter && containsWholePhrase(combinedLocationText, entry.normalizedCenter)
+    );
+    const hasExactGov = Boolean(normGov && entry.itemGov && normGov === entry.itemGov);
     let bestScore = 0;
     let bestMatchedIn: 'city' | 'address' | 'governorate_city' = 'address';
     let bestTerm = '';
 
-    // Check specific phrases first
-    for (const phrase of specificPhrases) {
+    for (const phrase of entry.specificPhrases) {
       const inCity = containsWholePhrase(normCity, phrase);
       const inAddr = containsWholePhrase(normAddr, phrase);
       if (!inCity && !inAddr) continue;
@@ -562,13 +582,12 @@ export function findBostaOutOfCoverageMatches(
       }
     }
 
-    // Check center-bound or ambiguous phrases (must have center OR city+gov match)
-    for (const phrase of centerBoundPhrases) {
+    for (const phrase of entry.centerBoundPhrases) {
       const inCity = containsWholePhrase(normCity, phrase);
       const inAddr = containsWholePhrase(normAddr, phrase);
       if (!inCity && !inAddr) continue;
 
-      const safeContext = isWholeCenterItem
+      const safeContext = entry.isWholeCenterItem
         ? (inCity && (hasExactGov || !normGov)) || (hasExactGov && inAddr)
         : hasCenterInText || (inCity && hasExactGov && !isGenericVillageNumber(phrase));
 
@@ -586,17 +605,77 @@ export function findBostaOutOfCoverageMatches(
       }
     }
 
-    if (bestScore > 0) {
-      results.push({
-        item,
-        matchedIn: bestMatchedIn,
-        matchedTerm: bestTerm,
-        score: bestScore,
-      });
-    }
-  }
+    if (bestScore <= 0) return null;
+    return {
+      item: entry.item,
+      matchedIn: bestMatchedIn,
+      matchedTerm: bestTerm,
+      score: bestScore,
+    };
+  };
 
-  return results.sort((a, b) => b.score - a.score);
+  const getCandidateEntries = (normGov: string): CompiledOutOfCoverageEntry[] => {
+    if (!normGov) return allCompiledEntries;
+    const govBucket = byGov.get(normGov);
+    if (!govBucket) return globalEntries;
+    return globalEntries.length > 0 ? [...govBucket, ...globalEntries] : govBucket;
+  };
+
+  const match = (input: {
+    governorate?: string | null;
+    city?: string | null;
+    shippingArea?: string | null;
+    customerAddress?: string | null;
+  }): BostaCoverageMatchResult[] => {
+    const rawGov = input.governorate || input.shippingArea || '';
+    const normGov = resolveCanonicalGovernorate(rawGov);
+    const normCity = normalizeArabicGeoText(input.city);
+    const normAddr = normalizeArabicGeoText(input.customerAddress);
+    const combinedLocationText = [normCity, normAddr].filter(Boolean).join(' ');
+    if (!combinedLocationText && !normGov) return [];
+
+    const results: BostaCoverageMatchResult[] = [];
+    for (const entry of getCandidateEntries(normGov)) {
+      const res = scoreEntry(entry, normGov, normCity, normAddr, combinedLocationText);
+      if (res) results.push(res);
+    }
+    return results.sort((a, b) => b.score - a.score);
+  };
+
+  const hasMatch = (input: {
+    governorate?: string | null;
+    city?: string | null;
+    shippingArea?: string | null;
+    customerAddress?: string | null;
+  }): boolean => {
+    const rawGov = input.governorate || input.shippingArea || '';
+    const normGov = resolveCanonicalGovernorate(rawGov);
+    const normCity = normalizeArabicGeoText(input.city);
+    const normAddr = normalizeArabicGeoText(input.customerAddress);
+    const combinedLocationText = [normCity, normAddr].filter(Boolean).join(' ');
+    if (!combinedLocationText && !normGov) return false;
+
+    for (const entry of getCandidateEntries(normGov)) {
+      if (scoreEntry(entry, normGov, normCity, normAddr, combinedLocationText)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  return { match, hasMatch };
+}
+
+export function findBostaOutOfCoverageMatches(
+  input: {
+    governorate?: string | null;
+    city?: string | null;
+    shippingArea?: string | null;
+    customerAddress?: string | null;
+  },
+  bostaConfig?: Partial<BostaConfig> | null
+): BostaCoverageMatchResult[] {
+  return createBostaOutOfCoverageMatcher(bostaConfig).match(input);
 }
 
 export function isBostaCarrierName(carrierName?: string | null): boolean {

@@ -327,7 +327,7 @@ export const generatePurchasesAndInventoryReportHTML = (stats: any, storeName: s
     `;
 };
 
-import { calculateOrderProfitLoss, calculateCodFee, getLatestProductCost, isBosta, calculateInsuranceFee, calculateBostaVat, getStandardShippingFee, getAdvancePaymentCustodyName, resolveCashHolderName, resolveItemCatalogPrice, findProductInSettings, getCompanySpecificFees, getEffectiveInsuranceRate, getEffectiveInspectionFee, getEffectiveReturnShippingFee, isAllInclusiveSheetOrder, getEffectiveFlexShipConfig } from './financials';
+import { calculateOrderProfitLoss, calculateCodFee, getLatestProductCost, isBosta, calculateInsuranceFee, calculateBostaVat, getStandardShippingFee, getAdvancePaymentCustodyName, resolveCashHolderName, resolveItemCatalogPrice, findProductInSettings, getCompanySpecificFees, getEffectiveInsuranceRate, getEffectiveInspectionFee, getEffectiveReturnShippingFee, isAllInclusiveSheetOrder, getEffectiveFlexShipConfig, isCancelledOrderWithShippingLoss } from './financials';
 
 export const renderFlexShipAndCompensationBadges = (
   order: Order, 
@@ -375,7 +375,7 @@ export const renderFlexShipAndCompensationBadges = (
       <div style="margin-top: 3px; font-size: 8px; background: #e0e7ff; color: #3730a3; padding: 2px 5px; border-radius: 4px; border: 1px solid #c7d2fe; display: inline-block; font-weight: bold; white-space: nowrap;">
         🛡️ معوّض فليكس شيب${showFlexShipAmount ? ` (${flexFee} ج.م)` : ''}
       </div>`;
-  } else if (order.enableFlexShip) {
+  } else if (order.enableFlexShip && !(order.status === 'ملغي' && !isCancelledOrderWithShippingLoss(order))) {
     badgesHtml += `
       <div style="margin-top: 3px; font-size: 8px; background: #ffe4e6; color: #9f1239; padding: 1px 4px; border-radius: 4px; border: 1px dashed #fecdd3; display: inline-block; font-weight: bold; white-space: nowrap;">
         فليكس شيب: غير مدفوع
@@ -587,11 +587,15 @@ export const generateOrdersReportHTML = (
   let cancelledCount = 0;
 
   const tableRows = orders.map(order => {
+    const orderStatus = order.status || '';
     const isPosOrder = order.channel === 'pos' || order.shippingCompany?.startsWith('كاشير -') || order.shippingArea === 'نقطة البيع' || (order.id && order.id.startsWith('POS-'));
     const posName = order.shippingArea && order.shippingArea !== 'نقطة البيع' ? order.shippingArea : (order.shippingCompany?.replace("كاشير - ", "") || "نقطة البيع");
-    const compFees = settings?.companySpecificFees?.[order.shippingCompany];
-    const useCustom = compFees?.useCustomFees ?? false;
-    const inspectionFeeParams = !isPosOrder && (order.includeInspectionFee ?? true) ? (useCustom ? (compFees?.inspectionFee ?? 0) : (settings?.enableInspection ? settings.inspectionFee : 0)) : 0;
+    const isAllInclusiveSheet = isAllInclusiveSheetOrder(order);
+    const inspectionFeeParams = !isPosOrder && !isAllInclusiveSheet && (order.includeInspectionFee ?? true)
+      ? (order.inspectionFee !== undefined && order.inspectionFee !== null
+          ? Math.max(0, Number(order.inspectionFee) || 0)
+          : getEffectiveInspectionFee(order, settings))
+      : 0;
     
     const advancePaymentAmount = Number(order.advancePayment) || 0;
     const computedTotalBeforeAdvance = (Number(order.productPrice) || 0) + (Number(order.shippingFee) || 0) - (Number(order.discount) || 0) + inspectionFeeParams;
@@ -606,30 +610,45 @@ export const generateOrdersReportHTML = (
     const { net, carrierFees, productCost, closingDifference } = calculateOrderProfitLoss(order, settings);
     
     // Calculate carrier fee breakdown for display
-    const manualShippingFee = (order.isManualShippingOverride && order.shippingFee !== undefined) ? order.shippingFee : null;
-    const standardShippingFee = manualShippingFee !== null ? manualShippingFee : getStandardShippingFee(order, settings);
-    const insuranceRate = useCustom ? (compFees?.insuranceFeePercent ?? 0) : (settings.enableInsurance ? settings.insuranceFeePercent : 0);
-    const insuranceFee = (order.isInsured ?? true) ? calculateInsuranceFee(order, insuranceRate, settings) : 0;
-    const inspectionExpense = (!isPosOrder && (order.includeInspectionFee !== false)) ? inspectionFeeParams : 0;
-    const inspectionRevenue = (!isPosOrder && (order.includeInspectionFee !== false) && (order.inspectionFeePaidByCustomer !== false)) ? inspectionExpense : 0;
-    const codFee = (order.status === 'مدفوعة' || isPosOrder) ? 0 : calculateCodFee(order, settings);
-    const bostaVat = calculateBostaVat(order, insuranceFee, settings);
+    const inspectionExpense = (!isPosOrder && !isAllInclusiveSheet && (order.includeInspectionFee !== false)) ? inspectionFeeParams : 0;
+    const inspectionRevenue = (!isPosOrder && !isAllInclusiveSheet && (order.includeInspectionFee !== false) && (order.inspectionFeePaidByCustomer !== false)) ? inspectionExpense : 0;
 
     const totalQuantity = (order.items || []).reduce((sum, item) => sum + (item?.quantity || 1), 0);
     
-    const isFlexShipEnabled = isPosOrder ? false : (order.enableFlexShip !== undefined ? order.enableFlexShip : (useCustom ? (compFees?.enableFlexShip ?? false) : (settings.enableFlexShip ?? false)));
-    const flexShipCompanyDeduction = (isFlexShipEnabled && order.flexShipFeePaidByCustomer) ? (order.flexShipCompanyFee ?? (useCustom ? (compFees?.flexShipCompanyFee ?? 0) : (settings.flexShipCompanyFee ?? 0))) : 0;
+    const flexConfig = getEffectiveFlexShipConfig(order, settings);
+    const isFlexShipEnabled = isPosOrder || isAllInclusiveSheet ? false : flexConfig.enabled;
+    const flexShipCompanyDeduction = (isFlexShipEnabled && order.flexShipFeePaidByCustomer)
+      ? (order.flexShipCompanyFee ?? flexConfig.flexShipCompanyFee ?? 0)
+      : 0;
+
+    const isNotDispatchedYet =
+      !isPosOrder &&
+      carrierFees <= 0 &&
+      (
+        ['في_انتظار_المكالمة', 'جاري_المراجعة', 'قيد_التنفيذ', 'مؤكد', 'مؤجل', 'مجدول'].includes(orderStatus) ||
+        (orderStatus === 'ملغي' && !isCancelledOrderWithShippingLoss(order))
+      );
+
+    const isReturnOrCancelledNoCollection =
+      order.paymentStatus !== 'مدفوع' &&
+      ['مرتجع', 'فشل_التوصيل', 'تمت_الاعادة_لشركة_الشحن', 'جاري_الاسترجاع', 'فشل_التوصيل_معالجة', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'ملغي'].includes(orderStatus);
+
+    const displayedShippingCost =
+      carrierFees <= 0
+        ? 0
+        : isAllInclusiveSheet || isReturnOrCancelledNoCollection
+        ? Math.max(0, carrierFees)
+        : Math.max(0, carrierFees - inspectionRevenue - flexShipCompanyDeduction);
 
     totalProfit += net;
     totalCollectedAmount += displayTotal;
     totalItems += totalQuantity;
     sumProductPrice += Number(order.productPrice) || 0;
     sumProductCost += productCost;
-    sumShippingCost += (carrierFees - inspectionRevenue - flexShipCompanyDeduction);
+    sumShippingCost += displayedShippingCost;
     sumCollectionAmount += (isPosOrder ? (order.totalAmountOverride || order.productPrice || displayTotal) : displayTotal);
     sumInvoiceTotal += invoiceTotal;
 
-    const orderStatus = order.status || '';
     const isCompleted = ['تم_التحصيل', 'مدفوعة'].includes(orderStatus);
     const isReturned = ['مرتجع', 'فشل_التوصيل', 'تمت_الاعادة_لشركة_الشحن', 'جاري_الاسترجاع', 'فشل_التوصيل_معالجة', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي'].includes(orderStatus);
     const isPending = ['قيد_الشحن', 'تم_الارسال', 'تم_توصيلها', 'تم_التوصيل'].includes(orderStatus);
@@ -703,8 +722,12 @@ export const generateOrdersReportHTML = (
         <td class="text-center text-gray-600">${productCost.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}</td>
         <td class="text-center">${totalQuantity}</td>
         <td class="text-center">
-          <div class="font-bold text-gray-900">${(carrierFees - inspectionRevenue - flexShipCompanyDeduction).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}</div>
-          ${(!isPosOrder && order.includeInspectionFee !== false && inspectionExpense > 0) ? `
+          <div class="font-bold text-gray-900">${displayedShippingCost.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}</div>
+          ${isNotDispatchedYet ? `
+          <div class="badge mt-1 text-[9px] px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded border border-slate-200 inline-block">
+            لم يُرسل للشحن
+          </div>
+          ` : (!isPosOrder && order.includeInspectionFee !== false && inspectionExpense > 0) ? `
           <div class="badge mt-1 text-[9px] px-1.5 py-0.5 bg-gray-100 text-gray-600 rounded border border-gray-200 inline-block">
             المعاينة: ${order.inspectionFeePaidByCustomer !== false ? 'على العميل' : 'على المتجر'}
           </div>
@@ -2734,7 +2757,12 @@ export const generateComprehensiveFinancialReportHTML = (orders: Order[], settin
     };
     const failedOrders = (orders || []).filter(o => {
         const { loss, net } = calculateOrderProfitLoss(o, settings);
-        return ['مرتجع', 'فشل_التوصيل', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'تمت_الاعادة_لشركة_الشحن', 'ملغي'].includes(o.status) || loss > 0 || net < 0;
+        return (
+            ['مرتجع', 'فشل_التوصيل', 'مرتجع_بعد_الاستلام', 'مرتجع_جزئي', 'تمت_الاعادة_لشركة_الشحن'].includes(o.status) ||
+            (o.status === 'ملغي' && isCancelledOrderWithShippingLoss(o)) ||
+            loss > 0 ||
+            net < 0
+        );
     });
     const collectedOrders = (orders || []).filter(o => {
         return ['تم_التحصيل', 'مدفوعة', 'تم_توصيلها', 'تم_التوصيل', 'تم_الاستبدال'].includes(o.status) && !failedOrders.some(f => f.id === o.id);

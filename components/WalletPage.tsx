@@ -11,7 +11,22 @@ import {
 import { Wallet, Transaction, Order, Settings, TransactionCategory, WithdrawRequest, WalletSettings, BankAccount, Treasury, GovernanceCorrectionRequest, QuotaWalletTransaction, ShippingPointsTransaction } from '../types';
 import { motion, AnimatePresence } from 'framer-motion';
 import { ConfirmationModal } from './ConfirmationModal';
-import { calculateOrderProfitLoss, calculateOrderShippingAndFees, extractOrderNumberFromWalletTx, getAdvancePaymentCustodyName, getOrderWalletSlot, isAllInclusiveSheetOrder, isOrderReversalWalletTx, stripConfidentialSheetDetailsFromNote } from '../utils/financials';
+import {
+  calculateOrderProfitLoss,
+  calculateOrderShippingAndFees,
+  extractOrderNumberFromWalletTx,
+  getAdvancePaymentCustodyName,
+  getExpectedOrderWalletBreakdown,
+  getOrderCollectionAmount,
+  getOrderWalletSlot,
+  isAllInclusiveSheetOrder,
+  isCancelledOrderWithShippingLoss,
+  isOrderReversalWalletTx,
+  isPosOrDirectOrder,
+  isSheetReconciledOrder,
+  reconcileOrderWalletState,
+  stripConfidentialSheetDetailsFromNote
+} from '../utils/financials';
 import { getStoreOwnedOrders } from '../utils/merchantProducts';
 import { CustodyLedger } from './AccountingReports';
 import { triggerCelebration } from '../utils/celebration';
@@ -42,6 +57,7 @@ interface WalletPageProps {
   setWallet: React.Dispatch<React.SetStateAction<Wallet>>;
   setSettings: React.Dispatch<React.SetStateAction<Settings>>;
   orders: Order[];
+  setOrders?: React.Dispatch<React.SetStateAction<Order[]>>;
   settings: Settings;
   treasury?: Treasury;
   setTreasury?: (updater: any) => void;
@@ -50,7 +66,7 @@ interface WalletPageProps {
   activeStoreId?: string;
 }
 
-const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings, orders: allOrders, settings, treasury, setTreasury, currentUser, activeStore, activeStoreId: propStoreId }) => {
+const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings, orders: allOrders, setOrders, settings, treasury, setTreasury, currentUser, activeStore, activeStoreId: propStoreId }) => {
   const navigate = useNavigate();
   // Merchant orders settle in the merchant account, never in the store wallet.
   const orders = useMemo(() => getStoreOwnedOrders(allOrders), [allOrders]);
@@ -370,25 +386,8 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
   useEffect(() => {
     if (!orders || orders.length === 0 || !setWallet) return;
 
-    const getEffectiveOrderCod = (o: Order): number => {
-      if (o.totalAmountOverride !== undefined && o.totalAmountOverride !== null) {
-        return Math.max(0, Number(o.totalAmountOverride) || 0);
-      }
-      if (o.platform === 'bosta_sheet_import' && o.totalPrice !== undefined && o.totalPrice !== null) {
-        return Math.max(0, Number(o.totalPrice) || 0);
-      }
-      const advancePayment = Number(o.advancePayment) || 0;
-      const orderPrice = Number(o.productPrice) || 0;
-      const orderShip = Number(o.shippingFee) || 0;
-      const orderDisc = Number(o.discount) || 0;
-      const orderTax = Number((o as any).tax) || 0;
-      const isBostaImport = o.platform === 'bosta_sheet_import';
-      const orderInsp =
-        (o.includeInspectionFee ?? !isBostaImport) && o.inspectionFeePaidByCustomer !== false
-          ? (settings?.enableInspection ? settings.inspectionFee : 0)
-          : 0;
-      return Math.max(0, orderPrice + orderShip + orderTax + orderInsp - orderDisc - advancePayment);
-    };
+    const getEffectiveOrderCod = (o: Order): number =>
+      getOrderCollectionAmount(o, settings, 'cod');
 
     const currentTxs = wallet?.transactions || [];
 
@@ -438,11 +437,9 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
     }
 
     const getSheetActualCarrierFee = (o: Order): number => {
-      // 1. On 0-COD orders, Bosta's Net Payout = -TotalFees (includes shipping + 14% VAT + insurance/fees)
       if (o.codPayoutNetReceived != null && Number(o.codPayoutNetReceived) < 0) {
         return Math.round(Math.abs(Number(o.codPayoutNetReceived)) * 100) / 100;
       }
-      // 2. Parse actual carrier fee stored in internalNotes / notes
       const noteText = `${o.internalNotes || ''} ${o.notes || ''}`;
       const matchActual =
         noteText.match(/شحن بوسطة الفعلي:\s*([\d.,]+)/) ||
@@ -453,16 +450,14 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
           return Math.round(parsed * 100) / 100;
         }
       }
-      // 3. Reconstruct from shippingFee - codPayoutDiff (since codPayoutDiff = customerShippingFee - actualCarrierFee)
       if (o.codPayoutDiff != null && Number(o.shippingFee) > 0) {
         const reconstructed = Math.round((Number(o.shippingFee) - Number(o.codPayoutDiff)) * 100) / 100;
         if (reconstructed > 0) return reconstructed;
       }
-      // 4. Fallback to customer shippingFee
       return Math.round(Math.max(0, Number(o.shippingFee) || 0) * 100) / 100;
     };
 
-    // 2. Detect 0-COD all-inclusive bosta_sheet_import orders that got bogus deposits, missed shipping, or got under-deducted (base shippingFee instead of actual Bosta total fees)
+    // 2. Detect 0-COD all-inclusive bosta_sheet_import orders that got bogus deposits, missed shipping, or got under-deducted
     const zeroCodSheetOrders = orders.filter(
       o =>
         !isShippingPointsPaidOrder(o) &&
@@ -519,6 +514,7 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
 
     // 3. Detect genuine collected orders (>0 COD) missing their collection deposit
     const missingCollectOrders = orders.filter(o => {
+      if (isPosOrDirectOrder(o)) return false;
       const isCollected =
         o.status === 'تم_التحصيل' || o.status === 'تم_الاستبدال' || o.collectionProcessed;
       if (!isCollected) return false;
@@ -543,12 +539,210 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
       return !hasCollectTx;
     });
 
+    // 4. Detect non-sheet postpaid dispatched/collected orders missing carrier deductions (ship/insure/vat/insp_expense/cod)
+    //    AND detect stale system collect_ / collect_heal_ deposits on non-sheet, non-reversed orders
+    const orderHasSlot = (o: Order, prefix: string, category: string): boolean => {
+      const oNum = String(o.orderNumber || '').trim();
+      return currentTxs.some(
+        t =>
+          !isOrderReversalWalletTx(t) &&
+          (t.id === `${prefix}_${o.id}` ||
+            (t.orderId === o.id && t.type === 'سحب' && t.category === category) ||
+            (oNum && t.orderNumber && String(t.orderNumber).trim() === oNum && t.type === 'سحب' && t.category === category))
+      );
+    };
+
+    const missingCarrierFeesList: Array<{ order: Order; txs: Transaction[] }> = [];
+    const staleCollectExpectedMap = new Map<string, number>();
+    const prematurePostpaidInTransitOrderIds = new Set<string>();
+    const prematurePostpaidInTransitOrderNums = new Set<string>();
+    const preDispatchCancelledOrderIds = new Set<string>();
+    const preDispatchCancelledOrderNums = new Set<string>();
+
+    orders.forEach(o => {
+      if (isPosOrDirectOrder(o) || isAllInclusiveSheetOrder(o)) return;
+      const numKey = String(o.orderNumber || '').trim().toUpperCase();
+      if (reversedOrderIds.has(String(o.id)) || (numKey && reversedOrderKeys.has(numKey))) return;
+
+      if (o.status === 'ملغي' && !isCancelledOrderWithShippingLoss(o) && !isSheetReconciledOrder(o)) {
+        preDispatchCancelledOrderIds.add(String(o.id));
+        if (numKey && (orderNumCounts.get(numKey) || 0) <= 1) {
+          preDispatchCancelledOrderNums.add(numKey);
+        }
+        return;
+      }
+
+      if (isShippingPointsPaidOrder(o) && !o.shippingPointsRefundedAt) return;
+
+      const breakdown = getExpectedOrderWalletBreakdown(o, settings);
+      if (!breakdown.isEligible) return;
+      if (
+        !isSheetReconciledOrder(o) &&
+        !breakdown.isCollected &&
+        !breakdown.isReturned &&
+        breakdown.totalCarrierFees === 0 &&
+        o.status !== 'ملغي' &&
+        o.status !== ('مدفوعة' as any)
+      ) {
+        prematurePostpaidInTransitOrderIds.add(String(o.id));
+        if (numKey && (orderNumCounts.get(numKey) || 0) <= 1) {
+          prematurePostpaidInTransitOrderNums.add(numKey);
+        }
+        return;
+      }
+      if (!breakdown.isDispatched || breakdown.totalCarrierFees <= 0) return;
+
+      const txDate = o.updatedAt || o.createdAt || new Date().toISOString();
+      const missingTxs: Transaction[] = [];
+
+      if (
+        breakdown.shippingFee > 0 &&
+        !isExplicitlyDeleted(`ship_${o.id}`, activeStoreId, 'transactions') &&
+        !orderHasSlot(o, 'ship', 'shipping')
+      ) {
+        missingTxs.push({
+          id: `ship_${o.id}`,
+          type: 'سحب',
+          amount: breakdown.shippingFee,
+          date: txDate,
+          note: `مصاريف شحن أوردر #${o.orderNumber}`,
+          category: 'shipping',
+          status: 'completed',
+          orderId: o.id,
+          orderNumber: o.orderNumber,
+        });
+      }
+      if (
+        breakdown.insuranceFee > 0 &&
+        !isExplicitlyDeleted(`insure_${o.id}`, activeStoreId, 'transactions') &&
+        !orderHasSlot(o, 'insure', 'insurance')
+      ) {
+        missingTxs.push({
+          id: `insure_${o.id}`,
+          type: 'سحب',
+          amount: breakdown.insuranceFee,
+          date: txDate,
+          note: `خصم رسوم تأمين أوردر #${o.orderNumber}`,
+          category: 'insurance',
+          status: 'completed',
+          orderId: o.id,
+          orderNumber: o.orderNumber,
+        });
+      }
+      if (
+        breakdown.vatFee > 0 &&
+        !isExplicitlyDeleted(`vat_${o.id}`, activeStoreId, 'transactions') &&
+        !orderHasSlot(o, 'vat', 'vat')
+      ) {
+        missingTxs.push({
+          id: `vat_${o.id}`,
+          type: 'سحب',
+          amount: breakdown.vatFee,
+          date: txDate,
+          note: `خصم ضريبة القيمة المضافة لطلب شحن أوردر #${o.orderNumber}`,
+          category: 'vat',
+          status: 'completed',
+          orderId: o.id,
+          orderNumber: o.orderNumber,
+        });
+      }
+      if (
+        breakdown.inspectionFee > 0 &&
+        !isExplicitlyDeleted(`insp_expense_${o.id}`, activeStoreId, 'transactions') &&
+        !orderHasSlot(o, 'insp_expense', 'inspection')
+      ) {
+        missingTxs.push({
+          id: `insp_expense_${o.id}`,
+          type: 'سحب',
+          amount: breakdown.inspectionFee,
+          date: txDate,
+          note: `خصم رسوم معاينة أوردر #${o.orderNumber}`,
+          category: 'inspection',
+          status: 'completed',
+          orderId: o.id,
+          orderNumber: o.orderNumber,
+        });
+      }
+      if (
+        breakdown.codFee > 0 &&
+        !isExplicitlyDeleted(`cod_${o.id}`, activeStoreId, 'transactions') &&
+        !orderHasSlot(o, 'cod', 'cod')
+      ) {
+        missingTxs.push({
+          id: `cod_${o.id}`,
+          type: 'سحب',
+          amount: breakdown.codFee,
+          date: txDate,
+          note: `خصم رسوم COD أوردر #${o.orderNumber}`,
+          category: 'cod',
+          status: 'completed',
+          orderId: o.id,
+          orderNumber: o.orderNumber,
+        });
+      }
+
+      if (missingTxs.length > 0) {
+        missingCarrierFeesList.push({ order: o, txs: missingTxs });
+      }
+
+      if (breakdown.isCollected && breakdown.expectedCod > 0 && !isSheetReconciledOrder(o)) {
+        const collectTx = currentTxs.find(
+          t => t.id === `collect_${o.id}` || t.id === `collect_heal_${o.id}`
+        );
+        if (collectTx && Math.abs(Number(collectTx.amount) - breakdown.expectedCod) > 0.01) {
+          staleCollectExpectedMap.set(collectTx.id, breakdown.expectedCod);
+        }
+      }
+    });
+
+    const isPrematurePostpaidCarrierTx = (tx: Transaction): boolean => {
+      if (!tx || tx.type !== 'سحب' || tx.status === 'cancelled') return false;
+      const slotInfo = getOrderWalletSlot(tx);
+      if (!slotInfo || !['shipping_fee', 'insurance_fee', 'vat_fee', 'inspection_fee'].includes(slotInfo.slot)) {
+        return false;
+      }
+      if (tx.orderId && prematurePostpaidInTransitOrderIds.has(String(tx.orderId))) return true;
+      return Boolean(!tx.orderId && slotInfo.orderNumberKey && prematurePostpaidInTransitOrderNums.has(slotInfo.orderNumberKey));
+    };
+
+    const isPreDispatchCancelledCarrierTx = (tx: Transaction): boolean => {
+      if (!tx || tx.type !== 'سحب' || tx.status === 'cancelled') return false;
+      const slotInfo = getOrderWalletSlot(tx);
+      if (
+        !slotInfo ||
+        !['shipping_fee', 'insurance_fee', 'vat_fee', 'inspection_fee', 'return_fee', 'cod_fee', 'shipping_overage'].includes(slotInfo.slot)
+      ) {
+        return false;
+      }
+      if (tx.orderId && preDispatchCancelledOrderIds.has(String(tx.orderId))) return true;
+      return Boolean(!tx.orderId && slotInfo.orderNumberKey && preDispatchCancelledOrderNums.has(slotInfo.orderNumberKey));
+    };
+
+    const hasPrematurePostpaidDeductions = currentTxs.some(isPrematurePostpaidCarrierTx);
+    const hasPreDispatchCancelledDeductions = currentTxs.some(isPreDispatchCancelledCarrierTx);
+    const hasStaleDeductedFlagsOnInTransit = orders.some(
+      o =>
+        prematurePostpaidInTransitOrderIds.has(String(o.id)) &&
+        (o.shippingAndInsuranceDeducted || o.inspectionFeeDeducted)
+    );
+    const hasStaleDeductedFlagsOnPreDispatchCancel = orders.some(
+      o =>
+        preDispatchCancelledOrderIds.has(String(o.id)) &&
+        (o.shippingAndInsuranceDeducted || o.inspectionFeeDeducted || o.returnFeeDeducted)
+    );
+
     if (
       !hasDuplicates &&
       !hasBogusZeroCodDeposit &&
       !hasUnderDeductedZeroCodShip &&
+      !hasPrematurePostpaidDeductions &&
+      !hasPreDispatchCancelledDeductions &&
+      !hasStaleDeductedFlagsOnInTransit &&
+      !hasStaleDeductedFlagsOnPreDispatchCancel &&
       zeroCodMissingShipping.length === 0 &&
-      missingCollectOrders.length === 0
+      missingCollectOrders.length === 0 &&
+      missingCarrierFeesList.length === 0 &&
+      staleCollectExpectedMap.size === 0
     ) {
       return;
     }
@@ -558,8 +752,6 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
       let changed = false;
       let balanceDelta = 0;
 
-      // Step A: Deduplicate by tx.id AND semantic per-order slot, strip bogus 0-COD deposits, & upgrade under-deducted 0-COD shipping txs
-      // For semantic per-order slot collisions (e.g. re-imported sheet order leaving orphaned old txs), keep the tx tied to the live order (or latest by date).
       const bestSlotTxIdMap = new Map<string, string>();
       const bestSlotRankMap = new Map<string, { matchesLive: number; timeMs: number }>();
       prevTxs.forEach(tx => {
@@ -607,10 +799,13 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
           ((preferredIdForSlot && tx.id !== preferredIdForSlot) || seenSlots.has(slotInfo.compositeKey))
         );
         const isBogusZeroDeposit = isBogusZeroDepositTx(tx);
+        const isPrematurePostpaidFee = isPrematurePostpaidCarrierTx(tx);
+        const isPreDispatchCancelledFee = isPreDispatchCancelledCarrierTx(tx);
 
-        if (isDuplicateId || isDuplicateSlot || isBogusZeroDeposit) {
+        if (isDuplicateId || isDuplicateSlot || isBogusZeroDeposit || isPrematurePostpaidFee || isPreDispatchCancelledFee) {
           changed = true;
-          if ((isDuplicateSlot || isBogusZeroDeposit) && !isDuplicateId && tx.id) {
+          // Do not record premature in-transit postpaid slots in deleted_records so they can still be created later upon collection/return.
+          if ((isDuplicateSlot || isBogusZeroDeposit || isPreDispatchCancelledFee) && !isDuplicateId && tx.id) {
             removedDuplicateIds.push(tx.id);
           }
           if (tx.type === 'إيداع' && tx.status === 'completed') {
@@ -632,7 +827,7 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
           if (
             expectedActualFee > 0 &&
             Math.abs(Number(tx.amount) - expectedActualFee) > 0.01 &&
-            (Math.abs(Number(tx.amount) - baseShip) <= 0.01 || (tx.note || '').includes('(تحصيل 0 - بوسطة)'))
+            (Math.abs(Number(tx.amount) - baseShip) <= 0.01 || (t => (t.note || '').includes('(تحصيل 0 - بوسطة)'))(tx))
           ) {
             const diff = Math.round((expectedActualFee - Number(tx.amount)) * 100) / 100;
             balanceDelta -= diff;
@@ -641,6 +836,20 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
               ...tx,
               amount: expectedActualFee,
               note: `مصاريف شحن أوردر #${ord.orderNumber} (تحصيل 0 - شامل الضريبة والرسوم)`
+            });
+            continue;
+          }
+        }
+
+        if (staleCollectExpectedMap.has(tx.id)) {
+          const expectedAmt = staleCollectExpectedMap.get(tx.id)!;
+          const oldAmt = Number(tx.amount) || 0;
+          if (Math.abs(oldAmt - expectedAmt) > 0.01) {
+            balanceDelta += Math.round((expectedAmt - oldAmt) * 100) / 100;
+            changed = true;
+            cleanedTxs.push({
+              ...tx,
+              amount: expectedAmt,
             });
             continue;
           }
@@ -716,6 +925,17 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
         }
       }
 
+      // Step D: Insert missing carrier/COD fees for dispatched/collected orders
+      for (const entry of missingCarrierFeesList) {
+        for (const feeTx of entry.txs) {
+          if (seenIds.has(feeTx.id)) continue;
+          seenIds.add(feeTx.id);
+          txsToAdd.push(feeTx);
+          balanceDelta -= Number(feeTx.amount) || 0;
+          changed = true;
+        }
+      }
+
       if (!changed) return prev;
 
       if (activeStoreId && removedDuplicateIds.length > 0) {
@@ -732,7 +952,32 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
         transactions: [...txsToAdd, ...cleanedTxs]
       };
     });
-  }, [orders, wallet?.transactions, setWallet, settings, activeStoreId]);
+
+    if (setOrders && (hasStaleDeductedFlagsOnInTransit || hasStaleDeductedFlagsOnPreDispatchCancel)) {
+      setOrders(prevOrders => {
+        let ordersChanged = false;
+        const nextOrders = prevOrders.map(o => {
+          const isStaleInTransit =
+            prematurePostpaidInTransitOrderIds.has(String(o.id)) &&
+            (o.shippingAndInsuranceDeducted || o.inspectionFeeDeducted);
+          const isStalePreDispatchCancel =
+            preDispatchCancelledOrderIds.has(String(o.id)) &&
+            (o.shippingAndInsuranceDeducted || o.inspectionFeeDeducted || o.returnFeeDeducted);
+          if (isStaleInTransit || isStalePreDispatchCancel) {
+            ordersChanged = true;
+            return {
+              ...o,
+              shippingAndInsuranceDeducted: false,
+              inspectionFeeDeducted: false,
+              ...(isStalePreDispatchCancel ? { returnFeeDeducted: false } : {})
+            };
+          }
+          return o;
+        });
+        return ordersChanged ? nextOrders : prevOrders;
+      });
+    }
+  }, [orders, wallet?.transactions, setWallet, setOrders, settings, activeStoreId]);
 
 
   const findRelatedOrderForItem = (item: any): Order | null => {
@@ -1155,7 +1400,7 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
     }
     
     return base;
-  }, [wallet, activeTab, generalSearchQuery, typeFilter]);
+  }, [wallet, activeTab, generalSearchQuery, typeFilter, dateRangeFilter]);
 
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [expandedItems, setExpandedItems] = useState<Record<string, boolean>>({});
@@ -1204,14 +1449,15 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
           return 0;
         });
         const first = sortedItems[0];
-        const totalAmount = items.reduce((sum, i) => i.type === 'إيداع' ? sum + i.amount : sum - i.amount, 0);
+        const rawTotalAmount = items.reduce((sum, i) => i.type === 'إيداع' ? sum + (Number(i.amount) || 0) : sum - (Number(i.amount) || 0), 0);
+        const totalAmount = Math.round(rawTotalAmount * 100) / 100;
         
         result.push({
           ...first,
           id: `group-${key}`,
           isGroup: true,
           items: sortedItems,
-          amount: Math.abs(totalAmount),
+          amount: Math.round(Math.abs(totalAmount) * 100) / 100,
           type: totalAmount >= 0 ? 'إيداع' : 'سحب',
           note: key.startsWith('supply_') ? `إجمالي تمويل وشراء بضاعة (أمر: ${key.replace('supply_', '')})` : `إجمالي تسويات الأوردر #${key}`,
           orderNumber: key.startsWith('supply_') ? key.replace('supply_', '') : key
@@ -1286,6 +1532,7 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
     // and haven't been fully processed/accounted into the treasury yet.
     // We also keep recently processed orders for 7 days for visibility.
     return orders.filter(o => {
+      if (o.status === 'ملغي' && !isCancelledOrderWithShippingLoss(o)) return false;
       const isRelevantStatus = ['تم_توصيلها', 'تم_التوصيل', 'تم_التحصيل', 'مدفوعة', 'مدفوع', 'قيد_الشحن', 'تم_الارسال', 'مرتجع', 'فشل_التوصيل', 'مرتجع_جزئي', 'تمت_الاعادة_لشركة_الشحن', 'ملغي'].includes(o.status);
       const daysSinceOrder = (Date.now() - new Date(o.date).getTime()) / (1000 * 60 * 60 * 24);
       return isRelevantStatus && (!o.collectionProcessed || o.status === 'تم_التحصيل' || daysSinceOrder < 7);
@@ -2510,6 +2757,15 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
                                   <div className="flex items-center gap-2.5">
                                       {(() => {
                                           const isCancelledWithDeduction = relatedOrder?.status === 'ملغي';
+                                          const cancelledViaLower = String((relatedOrder as any)?.cancelledVia || '').toLowerCase();
+                                          const isWhatsappCancelled = Boolean(
+                                              isCancelledWithDeduction && (
+                                                  cancelledViaLower.includes('whatsapp') ||
+                                                  cancelledViaLower.includes('confirm') ||
+                                                  cancelledViaLower.includes('akked') ||
+                                                  relatedOrder?.confirmItSync?.remoteStatus === 'cancelled'
+                                              )
+                                          );
 
                                           return (
                                               <span className={`inline-flex flex-row-reverse items-center justify-center gap-1.5 px-4 py-2 rounded-xl text-[11px] font-black border tracking-wide ${
@@ -2524,9 +2780,11 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
                                                   {isCancelledWithDeduction ? (
                                                       <div className="flex items-center gap-1">
                                                           <span>ملغي</span>
-                                                          <svg width="12" height="12" viewBox="0 0 24 24" fill="#25D366" xmlns="http://www.w3.org/2000/svg">
-                                                              <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L0 24l6.335-1.662c1.72.937 3.659 1.432 5.631 1.433h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z" />
-                                                          </svg>
+                                                          {isWhatsappCancelled && (
+                                                            <svg width="12" height="12" viewBox="0 0 24 24" fill="#25D366" xmlns="http://www.w3.org/2000/svg">
+                                                                <path d="M17.472 14.382c-.297-.149-1.758-.867-2.03-.967-.273-.099-.471-.148-.67.15-.197.297-.767.966-.94 1.164-.173.199-.347.223-.644.075-.297-.15-1.255-.463-2.39-1.475-.883-.788-1.48-1.761-1.653-2.059-.173-.297-.018-.458.13-.606.134-.133.298-.347.446-.52.149-.174.198-.298.298-.497.099-.198.05-.371-.025-.52-.075-.149-.669-1.612-.916-2.207-.242-.579-.487-.5-.669-.51-.173-.008-.371-.01-.57-.01-.198 0-.52.074-.792.372-.272.297-1.04 1.016-1.04 2.479 0 1.462 1.065 2.875 1.213 3.074.149.198 2.096 3.2 5.077 4.487.709.306 1.262.489 1.694.625.712.227 1.36.195 1.871.118.571-.085 1.758-.719 2.006-1.413.248-.694.248-1.289.173-1.413-.074-.124-.272-.198-.57-.347m-5.421 7.403h-.004a9.87 9.87 0 01-5.031-1.378l-.361-.214-3.741.982.998-3.648-.235-.374a9.86 9.86 0 01-1.51-5.26c.001-5.45 4.436-9.884 9.888-9.884 2.64 0 5.122 1.03 6.988 2.898a9.825 9.825 0 012.893 6.994c-.003 5.45-4.437 9.884-9.885 9.884m8.413-18.297A11.815 11.815 0 0012.05 0C5.495 0 .16 5.335.157 11.892c0 2.096.547 4.142 1.588 5.945L0 24l6.335-1.662c1.72.937 3.659 1.432 5.631 1.433h.005c6.554 0 11.89-5.335 11.893-11.893a11.821 11.821 0 00-3.48-8.413z" />
+                                                            </svg>
+                                                          )}
                                                       </div>
                                                   ) : item.isWithdraw ? (
                                                       item.status === 'pending' ? 'قيد المراجعة' : (item.status === 'completed' || item.status === 'accepted') ? 'تم القبول' : 'عملية مرفوضة'
@@ -2586,6 +2844,91 @@ const WalletPage: React.FC<WalletPageProps> = ({ wallet, setWallet, setSettings,
                             exit={{ height: 0, opacity: 0 }}
                             className="mr-6 md:mr-12 overflow-hidden space-y-2"
                           >
+                            {/* Order Reconciliation Summary Card */}
+                            {relatedOrder && (() => {
+                              const expected = getExpectedOrderWalletBreakdown(relatedOrder, settings);
+                              if (!expected.isEligible) return null;
+                              const recordedNet = Math.round(
+                                (item.items || []).reduce((s: number, sub: any) => {
+                                  if (sub.status === 'cancelled') return s;
+                                  const amt = Number(sub.amount) || 0;
+                                  return s + (sub.type === 'إيداع' ? amt : -amt);
+                                }, 0) * 100
+                              ) / 100;
+                              const diff = Math.round((expected.expectedNet - recordedNet) * 100) / 100;
+                              const hasMismatch = Math.abs(diff) > 0.05;
+                              const feeParts: string[] = [];
+                              if (expected.shippingFee > 0) feeParts.push(`شحن ${expected.shippingFee}`);
+                              if (expected.insuranceFee > 0) feeParts.push(`تأمين ${expected.insuranceFee}`);
+                              if (expected.vatFee > 0) feeParts.push(`ضريبة ${expected.vatFee}`);
+                              if (expected.inspectionFee > 0) feeParts.push(`معاينة ${expected.inspectionFee}`);
+                              if (expected.codFee > 0) feeParts.push(`COD ${expected.codFee}`);
+                              if (expected.returnFee > 0) feeParts.push(`مرتجع ${expected.returnFee}`);
+                              if (expected.shippingOverage > 0) feeParts.push(`فرق وزن ${expected.shippingOverage}`);
+
+                              return (
+                                <div className={`flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 rounded-2xl border text-xs ${
+                                  hasMismatch
+                                    ? 'bg-amber-50/70 dark:bg-amber-950/30 border-amber-200 dark:border-amber-800/60'
+                                    : 'bg-emerald-50/60 dark:bg-emerald-950/25 border-emerald-200/80 dark:border-emerald-800/50'
+                                }`}>
+                                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-right">
+                                    <span className={`font-black inline-flex items-center gap-1 ${hasMismatch ? 'text-amber-700 dark:text-amber-300' : 'text-emerald-700 dark:text-emerald-300'}`}>
+                                      {hasMismatch ? <AlertCircle size={14} /> : <CheckCircle2 size={14} />}
+                                      {hasMismatch ? `فرق تسوية: ${diff > 0 ? '+' : ''}${diff.toLocaleString()} ج.م` : 'تسوية الأوردر متطابقة بالكامل'}
+                                    </span>
+                                    <span className="font-bold text-slate-600 dark:text-slate-300 tabular-nums">
+                                      التحصيل: <strong className="text-slate-900 dark:text-white">{expected.expectedCod.toLocaleString()} ج.م</strong>
+                                    </span>
+                                    <span className="font-bold text-slate-600 dark:text-slate-300 tabular-nums">
+                                      إجمالي مصاريف الشركة: <strong className="text-rose-600 dark:text-rose-400">-{expected.totalCarrierFees.toLocaleString()} ج.م</strong>
+                                      {feeParts.length > 0 && <span className="text-[10px] text-slate-400 mr-1">({feeParts.join(' + ')})</span>}
+                                    </span>
+                                    <span className="font-bold text-slate-600 dark:text-slate-300 tabular-nums">
+                                      الصافي المستحق: <strong className={expected.expectedNet >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}>{expected.expectedNet >= 0 ? '+' : ''}{expected.expectedNet.toLocaleString()} ج.م</strong>
+                                    </span>
+                                  </div>
+                                  {hasMismatch && setWallet && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        const rec = reconcileOrderWalletState(wallet, relatedOrder, settings);
+                                        if (rec.changed) {
+                                          setWallet(rec.wallet);
+                                          if (
+                                            setOrders &&
+                                            !expected.isCollected &&
+                                            !expected.isReturned &&
+                                            expected.totalCarrierFees === 0 &&
+                                            (relatedOrder.shippingAndInsuranceDeducted || relatedOrder.inspectionFeeDeducted || relatedOrder.returnFeeDeducted)
+                                          ) {
+                                            setOrders(prevOrders =>
+                                              prevOrders.map(o =>
+                                                o.id === relatedOrder.id
+                                                  ? { ...o, shippingAndInsuranceDeducted: false, inspectionFeeDeducted: false, returnFeeDeducted: false }
+                                                  : o
+                                              )
+                                            );
+                                          }
+                                          const permanentDeleteIds = rec.removedIds.filter(
+                                            id => expected.isCollected || expected.isReturned || !getOrderWalletSlot({ id })
+                                          );
+                                          if (activeStoreId && permanentDeleteIds.length > 0) {
+                                            void deleteStoreItems(activeStoreId, 'transactions', permanentDeleteIds);
+                                          }
+                                          inAppToast(`تمت مزامنة وتصحيح تسوية الأوردر #${relatedOrder.orderNumber} بالمحفظة`, 'success');
+                                        }
+                                      }}
+                                      className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-black transition-all cursor-pointer shrink-0"
+                                    >
+                                      <RefreshCw size={13} />
+                                      <span>مزامنة وتصحيح التسوية</span>
+                                    </button>
+                                  )}
+                                </div>
+                              );
+                            })()}
                             {/* Linked Order Context Banner */}
                             {relatedOrder ? (
                               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-4 bg-indigo-50/60 dark:bg-indigo-950/30 rounded-2xl border border-indigo-200/70 dark:border-indigo-800/60">

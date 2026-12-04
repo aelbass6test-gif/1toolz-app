@@ -6,7 +6,7 @@ import {
   FileText, DollarSign, Calculator, ChevronRight, Share2, Printer, 
   ExternalLink, Sparkles, History, Check, AlertTriangle, HelpCircle,
   TrendingUp, TrendingDown, Layers, FileSearch, ArrowDownRight, ArrowUpRight,
-  RotateCcw, RefreshCcw, MessageSquare, Zap
+  RotateCcw, RefreshCcw, MessageSquare, Zap, Loader2, Lock, FileSpreadsheet
 } from 'lucide-react';
 import { Order, Settings, Wallet } from '../types';
 import { ORDER_STATUS_METADATA } from '../constants';
@@ -29,6 +29,9 @@ import { buildOrder360Dossier } from '../utils/orderOperations360';
 import { loadCodHunterState } from '../utils/codStorage';
 import { OrderOperationsTimelineView } from './OrderOperationsDossierModal';
 import { BankReceiptPreviewData, BankReceiptPreviewModal } from './BankReceiptPreviewModal';
+import { getActiveConfirmationProvider, isConfirmItEnabled, normalizeConfirmItStatus } from '../utils/confirmit';
+import { canSendOrderConfirmation, getOrderCarrierActions, isSheetImportedOrder } from '../utils/orderActionRules';
+import { resolveOrderAttemptsInfo } from '../utils/trackingHelpers';
 
 interface OrderDetailsModalProps {
   order: Order;
@@ -40,6 +43,8 @@ interface OrderDetailsModalProps {
   onClose: () => void;
   onAddTransaction?: (type: 'إيداع' | 'سحب', amount: number, note: string, category: any) => void;
   onSendWhatsAppAPI?: (templateId: string) => void;
+  onSendToConfirmIt?: () => void;
+  isConfirmItLoading?: boolean;
 }
 
 export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ 
@@ -51,8 +56,20 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   initialTab = 'details',
   onClose,
   onAddTransaction,
-  onSendWhatsAppAPI
+  onSendWhatsAppAPI,
+  onSendToConfirmIt,
+  isConfirmItLoading = false
 }) => {
+  const activeConfirmProvider = getActiveConfirmationProvider(settings);
+  const confirmItRemote = normalizeConfirmItStatus(order.confirmItSync?.remoteStatus);
+  const isConfirmItSentWaiting =
+    activeConfirmProvider === 'Confirm It' &&
+    ['sent', 'already_exists'].includes(String(order.confirmItSync?.status || '')) &&
+    !['confirmed', 'cancelled', 'unreachable'].includes(confirmItRemote);
+  const canSendConfirmActions = canSendOrderConfirmation(order);
+  const carrierActions = getOrderCarrierActions(order);
+  const isSheetImported = isSheetImportedOrder(order);
+  const attemptsInfo = resolveOrderAttemptsInfo(order);
   const navigate = useNavigate();
   const { storeId } = useParams<{ storeId: string }>();
   
@@ -479,6 +496,18 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                 }`}>
                   {order.paymentStatus === 'مدفوع' ? '✓ مدفوع ومسوى' : '⏳ بانتظار السداد'}
                 </span>
+                {isSheetImported && (
+                  <span className="px-3 py-1 rounded-xl text-xs font-black shadow-xs bg-indigo-500/10 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 border border-indigo-500/25 flex items-center gap-1.5">
+                    <FileSpreadsheet size={13} />
+                    <span>مستورد من الشيت</span>
+                  </span>
+                )}
+                {carrierActions.isSheetLocked && (
+                  <span className="px-3 py-1 rounded-xl text-xs font-black shadow-xs bg-amber-500/10 text-amber-700 dark:bg-amber-500/20 dark:text-amber-300 border border-amber-500/25 flex items-center gap-1.5">
+                    <Lock size={12} />
+                    <span>موثق آلياً</span>
+                  </span>
+                )}
                 <span className={`px-3.5 py-1 rounded-xl text-xs font-black shadow-xs ${statusInfo.color.split(' ')[0]} bg-opacity-15 text-slate-800 dark:text-white border border-current/20 flex items-center gap-1.5`}>
                   <span className="w-2 h-2 rounded-full bg-current animate-pulse"></span>
                   {statusInfo.label}
@@ -660,23 +689,45 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                       <span>واتساب (يدوي)</span>
                     </a>
                     
-                    {Boolean(settings.whatsappConfig?.isActive || settings.whatsappConfig?.accessToken || settings.whatsappConfig?.token || settings.whatsappConfig?.isConnected || settings.whatsappConfig?.phoneNumberId) && (
+                    {activeConfirmProvider === 'WhatsApp API' && (canSendConfirmActions || carrierActions.canSendCarrierTrackingNotification) && (
                       <>
-                        <button 
-                          onClick={() => onSendWhatsAppAPI?.('confirm')}
-                          className="flex items-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs rounded-xl shadow-md shadow-emerald-700/20 transition-all active:scale-95"
-                        >
-                          <CheckCircle2 size={14} />
-                          <span>تأكيد (API)</span>
-                        </button>
-                        <button 
-                          onClick={() => onSendWhatsAppAPI?.('shipping')}
-                          className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-black text-xs rounded-xl shadow-md shadow-blue-600/20 transition-all active:scale-95"
-                        >
-                          <Truck size={14} />
-                          <span>تتبع (API)</span>
-                        </button>
+                        {canSendConfirmActions && (
+                          <button 
+                            onClick={() => onSendWhatsAppAPI?.('confirm')}
+                            className="flex items-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs rounded-xl shadow-md shadow-emerald-700/20 transition-all active:scale-95"
+                          >
+                            <CheckCircle2 size={14} />
+                            <span>تأكيد (API)</span>
+                          </button>
+                        )}
+                        {carrierActions.canSendCarrierTrackingNotification && (
+                          <button 
+                            onClick={() => onSendWhatsAppAPI?.('shipping')}
+                            className="flex items-center gap-2 px-4 py-2 bg-blue-600 hover:bg-blue-700 text-white font-black text-xs rounded-xl shadow-md shadow-blue-600/20 transition-all active:scale-95"
+                          >
+                            <Truck size={14} />
+                            <span>تتبع (API)</span>
+                          </button>
+                        )}
                       </>
+                    )}
+
+                    {canSendConfirmActions && isConfirmItEnabled(settings) && onSendToConfirmIt && (
+                      <button
+                        onClick={() => onSendToConfirmIt()}
+                        disabled={isConfirmItLoading}
+                        className="flex items-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs rounded-xl shadow-md shadow-emerald-700/20 transition-all active:scale-95 disabled:opacity-60"
+                        title={isConfirmItSentWaiting ? "تم الإرسال إلى Confirm It وبانتظار رد العميل" : "إرسال الطلب لتأكيد العميل عبر Confirm It"}
+                      >
+                        {isConfirmItLoading ? <Loader2 size={14} className="animate-spin" /> : isConfirmItSentWaiting ? <Clock size={14} /> : <CheckCircle2 size={14} />}
+                        <span>
+                          {isConfirmItLoading
+                            ? 'جاري الإرسال...'
+                            : isConfirmItSentWaiting
+                            ? 'إعادة الإرسال (Confirm It)'
+                            : 'تأكيد عبر Confirm It'}
+                        </span>
+                      </button>
                     )}
 
                     <a 
@@ -690,9 +741,19 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                   <div className="text-right">
                     <span className="text-xs font-black text-slate-400 uppercase tracking-widest block mb-1">حالة التواصل</span>
                     <div className="flex items-center justify-end gap-2">
-                      <span className="text-xs font-black text-slate-700 dark:text-slate-200">محاولات التوصيل:</span>
-                      <span className="px-2.5 py-0.5 bg-slate-100 dark:bg-slate-800 font-black text-xs rounded-lg text-indigo-600 dark:text-indigo-400 border border-slate-200 dark:border-slate-700">
-                        {order.callAttempts?.length || 1} من أصل 3 محاولات
+                      <span className="text-xs font-black text-slate-700 dark:text-slate-200">
+                        {attemptsInfo.mode === 'carrier' ? 'محاولات التوصيل:' : 'محاولات التأكيد:'}
+                      </span>
+                      <span
+                        title={attemptsInfo.label}
+                        className="px-2.5 py-0.5 bg-slate-100 dark:bg-slate-800 font-black text-xs rounded-lg text-indigo-600 dark:text-indigo-400 border border-slate-200 dark:border-slate-700 inline-flex items-center gap-1.5"
+                      >
+                        <span>{attemptsInfo.count} من أصل {attemptsInfo.max} محاولات</span>
+                        {attemptsInfo.count > 0 && (
+                          <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                            ({attemptsInfo.mode === 'carrier' ? 'شحن' : 'اتصال'})
+                          </span>
+                        )}
                       </span>
                     </div>
                   </div>
@@ -969,7 +1030,18 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                     <span className="text-slate-600 dark:text-slate-400">فتح الشحنة ومعاينتها؟</span>
                   </div>
                   <div className="flex justify-between items-center text-xs font-bold py-1 border-t border-slate-200 dark:border-white/5">
-                    <span className="text-indigo-600 dark:text-indigo-400 font-black">{Number(flexFeeValue).toLocaleString()} ج.م</span>
+                    {isFlexShipEnabled ? (
+                      <span className="flex items-center gap-1.5 text-indigo-600 dark:text-indigo-400 font-black">
+                        <span>{Number(flexFeeValue).toLocaleString()} ج.م</span>
+                        {order.flexShipFeePaidByCustomer && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 text-[10px]">
+                            مدفوعة
+                          </span>
+                        )}
+                      </span>
+                    ) : (
+                      <span className="text-slate-400 dark:text-slate-500 font-bold">غير مُطبَّق</span>
+                    )}
                     <span className="text-slate-600 dark:text-slate-400">تطبيق خدمة فليكس شيب</span>
                   </div>
                   <div className="flex justify-between items-center text-xs font-bold py-1 border-t border-slate-200 dark:border-white/5">

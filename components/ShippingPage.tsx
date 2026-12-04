@@ -242,8 +242,9 @@ const ShippingPage: React.FC<{
   wallet?: any,
   setWallet?: (updater: any) => void,
   orders?: any[],
-  setOrders?: any
-}> = ({ settings, setSettings, treasury, setTreasury, wallet, setWallet, orders, setOrders }) => {
+  setOrders?: any,
+  activeStore?: any
+}> = ({ settings, setSettings, treasury, setTreasury, wallet, setWallet, orders, setOrders, activeStore }) => {
   if (!settings) return null;
   const [localSettings, setLocalSettings] = useState(settings);
   const [isDirty, setIsDirty] = useState(false);
@@ -402,6 +403,7 @@ const ShippingPage: React.FC<{
                         setSettings={setSettings}
                         orders={orders}
                         setOrders={setOrders}
+                        activeStore={activeStore}
                     />
                 )}
                 {view === 'turbo-system' && (

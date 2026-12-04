@@ -494,18 +494,147 @@ async function bosta(request: Request, env: Env): Promise<Response> {
   else if (path === "/api/bosta/districts") target = "/api/v2/cities/getAllDistricts?countryId=60e4482c7cb7d4bc4849c4d5";
   else if (path.match(/^\/api\/bosta\/cities\/[^/]+\/districts$/)) target = `/api/v2/cities/${encodeURIComponent(path.split("/")[4])}/districts`;
   else if (path.match(/^\/api\/bosta\/cities\/[^/]+\/zones$/)) target = `/api/v2/cities/${encodeURIComponent(path.split("/")[4])}/zones`;
-  else if (path === "/api/bosta/deliveries/create") { target = "/api/v2/deliveries?apiVersion=1"; method = "POST"; payload = bostaDelivery(body?.order || {}, body?.config || {}); }
+  else if (path === "/api/bosta/deliveries/create") {
+    target = "/api/v2/deliveries?apiVersion=1";
+    method = "POST";
+    const orderObj = body?.order || {};
+    const configObj = body?.config || {};
+    const resolvedBrand = await resolveOrCreateBostaBrand(base, key, orderObj, configObj);
+    payload = bostaDelivery(orderObj, configObj, resolvedBrand);
+  }
   else if (path === "/api/bosta/deliveries/bulk") { target = "/api/v2/deliveries/bulk"; method = "POST"; payload = body; }
-  else if (path === "/api/bosta/deliveries/mass-awb") { target = "/api/v2/deliveries/mass-awb"; method = "POST"; payload = body; }
+  else if (path === "/api/bosta/deliveries/mass-awb") {
+    target = "/api/v2/deliveries/mass-awb";
+    method = "POST";
+    payload = body;
+  }
   else if (path.match(/^\/api\/bosta\/deliveries\/track\/([^/]+)$/)) target = `/api/v2/deliveries/track-shipment?trackingNumber=${encodeURIComponent(path.split("/")[5])}`;
-  else if (path.match(/^\/api\/bosta\/deliveries\/([^/]+)\/awb$/)) { target = "/api/v2/deliveries/mass-awb"; method = "POST"; payload = { trackingNumbers: [path.split("/")[4]], requestedAwbType: url.searchParams.get("type") || "A4", lang: url.searchParams.get("lang") || "ar" }; }
+  else if (path.match(/^\/api\/bosta\/deliveries\/([^/]+)\/awb$/)) {
+    target = "/api/v2/deliveries/mass-awb";
+    method = "POST";
+    payload = { trackingNumbers: [path.split("/")[4]], requestedAwbType: url.searchParams.get("type") || "A4", lang: url.searchParams.get("lang") || "ar" };
+  }
   else if (path.match(/^\/api\/bosta\/deliveries\/([^/]+)\/terminate$/)) { target = `/api/v2/deliveries/${encodeURIComponent(path.split("/")[4])}/terminate`; method = "POST"; }
   else if (path.match(/^\/api\/bosta\/deliveries\/([^/]+)$/)) target = `/api/v2/deliveries/${encodeURIComponent(path.split("/")[4])}`;
-  else if (path === "/api/bosta/pickups/create") { target = "/api/v2/pickups"; method = "POST"; payload = body; }
-  else if (path === "/api/bosta/pickups") target = "/api/v2/pickups?page=" + encodeURIComponent(url.searchParams.get("page") || "1") + "&perPage=" + encodeURIComponent(url.searchParams.get("perPage") || "100");
-  else if (path.match(/^\/api\/bosta\/pickups\/([^/]+)$/)) target = `/api/v2/pickups/${encodeURIComponent(path.split("/")[4])}`;
-  else if (path === "/api/bosta/pickup-locations") { target = "/api/v2/pickup-locations"; method = "POST"; }
+  else if (path === "/api/bosta/pickups/create") {
+    target = "/api/v2/pickups";
+    method = "POST";
+    const locId = body?.businessLocationId && !String(body.businessLocationId).startsWith("loc_")
+      ? body.businessLocationId
+      : (body?.config?.defaultBusinessLocationId && !String(body.config.defaultBusinessLocationId).startsWith("loc_")
+        ? body.config.defaultBusinessLocationId
+        : undefined);
+    payload = {
+      scheduledDate: body?.scheduledDate,
+      scheduledSlot: body?.scheduledSlot || "10:00 to 13:00",
+      contactPerson: body?.contactPerson,
+      notes: body?.notes || "",
+      numberOfParcels: Number(body?.numberOfParcels) || (Array.isArray(body?.trackingNumbers) && body.trackingNumbers.length > 0 ? body.trackingNumbers.length : 1),
+      packageType: body?.packageType || "Normal",
+      ...(typeof body?.hasFragileItems === "boolean" ? { hasFragileItems: body.hasFragileItems } : {}),
+      ...(typeof body?.hasBigItems === "boolean" ? { hasBigItems: body.hasBigItems } : {}),
+      ...(Array.isArray(body?.trackingNumbers) && body.trackingNumbers.length > 0 ? { trackingNumbers: body.trackingNumbers } : {}),
+      repeatedData: body?.repeatedData || { repeatedType: "One Time" },
+      ...(locId ? { businessLocationId: locId } : (body?.pickupAddress ? { pickupAddress: body.pickupAddress } : {}))
+    };
+  }
+  else if (path === "/api/bosta/pickups/available-dates") {
+    const locId = url.searchParams.get("businessLocationId") || "";
+    target = "/api/v2/pickups/available-dates" + (locId ? `?businessLocationId=${encodeURIComponent(locId)}` : "");
+  }
+  else if (path === "/api/bosta/pickups") target = "/api/v2/pickups?page=" + encodeURIComponent(url.searchParams.get("page") || "1") + "&perPage=" + encodeURIComponent(url.searchParams.get("perPage") || url.searchParams.get("limit") || "50");
+  else if (path.match(/^\/api\/bosta\/pickups\/([^/]+)$/)) {
+    target = `/api/v2/pickups/${encodeURIComponent(path.split("/")[4])}`;
+    method = request.method === "DELETE" ? "DELETE" : "GET";
+  }
+  else if (path === "/api/bosta/pickup-locations") { target = "/api/v2/pickup-locations"; method = "POST"; payload = body?.location || body; }
+  else if (path.match(/^\/api\/bosta\/pickup-locations\/([^/]+)\/default$/)) {
+    const locId = path.split("/")[4];
+    target = `/api/v2/pickup-locations/${encodeURIComponent(locId)}/default`;
+    method = "PUT";
+  }
+  else if (path.match(/^\/api\/bosta\/pickup-locations\/([^/]+)$/)) {
+    const locId = path.split("/")[4];
+    target = `/api/v2/pickup-locations/${encodeURIComponent(locId)}`;
+    method = request.method === "DELETE" ? "DELETE" : "PUT";
+    if (method === "PUT") payload = body?.location || body;
+  }
   else if (path === "/api/bosta/business-locations") target = "/api/v2/pickup-locations/business";
+  else if (path === "/api/bosta/brands") {
+    if (request.method === "GET") {
+      target = "/api/v2/businesses/brands";
+      method = "GET";
+    } else if (request.method === "POST") {
+      target = "/api/v2/businesses/brands";
+      method = "POST";
+      const brandObj = body?.brand || body || {};
+      payload = {
+        brandName: String(brandObj.brandName || "").trim().slice(0, 20),
+        ...(brandObj.brandIndustry ? { brandIndustry: brandObj.brandIndustry } : {}),
+        ...(brandObj.returnLocationId ? { returnLocationId: brandObj.returnLocationId } : {})
+      };
+    } else {
+      return json(request, env, { success: false, error: "Method not allowed" }, 405);
+    }
+  }
+  else if (path.match(/^\/api\/bosta\/brands\/([^/]+)\/archive-status$/)) {
+    const bid = path.split("/")[4];
+    target = `/api/v2/businesses/brands/${encodeURIComponent(bid)}/archive-status`;
+    method = "PATCH";
+    payload = { isArchived: Boolean(body?.isArchived) };
+  }
+  else if (path.match(/^\/api\/bosta\/brands\/([^/]+)\/logo$/)) {
+    const bid = path.split("/")[4];
+    if (!key) return json(request, env, { success: false, error: "مفتاح الربط غير متوفر." }, 400);
+    const imageDataUrl = body?.imageDataUrl;
+    if (!imageDataUrl || typeof imageDataUrl !== "string") {
+      return json(request, env, { success: false, error: "بيانات الصورة غير صالحة." }, 400);
+    }
+    const dataUrlMatch = imageDataUrl.match(/^data:([^;]+);base64,(.+)$/);
+    const mimeType = body?.mimeType || dataUrlMatch?.[1] || "image/png";
+    const base64Data = dataUrlMatch ? dataUrlMatch[2] : imageDataUrl;
+    const binaryStr = atob(base64Data);
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+
+    const signedRes = await fetch(`${base}/api/v2/businesses/brands/${encodeURIComponent(bid)}/generate-brand-logo-signed-url-for-upload`, {
+      method: "POST",
+      headers: bostaHeaders(key)
+    });
+    const signedData: any = await signedRes.json().catch(() => null);
+    if (!signedRes.ok) {
+      return json(request, env, { success: false, error: signedData?.message || "تعذر الحصول على رابط رفع الشعار" }, 400);
+    }
+    const rawSigned = signedData?.data || signedData;
+    const signedUrl = typeof rawSigned === "string" ? rawSigned : (rawSigned?.signedUrl || rawSigned?.url || rawSigned?.data);
+    if (!signedUrl || typeof signedUrl !== "string") {
+      return json(request, env, { success: false, error: "رابط رفع الشعار غير صالح." }, 400);
+    }
+    const uploadRes = await fetch(signedUrl, {
+      method: "PUT",
+      headers: { "Content-Type": mimeType },
+      body: bytes
+    });
+    if (!uploadRes.ok) {
+      return json(request, env, { success: false, error: `فشل رفع صورة الشعار (${uploadRes.status})` }, 400);
+    }
+    return json(request, env, { success: true });
+  }
+  else if (path.match(/^\/api\/bosta\/brands\/([^/]+)$/)) {
+    const bid = path.split("/")[4];
+    target = `/api/v2/businesses/brands/${encodeURIComponent(bid)}`;
+    method = request.method === "PUT" ? "PUT" : "GET";
+    if (method === "PUT") {
+      const brandObj = body?.brand || body || {};
+      payload = {
+        ...(brandObj.brandName ? { brandName: String(brandObj.brandName).trim().slice(0, 20) } : {}),
+        ...(brandObj.brandIndustry ? { brandIndustry: brandObj.brandIndustry } : { removeBrandIndustry: true }),
+        ...(brandObj.returnLocationId ? { returnLocationId: brandObj.returnLocationId } : {}),
+        ...(brandObj.useBrandLogoOnAwb !== undefined ? { useBrandLogoOnAwb: Boolean(brandObj.useBrandLogoOnAwb) } : {}),
+        ...(brandObj.isBrandLogoUploaded !== undefined ? { isBrandLogoUploaded: Boolean(brandObj.isBrandLogoUploaded) } : {})
+      };
+    }
+  }
   else if (path === "/api/bosta/products") target = "/api/v2/products";
   else if (path === "/api/bosta/pricing/calculator") target = "/api/v2/pricing/calculator" + url.search;
   else if (path === "/api/bosta/pricing/insurance") target = "/api/v2/pricing/insuranceFeeEstimate" + url.search;
@@ -521,10 +650,198 @@ async function bosta(request: Request, env: Env): Promise<Response> {
   
   if (path === "/api/bosta/cities") { const data: any = await response.clone().json().catch(() => ({})); return json(request, env, { success: true, list: data?.data?.list || data?.data || data?.list || [], data }); }
   if (path === "/api/bosta/districts") { const data: any = await response.clone().json().catch(() => ({})); return json(request, env, { success: true, districts: data?.data || data?.districts || [], data }); }
+  if (path === "/api/bosta/brands" && method === "GET") {
+    const data: any = await response.clone().json().catch(() => ({}));
+    const rawList = data?.data?.list || data?.data || data?.brands || data;
+    const baseBrands = Array.isArray(rawList) ? rawList : [];
+    const enrichedBrands = await Promise.all(
+      baseBrands.map(async (b: any) => {
+        const bid = b?._id || b?.id;
+        if (!bid || b.returnLocationId) return b;
+        try {
+          const dRes = await fetch(`${base}/api/v2/businesses/brands/${encodeURIComponent(bid)}`, { headers: bostaHeaders(key) });
+          if (dRes.ok) {
+            const dJson: any = await dRes.json().catch(() => null);
+            const detail = dJson?.data || dJson;
+            return {
+              ...b,
+              ...detail,
+              _id: bid,
+              returnLocationId: detail?.returnLocation?._id || detail?.returnLocationId || b?.returnLocationId
+            };
+          }
+        } catch {}
+        return b;
+      })
+    );
+    return json(request, env, { success: response.ok, brands: enrichedBrands, error: data?.message });
+  }
+  if (path === "/api/bosta/pickups" && method === "GET") {
+    const data: any = await response.clone().json().catch(() => ({}));
+    const rawData = data?.data || data;
+    const pickups = Array.isArray(rawData) ? rawData : (rawData?.pickups || rawData?.list || []);
+    return json(request, env, { success: response.ok, pickups: Array.isArray(pickups) ? pickups : [], error: data?.message || data?.error }, response.ok ? 200 : response.status);
+  }
+  if (path.match(/^\/api\/bosta\/pickups\/([^/]+)$/) && path !== "/api/bosta/pickups/create" && path !== "/api/bosta/pickups/available-dates" && method === "GET") {
+    const data: any = await response.clone().json().catch(() => ({}));
+    return json(request, env, { success: response.ok, pickup: data?.data || data, error: data?.message || data?.error }, response.ok ? 200 : response.status);
+  }
+  if (path === "/api/bosta/pickups/create") {
+    const data: any = await response.clone().json().catch(() => ({}));
+    return json(request, env, { success: response.ok, pickup: data?.data || data, error: data?.message || data?.error }, response.ok ? 200 : response.status);
+  }
+  if (path.startsWith("/api/bosta/brands") && (method === "POST" || method === "PUT")) {
+    const data: any = await response.clone().json().catch(() => ({}));
+    return json(request, env, { success: response.ok, brand: data?.data || data, error: data?.message || data?.error }, response.ok ? 200 : response.status);
+  }
   return response;
 }
 
-function bostaDelivery(order: any, config: any) {
+function normalizeBrandText(val: any): string {
+  return String(val || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[أإآ]/g, "ا")
+    .replace(/ة/g, "ه")
+    .replace(/ى/g, "ي")
+    .replace(/\s+/g, " ");
+}
+
+function isRealBostaReferenceId(id: any): boolean {
+  return typeof id === "string" && id.trim().length > 4 && !id.trim().startsWith("loc_");
+}
+
+function resolveBostaBrandLocationId(order: any, config: any): string | undefined {
+  const locations = Array.isArray(config?.businessLocations) ? config.businessLocations : [];
+  const brandName = String(order?.subSenderName || order?.merchantBrandName || order?.merchantName || "").trim();
+  const normBrand = normalizeBrandText(brandName);
+
+  if (normBrand && locations.length > 0) {
+    const exactLoc = locations.find((l: any) => {
+      const id = l?._id || l?.id || l?.businessLocationId;
+      if (!isRealBostaReferenceId(id)) return false;
+      const locName = normalizeBrandText(l?.locationName || l?.name);
+      return locName === normBrand;
+    });
+    if (exactLoc) return exactLoc._id || exactLoc.id || exactLoc.businessLocationId;
+
+    const partialLoc = locations.find((l: any) => {
+      const id = l?._id || l?.id || l?.businessLocationId;
+      if (!isRealBostaReferenceId(id)) return false;
+      const locName = normalizeBrandText(l?.locationName || l?.name);
+      return locName.length >= 4 && (normBrand.includes(locName) || locName.includes(normBrand));
+    });
+    if (partialLoc) return partialLoc._id || partialLoc.id || partialLoc.businessLocationId;
+  }
+
+  const explicitOrderLocId = order?.bostaBusinessLocationId || order?.businessLocationId;
+  if (isRealBostaReferenceId(explicitOrderLocId)) return explicitOrderLocId;
+
+  const defaultLocId = config?.defaultBusinessLocationId || config?.businessLocationId;
+  if (isRealBostaReferenceId(defaultLocId)) return defaultLocId;
+
+  const firstValidLoc = locations.find((l: any) => isRealBostaReferenceId(l?._id || l?.id || l?.businessLocationId));
+  return firstValidLoc ? (firstValidLoc._id || firstValidLoc.id || firstValidLoc.businessLocationId) : (explicitOrderLocId || defaultLocId);
+}
+
+async function resolveOrCreateBostaBrand(base: string, key: string, order: any, config: any): Promise<any | undefined> {
+  const configuredBrands = Array.isArray(config?.bostaBrands) ? config.bostaBrands : [];
+  const defaultConfiguredBrand = config?.defaultBrandId
+    ? configuredBrands.find((b: any) => b && !b.isArchived && (b._id === config.defaultBrandId || b.id === config.defaultBrandId))
+    : undefined;
+  const brandName = String(
+    order?.subSenderName ||
+    order?.merchantBrandName ||
+    order?.merchantName ||
+    order?.storeName ||
+    config?.defaultBrandName ||
+    defaultConfiguredBrand?.brandName ||
+    defaultConfiguredBrand?.name ||
+    config?.storeName ||
+    ""
+  ).trim();
+  const explicitBrandId = String(order?.bostaBrandId || config?.defaultBrandId || "").trim();
+  const normOrderBrand = normalizeBrandText(brandName);
+  if (!normOrderBrand && !explicitBrandId) return undefined;
+
+  let brandsList: any[] = Array.isArray(config?.bostaBrands) ? config.bostaBrands : [];
+  if (key) {
+    try {
+      const res = await fetch(`${base}/api/v2/businesses/brands`, {
+        method: "GET",
+        headers: bostaHeaders(key)
+      });
+      if (res.ok) {
+        const data: any = await res.json().catch(() => null);
+        const rawList = data?.data?.list || data?.data || data?.brands || data;
+        if (Array.isArray(rawList)) {
+          brandsList = rawList;
+        }
+      }
+    } catch {
+      // Fallback to config.bostaBrands
+    }
+  }
+
+  const activeBrands = brandsList.filter((b: any) => b && !b.isArchived && (b._id || b.id));
+  let matched = explicitBrandId
+    ? activeBrands.find((b: any) => (b._id || b.id) === explicitBrandId)
+    : undefined;
+
+  if (!matched && normOrderBrand) {
+    matched =
+      activeBrands.find((b: any) => normalizeBrandText(b.brandName || b.name) === normOrderBrand) ||
+      activeBrands.find((b: any) => {
+        const bn = normalizeBrandText(b.brandName || b.name);
+        return bn.length >= 4 && (normOrderBrand.includes(bn) || bn.includes(normOrderBrand));
+      });
+  }
+
+  if (matched) {
+    if (!matched.returnLocationId && (matched._id || matched.id) && key) {
+      try {
+        const bid = matched._id || matched.id;
+        const dRes = await fetch(`${base}/api/v2/businesses/brands/${encodeURIComponent(bid)}`, { headers: bostaHeaders(key) });
+        if (dRes.ok) {
+          const dJson: any = await dRes.json().catch(() => null);
+          const detail = dJson?.data || dJson;
+          const retId = detail?.returnLocation?._id || detail?.returnLocationId;
+          if (retId) matched = { ...matched, returnLocationId: retId };
+        }
+      } catch {}
+    }
+    return matched;
+  }
+
+  if (brandName && key) {
+    try {
+      const candidateReturnLoc =
+        (isRealBostaReferenceId(order?.bostaReturnLocationId) ? order.bostaReturnLocationId : undefined) ||
+        resolveBostaBrandLocationId(order, config);
+      const createRes = await fetch(`${base}/api/v2/businesses/brands`, {
+        method: "POST",
+        headers: bostaHeaders(key, true),
+        body: JSON.stringify({
+          brandName: brandName.slice(0, 20),
+          ...(isRealBostaReferenceId(candidateReturnLoc) ? { returnLocationId: candidateReturnLoc } : {})
+        })
+      });
+      if (createRes.ok) {
+        const createdData: any = await createRes.json().catch(() => null);
+        const created = createdData?.data || createdData;
+        if (created && (created._id || created.id)) {
+          return created;
+        }
+      }
+    } catch {
+      // Non-blocking best-effort brand creation
+    }
+  }
+
+  return explicitBrandId ? { _id: explicitBrandId } : undefined;
+}
+
+function bostaDelivery(order: any, config: any, resolvedBrand?: any) {
   const names = String(order.customerName || "عميل").trim().split(/\s+/);
   const cod = order.paymentStatus === "مدفوع" ? 0 : Math.max(0, Number(order.totalPrice ?? ((order.productPrice || 0) + (order.shippingFee || 0))) - Number(order.advancePayment || 0));
   const items = Array.isArray(order.items) ? order.items : [];
@@ -534,25 +851,90 @@ function bostaDelivery(order: any, config: any) {
   const districtId = order.bostaDistrictId || order.bosta_district_id || savedDropOffAddress.districtId;
   const districtName = order.bostaDistrictName || order.bosta_district_name || order.districtName || order.district_name || order.shippingArea || order.shipping_area || savedDropOffAddress.districtName || city;
   const firstLine = order.customerAddress || order.address || order.shippingAddress || savedDropOffAddress.firstLine || "عنوان العميل";
+  const explicitShippingImages = [
+    ...(Array.isArray(order.shippingImages) ? order.shippingImages : []),
+    ...items.flatMap((it: any) => (Array.isArray(it.shippingImages) ? it.shippingImages : []))
+  ].filter((u: any) => typeof u === "string" && u.trim().length > 0);
+  const rawCandidateImages = explicitShippingImages.length > 0
+    ? explicitShippingImages
+    : [
+        ...(Array.isArray(order.images) ? order.images : []),
+        order.thumbnail,
+        order.productImage,
+        order.imageUrl,
+        ...items.flatMap((it: any) => [it.thumbnail, it.image, it.imageUrl, ...(Array.isArray(it.images) ? it.images : [])])
+      ];
+  const deliveryImageUrls = Array.from(
+    new Set(
+      rawCandidateImages
+        .map((u: any) => (typeof u === "string" ? u.trim() : ""))
+        .filter(Boolean)
+        .map((u: string) => (u.startsWith("/images/") ? `https://abdomedi.com${u}` : u))
+        .filter((u: string) => /^https?:\/\//i.test(u) && !u.includes("localhost") && !u.includes("127.0.0.1"))
+    )
+  ).slice(0, 10);
+  const policyDefaultAllowOpen =
+    config?.openPackagePolicy === "reject"
+      ? false
+      : config?.openPackagePolicy === "accept"
+        ? true
+        : config?.allowToOpenPackage !== undefined
+          ? Boolean(config.allowToOpenPackage)
+          : false;
+  const requestedAllowToOpen =
+    order.allowOpenShipment !== undefined ? Boolean(order.allowOpenShipment) :
+    order.includeInspectionFee !== undefined ? Boolean(order.includeInspectionFee) :
+    order.allowToOpenPackage !== undefined ? Boolean(order.allowToOpenPackage) :
+    order.allowOpenPackage !== undefined ? Boolean(order.allowOpenPackage) :
+    order.openPackage !== undefined ? Boolean(order.openPackage) :
+    policyDefaultAllowOpen;
+  const allowToOpenPackage = requestedAllowToOpen && deliveryImageUrls.length > 0;
+  const descFormat = config?.awbDescriptionFormat === "newline" || config?.awbDescriptionFormat === "braces_bullet" ? config.awbDescriptionFormat : "inline_plus";
+  const formattedDescription = items.length > 0
+    ? items
+        .map((x: any) => {
+          const itemStr = `${x.name || x.productName || "منتج"} × ${x.quantity || 1}`.trim();
+          return descFormat === "braces_bullet" ? `{${itemStr}}` : itemStr;
+        })
+        .join(descFormat === "newline" ? "\n" : descFormat === "braces_bullet" ? " • " : " + ")
+    : (order.productName || "منتجات المتجر");
+  const explicitLandmark = String(order.landmark || order.addressLandmark || order.customerLandmark || order.customerAddressDetails || order.addressDetails || "").trim();
+  const explicitBuilding = String(order.buildingNumber || order.building || "").trim();
+  const explicitFloor = String(order.floor || order.floorNumber || "").trim();
+  const explicitApartment = String(order.apartment || order.apartmentNumber || "").trim();
+  const isFlexShip = Boolean(
+    order.enableFlexShip ||
+    order.isFlexShipEnabled ||
+    order.flexShip ||
+    order.flexShippingInfo?.isOrderEligible ||
+    (config?.flexShipEnabledOnOpenPackage && allowToOpenPackage)
+  );
+  const rawFlexFee = Number(order.flexShipFee ?? order.flexShippingAmount ?? order.flexShippingInfo?.amountToBeCollected ?? config?.bostaFlexShipAmount ?? 75);
+  const clampedFlexFee = rawFlexFee > 0 ? Math.min(250, rawFlexFee) : 75;
+  const resolvedBrandId = resolvedBrand?._id || resolvedBrand?.id || (isRealBostaReferenceId(order.bostaBrandId) ? order.bostaBrandId : isRealBostaReferenceId(config?.defaultBrandId) ? config.defaultBrandId : undefined);
+  const resolvedBrandReturnLocId = isRealBostaReferenceId(resolvedBrand?.returnLocationId) ? resolvedBrand.returnLocationId : undefined;
+  const resolvedBusinessLocationId = resolvedBrandReturnLocId || resolveBostaBrandLocationId(order, config);
   return { 
     type: 10, 
     specs: { 
       packageDetails: { 
         itemsCount: items.reduce((n: number, x: any) => n + Number(x.quantity || 1), 0) || 1, 
-        description: items.map((x: any) => `${x.name || x.productName || "منتج"} × ${x.quantity || 1}`).join(" + ") || order.productName || "منتجات المتجر" 
+        description: formattedDescription
       }, 
-      packageType: "Parcel" 
+      packageType: config?.defaultPackageType || "Parcel",
+      size: config?.defaultPackageSize || "SMALL"
     }, 
     dropOffAddress: { 
       firstLine,
+      ...(explicitLandmark ? { secondLine: explicitLandmark.slice(0, 120) } : {}),
       city,
       ...(cityId ? { cityId } : {}),
       ...(districtId ? { districtId } : {}),
       ...(districtName ? { districtName } : {}),
       zoneId: order.bostaZoneId || order.bosta_zone_id || savedDropOffAddress.zoneId,
-      buildingNumber: order.buildingNumber, 
-      floor: order.floor, 
-      apartment: order.apartment, 
+      ...(explicitBuilding ? { buildingNumber: explicitBuilding } : {}),
+      ...(explicitFloor ? { floor: explicitFloor } : {}),
+      ...(explicitApartment ? { apartment: explicitApartment } : {}),
       phone: String(order.customerPhone || "").replace(/\D/g, "") 
     }, 
     receiver: { 
@@ -563,8 +945,16 @@ function bostaDelivery(order: any, config: any) {
     }, 
     cod, 
     businessReference: order.orderNumber || order.id, 
-    notes: order.notes || "", 
-    businessLocationId: config.defaultBusinessLocationId || order.businessLocationId 
+    notes: String(order.shippingNotes || order.deliveryNotes || order.notes || "")
+      .split(/\r?\n/)
+      .map((line: string) => line.replace(/\[(?:Confirm It|واتساب|Akked|أكّد|تأكيد|مساعد الاعتراضات)\][^\n|]*/gi, "").trim())
+      .filter(Boolean)
+      .join(" - "), 
+    allowToOpenPackage,
+    ...(allowToOpenPackage ? { deliveryImages: [{ type: "ALLOW_TO_OPEN_THE_PACKAGE", images: deliveryImageUrls }] } : {}),
+    ...(isFlexShip ? { flexShippingInfo: { isOrderEligible: true, amountToBeCollected: clampedFlexFee } } : {}),
+    ...(resolvedBrandId ? { brandId: resolvedBrandId } : {}),
+    ...(resolvedBusinessLocationId ? { businessLocationId: resolvedBusinessLocationId } : {})
   };
 }
 
@@ -620,7 +1010,11 @@ function turboOrder(order: any, config: any, key: string, client: number) {
     government: order.governorate, 
     area: order.city || order.area, 
     address: order.shippingAddress, 
-    notes: order.notes || "", 
+    notes: String(order.shippingNotes || order.deliveryNotes || order.notes || "")
+      .split(/\r?\n/)
+      .map((line: string) => line.replace(/\[(?:Confirm It|واتساب|Akked|أكّد|تأكيد|مساعد الاعتراضات)\][^\n|]*/gi, "").trim())
+      .filter(Boolean)
+      .join(" - "), 
     amount_to_be_collected: Number(order.totalPrice || 0), 
     order_summary: (order.items || []).map((i: any) => `${i.productName || i.name || "منتج"} (${i.quantity || 1})`).join(" - "), 
     can_open: (config.allowOpenPackage ?? true) ? 1 : 0, 

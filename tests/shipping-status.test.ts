@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import {
   appendShippingTimeline,
   buildEventKey,
+  deriveDeliveryAttemptsCount,
   mapBostaStatus,
   mapTurboStatus,
   shouldApplyShippingUpdate,
@@ -69,4 +70,61 @@ assert.equal(
   2,
 );
 
+// deriveDeliveryAttemptsCount checks
+assert.equal(
+  deriveDeliveryAttemptsCount({
+    timeline: [
+      { value: 'Pickup requested', code: 10, date: '2026-12-03T10:00:00Z', done: true },
+      { value: 'Picked up', code: 20, date: '2026-12-03T12:00:00Z', done: true },
+      { value: 'Out for delivery', code: 40, done: false },
+    ],
+    status: 'تم_الارسال',
+    stateCode: 20,
+    stateValue: 'Picked up',
+  }),
+  0,
+  'Pickup requested + Picked up must yield 0 carrier delivery attempts',
+);
+
+assert.equal(
+  deriveDeliveryAttemptsCount({
+    timeline: [
+      { value: 'Pickup requested', code: 10, date: '2026-12-03T10:00:00Z', done: true },
+      { value: 'Out for delivery', code: 40, date: '2026-12-04T09:00:00Z', done: true },
+      { value: 'Delivered', code: 45, date: '2026-12-04T15:00:00Z', done: true },
+    ],
+    status: 'تم_توصيلها',
+    stateCode: 45,
+    stateValue: 'Delivered',
+  }),
+  1,
+  'Out for delivery immediately followed by Delivered counts as 1 attempt round, not 2',
+);
+
+assert.equal(
+  deriveDeliveryAttemptsCount({
+    timeline: [
+      { value: 'Out for delivery', code: 40, date: '2026-12-04T09:00:00Z', done: true },
+      { value: 'Action required', code: 48, date: '2026-12-04T14:00:00Z', done: true },
+      { value: 'Out for delivery', code: 40, date: '2026-12-05T09:30:00Z', done: true },
+    ],
+    status: 'تم_الارسال',
+    stateCode: 40,
+    stateValue: 'Out for delivery',
+  }),
+  2,
+  'Second Out for delivery round after Action required counts as 2 attempts',
+);
+
+assert.equal(
+  deriveDeliveryAttemptsCount({
+    explicitCount: 3,
+    timeline: [{ value: 'Pickup requested', code: 10, date: '2026-12-03T10:00:00Z', done: true }],
+    previousCount: 1,
+  }),
+  3,
+  'Explicit carrier count overrides lower timeline/previous count',
+);
+
 console.log('shipping-status tests: OK');
+

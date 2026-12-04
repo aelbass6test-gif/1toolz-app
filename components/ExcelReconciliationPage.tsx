@@ -15,7 +15,11 @@ import {
   TreasuryTransaction
 } from '../types';
 import CodHunterWorkspace from './CodHunterWorkspace';
-import { normalizeTrackingCode, SheetAuditRow } from '../utils/codReconciliation';
+import {
+  normalizeTrackingCode,
+  resolveSheetFlexShipOrderFields,
+  SheetAuditRow
+} from '../utils/codReconciliation';
 import {
   detectInventoryProductsForSheetRow,
   PickedInventoryItem,
@@ -192,6 +196,7 @@ export default function ExcelReconciliationPage({
         const row = settleByOrderId.get(order.id);
         if (!row) return order;
 
+        const rowFlex = resolveSheetFlexShipOrderFields(row, draft.settings, order);
         const updatedOrder: Order = {
           ...order,
           status: 'تم_التحصيل',
@@ -202,7 +207,15 @@ export default function ExcelReconciliationPage({
           codPayoutNetReceived: row.sheetNetPayout,
           codPayoutExpectedNet: row.expectation?.expectedNetPayout ?? row.sheetNetPayout,
           codPayoutDiff: row.netVariance,
-          codPayoutSheetRef: params.batchNumber
+          codPayoutSheetRef: params.batchNumber,
+          ...(rowFlex.hasExplicitSheetSignal
+            ? {
+                enableFlexShip: rowFlex.enableFlexShip,
+                flexShipFee: rowFlex.flexShipFee,
+                flexShipCompanyFee: rowFlex.flexShipCompanyFee,
+                flexShipFeePaidByCustomer: rowFlex.flexShipFeePaidByCustomer
+              }
+            : {})
         };
 
         // Stamp store wallet collection deposit + COD fee idempotently using store tariff rules
@@ -637,6 +650,40 @@ export default function ExcelReconciliationPage({
       isActiveShipment &&
       (walletShippingFee > 0 || safeInsFee > 0 || safeVatVal > 0 || safeInspFee > 0 || safeReturnFee > 0);
 
+    const resolvedFlex = resolveSheetFlexShipOrderFields(
+      payload.sheetRow,
+      storeData.settings
+    );
+    const effectiveEnableFlexShip =
+      payload.enableFlexShip !== undefined
+        ? payload.enableFlexShip
+        : resolvedFlex.enableFlexShip;
+    const effectiveFlexShipFee = effectiveEnableFlexShip
+      ? Math.round(
+          Math.max(
+            0,
+            payload.flexShipFee !== undefined
+              ? Number(payload.flexShipFee)
+              : resolvedFlex.flexShipFee
+          ) * 100
+        ) / 100
+      : 0;
+    const effectiveFlexShipCompanyFee = effectiveEnableFlexShip
+      ? Math.round(
+          Math.max(
+            0,
+            payload.flexShipCompanyFee !== undefined
+              ? Number(payload.flexShipCompanyFee)
+              : resolvedFlex.flexShipCompanyFee
+          ) * 100
+        ) / 100
+      : 0;
+    const effectiveFlexShipPaid =
+      effectiveEnableFlexShip &&
+      (payload.flexShipFeePaidByCustomer !== undefined
+        ? payload.flexShipFeePaidByCustomer
+        : resolvedFlex.flexShipFeePaidByCustomer);
+
     const resolvedCarrier = payload.shippingCompany || payload.sheetRow.carrierName || 'بوسطة';
     const newOrder: Order = {
       id: newId,
@@ -685,6 +732,15 @@ export default function ExcelReconciliationPage({
       shippingVatRate: isStoreCompanyMode ? payload.shippingVatRate : 0,
       codFee: safeCodFee,
       returnFeeDeducted: isStoreCompanyMode && safeReturnFee > 0 && isActiveShipment,
+      enableFlexShip: effectiveEnableFlexShip,
+      flexShipFee: effectiveFlexShipFee,
+      flexShipCompanyFee: effectiveFlexShipCompanyFee,
+      flexShipFeePaidByCustomer: effectiveFlexShipPaid,
+      ...(payload.flexShipTransactionAdded !== undefined
+        ? { flexShipTransactionAdded: payload.flexShipTransactionAdded }
+        : effectiveFlexShipPaid && !isStoreCompanyMode
+        ? { flexShipTransactionAdded: true }
+        : {}),
       weight: totalWeight,
       discount: 0,
       netRevenue: safeCodAmount,
@@ -942,6 +998,30 @@ export default function ExcelReconciliationPage({
         if (order.id !== payload.orderId) return order;
         const cleanExistingInternal = stripConfidentialSheetDetailsFromNote(order.internalNotes);
         const cleanUserNote = stripConfidentialSheetDetailsFromNote(payload.notes);
+        const rowFlex = resolveSheetFlexShipOrderFields(
+          payload.sheetRow,
+          draft.settings,
+          order
+        );
+        const applyFlexFromPayload =
+          payload.enableFlexShip !== undefined || rowFlex.hasExplicitSheetSignal;
+        const nextEnableFlex =
+          payload.enableFlexShip !== undefined ? payload.enableFlexShip : rowFlex.enableFlexShip;
+        const nextFlexFee = nextEnableFlex
+          ? payload.flexShipFee !== undefined
+            ? payload.flexShipFee
+            : rowFlex.flexShipFee
+          : 0;
+        const nextFlexCompanyFee = nextEnableFlex
+          ? payload.flexShipCompanyFee !== undefined
+            ? payload.flexShipCompanyFee
+            : rowFlex.flexShipCompanyFee
+          : 0;
+        const nextFlexPaid =
+          nextEnableFlex &&
+          (payload.flexShipFeePaidByCustomer !== undefined
+            ? payload.flexShipFeePaidByCustomer
+            : rowFlex.flexShipFeePaidByCustomer);
         return {
           ...order,
           waybillNumber: order.waybillNumber || payload.sheetRow.trackingKey,
@@ -950,6 +1030,17 @@ export default function ExcelReconciliationPage({
           codPayoutNetReceived: payload.sheetRow.sheetNetPayout,
           codPayoutDiff: payload.shippingSpread,
           codPayoutSheetRef: payload.sheetRow.sheetCashoutId || order.codPayoutSheetRef,
+          ...(applyFlexFromPayload
+            ? {
+                enableFlexShip: nextEnableFlex,
+                flexShipFee: nextFlexFee,
+                flexShipCompanyFee: nextFlexCompanyFee,
+                flexShipFeePaidByCustomer: nextFlexPaid,
+                ...(payload.flexShipTransactionAdded !== undefined
+                  ? { flexShipTransactionAdded: payload.flexShipTransactionAdded }
+                  : {})
+              }
+            : {}),
           stockDeducted: payload.deductFromInventory ? true : order.stockDeducted,
           warehouseId: payload.deductFromInventory ? (payload.warehouseId || order.warehouseId) : order.warehouseId,
           updatedAt: nowIso,
@@ -1089,6 +1180,31 @@ export default function ExcelReconciliationPage({
         Math.round((safeCodAmount - payload.customerShippingFee) * 100) / 100
       );
 
+      const resolvedUpdateFlex = resolveSheetFlexShipOrderFields(
+        payload.sheetRow,
+        draft.settings,
+        existing
+      );
+      const nextUpdateEnableFlex =
+        payload.enableFlexShip !== undefined
+          ? payload.enableFlexShip
+          : resolvedUpdateFlex.enableFlexShip;
+      const nextUpdateFlexFee = nextUpdateEnableFlex
+        ? payload.flexShipFee !== undefined
+          ? payload.flexShipFee
+          : resolvedUpdateFlex.flexShipFee
+        : 0;
+      const nextUpdateFlexCompanyFee = nextUpdateEnableFlex
+        ? payload.flexShipCompanyFee !== undefined
+          ? payload.flexShipCompanyFee
+          : resolvedUpdateFlex.flexShipCompanyFee
+        : 0;
+      const nextUpdateFlexPaid =
+        nextUpdateEnableFlex &&
+        (payload.flexShipFeePaidByCustomer !== undefined
+          ? payload.flexShipFeePaidByCustomer
+          : resolvedUpdateFlex.flexShipFeePaidByCustomer);
+
       draft.orders = (draft.orders || []).map(order => {
         if (order.id !== payload.orderId) return order;
         return {
@@ -1129,6 +1245,19 @@ export default function ExcelReconciliationPage({
           shippingVatRate: isStoreCompanyMode ? payload.shippingVatRate : 0,
           codFee: isPrepaidShipping ? order.codFee : (isStoreCompanyMode ? safeCodFee : 0),
           returnFeeDeducted: !isPrepaidShipping && isStoreCompanyMode && safeReturnFee > 0 && isActiveShipment,
+          ...(payload.enableFlexShip !== undefined || resolvedUpdateFlex.hasExplicitSheetSignal
+            ? {
+                enableFlexShip: nextUpdateEnableFlex,
+                flexShipFee: nextUpdateFlexFee,
+                flexShipCompanyFee: nextUpdateFlexCompanyFee,
+                flexShipFeePaidByCustomer: nextUpdateFlexPaid,
+                ...(payload.flexShipTransactionAdded !== undefined
+                  ? { flexShipTransactionAdded: payload.flexShipTransactionAdded }
+                  : nextUpdateFlexPaid && !isStoreCompanyMode
+                  ? { flexShipTransactionAdded: true }
+                  : {})
+              }
+            : {}),
           shippingAndInsuranceDeducted:
             isPrepaidShipping || shouldDeductShipping || safeInsFee > 0 || safeVatVal > 0 || safeInspFee > 0 || order.shippingAndInsuranceDeducted,
           shippingOverageDeducted: weightSizeOverage > 0 ? weightSizeOverage : undefined,
@@ -1421,6 +1550,7 @@ export default function ExcelReconciliationPage({
             nextStockDeducted = false;
           }
 
+          const rowFlex = resolveSheetFlexShipOrderFields(row, draft.settings, order);
           const updatedOrder: Order = {
             ...order,
             status: 'مرتجع',
@@ -1429,6 +1559,14 @@ export default function ExcelReconciliationPage({
             stockDeducted: nextStockDeducted,
             codPayoutNetReceived: row.sheetNetPayout,
             codPayoutSheetRef: row.sheetCashoutId || order.codPayoutSheetRef,
+            ...(rowFlex.hasExplicitSheetSignal
+              ? {
+                  enableFlexShip: rowFlex.enableFlexShip,
+                  flexShipFee: rowFlex.flexShipFee,
+                  flexShipCompanyFee: rowFlex.flexShipCompanyFee,
+                  flexShipFeePaidByCustomer: rowFlex.flexShipFeePaidByCustomer
+                }
+              : {}),
             updatedAt: nowIso
           };
 
@@ -1477,11 +1615,20 @@ export default function ExcelReconciliationPage({
           return order;
         }
         updatedCount += 1;
+        const rowFlexDelivered = resolveSheetFlexShipOrderFields(row, draft.settings, order);
         return {
           ...order,
           status: 'تم_توصيلها',
           codPayoutNetReceived: row.sheetNetPayout,
           codPayoutSheetRef: row.sheetCashoutId || order.codPayoutSheetRef,
+          ...(rowFlexDelivered.hasExplicitSheetSignal
+            ? {
+                enableFlexShip: rowFlexDelivered.enableFlexShip,
+                flexShipFee: rowFlexDelivered.flexShipFee,
+                flexShipCompanyFee: rowFlexDelivered.flexShipCompanyFee,
+                flexShipFeePaidByCustomer: rowFlexDelivered.flexShipFeePaidByCustomer
+              }
+            : {}),
           updatedAt: nowIso
         };
       });
@@ -1681,6 +1828,7 @@ export default function ExcelReconciliationPage({
         const shippingSpread = Math.round((customerShippingFee - actualCarrierFee) * 100) / 100;
 
         const resolvedBulkCarrier = row.carrierName || 'بوسطة';
+        const rowFlex = resolveSheetFlexShipOrderFields(row, draft.settings);
         const baseDraftOrder: Order = {
           id: newId,
           createdAt: nowIso,
@@ -1724,6 +1872,13 @@ export default function ExcelReconciliationPage({
           isInsured: isStoreCompanyMode ? getEffectiveInsuranceRate({ shippingCompany: resolvedBulkCarrier } as Order, draft.settings) > 0 : false,
           includeInspectionFee: isStoreCompanyMode ? getEffectiveInspectionFee({ shippingCompany: resolvedBulkCarrier } as Order, draft.settings) > 0 : false,
           inspectionFeePaidByCustomer: false,
+          enableFlexShip: rowFlex.enableFlexShip,
+          flexShipFee: rowFlex.flexShipFee,
+          flexShipCompanyFee: rowFlex.flexShipCompanyFee,
+          flexShipFeePaidByCustomer: rowFlex.flexShipFeePaidByCustomer,
+          ...(rowFlex.flexShipFeePaidByCustomer && !isStoreCompanyMode
+            ? { flexShipTransactionAdded: true }
+            : {}),
           weight: totalWeight,
           discount: 0,
           netRevenue: safeCod,
@@ -1941,6 +2096,12 @@ export default function ExcelReconciliationPage({
       orderId: string;
       waybillNumber?: string;
       codOperations: OrderCodOperationsSnapshot;
+      flexShip?: {
+        enableFlexShip: boolean;
+        flexShipFee: number;
+        flexShipCompanyFee: number;
+        flexShipFeePaidByCustomer: boolean;
+      };
     }>
   ): number => {
     if (!updates.length) return 0;
@@ -1956,8 +2117,17 @@ export default function ExcelReconciliationPage({
           upd.waybillNumber && !ord.waybillNumber && !ord.bostaTrackingNumber
             ? upd.waybillNumber
             : undefined;
+        const flex = upd.flexShip;
+        const flexChanged = Boolean(
+          flex &&
+            (Boolean(ord.enableFlexShip) !== flex.enableFlexShip ||
+              Math.abs((Number(ord.flexShipFee) || 0) - flex.flexShipFee) > 0.01 ||
+              Math.abs((Number(ord.flexShipCompanyFee) || 0) - flex.flexShipCompanyFee) > 0.01 ||
+              Boolean(ord.flexShipFeePaidByCustomer) !== flex.flexShipFeePaidByCustomer)
+        );
         const unchanged =
           !waybillToFill &&
+          !flexChanged &&
           prev &&
           prev.lifecycleStage === next.lifecycleStage &&
           prev.cashoutId === next.cashoutId &&
@@ -1973,6 +2143,17 @@ export default function ExcelReconciliationPage({
         return {
           ...ord,
           ...(waybillToFill ? { waybillNumber: waybillToFill } : {}),
+          ...(flexChanged && flex
+            ? {
+                enableFlexShip: flex.enableFlexShip,
+                flexShipFee: flex.flexShipFee,
+                flexShipCompanyFee: flex.flexShipCompanyFee,
+                flexShipFeePaidByCustomer: flex.flexShipFeePaidByCustomer,
+                ...(flex.flexShipFeePaidByCustomer && isAllInclusiveSheetOrder(ord)
+                  ? { flexShipTransactionAdded: true }
+                  : {})
+              }
+            : {}),
           codOperations: next
         };
       });
