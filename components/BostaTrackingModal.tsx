@@ -21,6 +21,8 @@ import {
   Send,
   Save,
   Lock,
+  ShieldCheck,
+  ShieldAlert,
 } from 'lucide-react';
 import { BostaConfig, Order } from '../types';
 import { bostaService } from '../utils/bostaService';
@@ -275,19 +277,28 @@ export const BostaTrackingModal: React.FC<BostaTrackingModalProps> = ({
     const nextDeliveryId = summary.bostaDeliveryId || order.bostaDeliveryId;
     const nextReason = summary.translatedExceptionReason || summary.exceptionReason || order.bostaReason;
     const nextPromiseDate = summary.deliveryPromiseDate || order.bostaPromiseDate;
+    const nextExceptionCode = summary.exceptionCode !== undefined && summary.exceptionCode !== null ? summary.exceptionCode : order.bostaExceptionCode;
+    const nextIsConfirmed = summary.isConfirmedDelivery !== undefined ? summary.isConfirmedDelivery : order.bostaIsConfirmedDelivery;
+    const nextDeliveryType = summary.deliveryType || order.bostaDeliveryType;
 
     const needsAttemptsSync = nextAttempts > currentAttempts;
     const needsDeliveryIdSync = Boolean(nextDeliveryId && nextDeliveryId !== order.bostaDeliveryId);
     const needsReasonSync = Boolean(!isTurbo && nextReason && nextReason !== order.bostaReason);
     const needsPromiseSync = Boolean(!isTurbo && nextPromiseDate && nextPromiseDate !== order.bostaPromiseDate);
+    const needsExceptionCodeSync = Boolean(!isTurbo && nextExceptionCode !== undefined && nextExceptionCode !== order.bostaExceptionCode);
+    const needsConfirmedSync = Boolean(!isTurbo && nextIsConfirmed !== undefined && nextIsConfirmed !== order.bostaIsConfirmedDelivery);
+    const needsTypeSync = Boolean(!isTurbo && nextDeliveryType && nextDeliveryType !== order.bostaDeliveryType);
 
-    if (needsAttemptsSync || needsDeliveryIdSync || needsReasonSync || needsPromiseSync) {
+    if (needsAttemptsSync || needsDeliveryIdSync || needsReasonSync || needsPromiseSync || needsExceptionCodeSync || needsConfirmedSync || needsTypeSync) {
       onOrderUpdated({
         ...order,
         ...(needsAttemptsSync ? { deliveryAttempts: nextAttempts } : {}),
         ...(needsDeliveryIdSync ? { bostaDeliveryId: nextDeliveryId } : {}),
         ...(needsReasonSync ? { bostaReason: nextReason } : {}),
         ...(needsPromiseSync ? { bostaPromiseDate: nextPromiseDate } : {}),
+        ...(needsExceptionCodeSync ? { bostaExceptionCode: nextExceptionCode } : {}),
+        ...(needsConfirmedSync ? { bostaIsConfirmedDelivery: nextIsConfirmed } : {}),
+        ...(needsTypeSync ? { bostaDeliveryType: nextDeliveryType } : {}),
       });
     }
   }, [
@@ -298,6 +309,9 @@ export const BostaTrackingModal: React.FC<BostaTrackingModalProps> = ({
     summary.translatedExceptionReason,
     summary.exceptionReason,
     summary.deliveryPromiseDate,
+    summary.exceptionCode,
+    summary.isConfirmedDelivery,
+    summary.deliveryType,
     isTurbo,
     order,
     onOrderUpdated,
@@ -718,13 +732,29 @@ export const BostaTrackingModal: React.FC<BostaTrackingModalProps> = ({
                     <span className="text-xs text-slate-500 dark:text-slate-400 font-bold block mb-0.5">
                       الحالة الحالية في {carrierDisplayName}
                     </span>
-                    <div className="flex flex-wrap items-baseline gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
                       <span className={`text-base font-black ${TONE_CLASSES[summary.status.tone]}`}>
                         {summary.status.arabic}
                       </span>
                       {summary.status.raw && summary.status.raw !== summary.status.arabic && (
                         <span className="text-xs text-slate-400 font-mono">
                           ({summary.status.raw})
+                        </span>
+                      )}
+                      {summary.isConfirmedDelivery && (
+                        <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 border border-emerald-300 dark:border-emerald-700 text-emerald-800 dark:text-emerald-200 text-[11px] font-black">
+                          <ShieldCheck size={12} />
+                          <span>تسليم مؤكد (OTP)</span>
+                        </span>
+                      )}
+                      {summary.deliveryType && (summary.deliveryType === '30' || summary.deliveryType.toUpperCase() === 'EXCHANGE') && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-indigo-100 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-200 text-[11px] font-bold">
+                          شحنة استبدال
+                        </span>
+                      )}
+                      {summary.deliveryType && (['25', 'CRP', 'CUSTOMER_RETURN_PICKUP'].includes(summary.deliveryType.toUpperCase())) && (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-lg bg-purple-100 dark:bg-purple-950/60 border border-purple-200 dark:border-purple-800 text-purple-700 dark:text-purple-200 text-[11px] font-bold">
+                          استلام مرتجع من العميل
                         </span>
                       )}
                     </div>
@@ -804,9 +834,14 @@ export const BostaTrackingModal: React.FC<BostaTrackingModalProps> = ({
                       <AlertTriangle size={16} className="shrink-0 mt-0.5 text-current" />
                       <div className="space-y-1">
                         {(summary.translatedExceptionReason || summary.exceptionReason) && (
-                          <div>
+                          <div className="flex flex-wrap items-center gap-1.5">
                             <span className="font-black">سبب التعثر / التأجيل من {carrierDisplayName}: </span>
                             <span className="font-bold">{summary.translatedExceptionReason || summary.exceptionReason}</span>
+                            {summary.exceptionCode !== undefined && summary.exceptionCode !== null && (
+                              <span className="px-1.5 py-0.5 rounded-md bg-white/70 dark:bg-slate-900/60 border border-current/20 font-mono text-[10px] font-black">
+                                كود {summary.exceptionCode}
+                              </span>
+                            )}
                           </div>
                         )}
                         {summary.formattedPromiseDate && (
@@ -874,6 +909,11 @@ export const BostaTrackingModal: React.FC<BostaTrackingModalProps> = ({
                   <span className="text-xs font-bold text-slate-900 dark:text-slate-100 tabular-nums mt-0.5 block">
                     {summary.codAmount !== undefined ? `${summary.codAmount.toLocaleString()} ج.م` : '—'}
                   </span>
+                  {summary.goodsAmount !== undefined && summary.goodsAmount > 0 && (
+                    <span className="text-[10px] font-bold text-emerald-600 dark:text-emerald-400 tabular-nums mt-0.5 block">
+                      قيمة التأمين: {summary.goodsAmount.toLocaleString()} ج.م
+                    </span>
+                  )}
                 </div>
                 <div>
                   <span className="text-[11px] text-slate-500 dark:text-slate-400 block">
@@ -884,6 +924,22 @@ export const BostaTrackingModal: React.FC<BostaTrackingModalProps> = ({
                   </span>
                 </div>
               </div>
+
+              {/* COD Reconciliation Warning from Bosta Webhook */}
+              {summary.webhookCodDiff !== undefined && Math.abs(summary.webhookCodDiff) >= 1 && (
+                <div className="p-3.5 rounded-2xl border border-rose-200 dark:border-rose-800/70 bg-rose-50/90 dark:bg-rose-950/35 text-rose-800 dark:text-rose-200 flex items-start gap-2.5 text-xs">
+                  <ShieldAlert size={16} className="shrink-0 mt-0.5 text-rose-600 dark:text-rose-400" />
+                  <div className="space-y-0.5">
+                    <p className="font-black">تنبيه فرق تحصيل COD في Webhook بوسطة</p>
+                    <p className="font-bold">
+                      المبلغ المتوقع بالطلب: {(summary.codAmount ?? 0).toLocaleString()} ج.م · المُحصّل فعلياً في بوسطة: {(summary.webhookCollectedCod ?? 0).toLocaleString()} ج.م · الفارق:{' '}
+                      <span className="font-mono font-black">
+                        {summary.webhookCodDiff > 0 ? `+${summary.webhookCodDiff}` : summary.webhookCodDiff} ج.م
+                      </span>
+                    </p>
+                  </div>
+                </div>
+              )}
 
               {/* Courier Card (if assigned) */}
               {(summary.courierName || summary.courierPhone) && (

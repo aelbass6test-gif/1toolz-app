@@ -1,5 +1,12 @@
 import { Order, OrderStatus } from '../types';
-import { deriveDeliveryAttemptsCount, mapBostaStatus, mapTurboStatus } from './shippingStatus';
+import {
+  deriveDeliveryAttemptsCount,
+  isExchangedAndReturnedStatusText,
+  isExchangedStatusText,
+  mapBostaStatus,
+  mapTurboStatus,
+  unwrapBostaDeliveryType,
+} from './shippingStatus';
 import { isPosOrDirectOrder } from './financials';
 
 export type TrackingTone = 'neutral' | 'info' | 'warning' | 'success' | 'danger';
@@ -33,6 +40,12 @@ export interface NormalizedTrackingSummary {
   currentLocation?: string;
   attemptsCount: number;
   codAmount?: number;
+  goodsAmount?: number;
+  webhookCollectedCod?: number;
+  webhookCodDiff?: number;
+  isConfirmedDelivery?: boolean;
+  deliveryType?: string;
+  exceptionCode?: number | null;
   exceptionReason?: string;
   translatedExceptionReason?: string;
   deliveryPromiseDate?: string;
@@ -51,6 +64,8 @@ export interface NormalizedTrackingSummary {
 export interface OrderCarrierExceptionAlert {
   hasAlert: boolean;
   reasonText?: string;
+  exceptionCode?: number | null;
+  exceptionCategoryLabel?: string;
   promiseDateText?: string;
   attemptsCount: number;
   maxAttempts: number;
@@ -69,11 +84,40 @@ const BOSTA_EXCEPTION_DICTIONARY: Array<{ pattern: RegExp; arabic: string }> = [
   { pattern: /customer\s*not\s*available|not\s*at\s*home|away/i, arabic: 'العميل غير متواجد في العنوان' },
   { pattern: /no\s*cash|money\s*not\s*ready|cash\s*not\s*available/i, arabic: 'مبلغ التحصيل غير متوفر مع العميل حالياً' },
   { pattern: /cancelled\s*by\s*customer|customer\s*cancelled|canceled\s*by\s*customer/i, arabic: 'العميل طلب إلغاء الطلب' },
-  { pattern: /out\s*of\s*coverage|out\s*of\s*zone/i, arabic: 'العنوان خارج نطاق تغطية المندوب' },
+  {
+    pattern:
+      /out\s*of[\s\w-]*coverage|out\s*of[\s\w-]*zone|out\s*of[\s\w-]*service\s*area|uncovered\s*(?:area|zone|city|region)|(?:area|zone|address|location)\s*(?:is\s*)?not\s*covered|coverage\s*area|خارج[\s_-]*نطاق[\s_-]*التغطي|خارج[\s_-]*التغطي|منطقة[\s_-]*غير[\s_-]*مغطاة/i,
+    arabic: 'خارج نطاق التغطية (العنوان خارج نطاق تغطية المندوب)',
+  },
   { pattern: /bad\s*weather|weather\s*conditions/i, arabic: 'تأجيل بسبب ظروف الطقس' },
   { pattern: /damaged|broken/i, arabic: 'مشكلة في سلامة الطرد' },
   { pattern: /open\s*package\s*not\s*allowed/i, arabic: 'العميل طلب فتح الشحنة وغير مسموح بالفتح' },
 ];
+
+export const BOSTA_EXCEPTION_CODES: Record<number, { arabic: string; categoryLabel: string }> = {
+  1: { arabic: 'العميل لا يرد على الهاتف', categoryLabel: 'مشكلة اتصال' },
+  2: { arabic: 'هاتف العميل مغلق أو غير متاح', categoryLabel: 'مشكلة اتصال' },
+  3: { arabic: 'رقم الهاتف غير صحيح', categoryLabel: 'تعديل رقم' },
+  4: { arabic: 'العنوان غير واضح أو غير مكتمل', categoryLabel: 'تعديل عنوان' },
+  5: { arabic: 'العميل غير متواجد في العنوان', categoryLabel: 'إعادة جدولة' },
+  6: { arabic: 'العميل طلب تأجيل موعد الاستلام', categoryLabel: 'تأجيل عميل' },
+  7: { arabic: 'العميل رفض استلام الشحنة', categoryLabel: 'رفض استلام' },
+  8: { arabic: 'العميل طلب فتح الشحنة وغير مسموح بالفتح', categoryLabel: 'مشكلة معاينة' },
+  9: { arabic: 'مبلغ التحصيل غير متوفر مع العميل حالياً', categoryLabel: 'توفير كاش' },
+  10: { arabic: 'العميل طلب إلغاء الطلب', categoryLabel: 'طلب إلغاء' },
+  11: { arabic: 'العنوان خارج نطاق تغطية المندوب', categoryLabel: 'خارج التغطية' },
+  12: { arabic: 'فشل الوصول للعميل في الموعد المحدد', categoryLabel: 'تعذر تسليم' },
+  13: { arabic: 'تم تعديل عنوان أو بيانات الشحنة', categoryLabel: 'تعديل بيانات' },
+  20: { arabic: 'تأجيل بسبب ظروف تشغيلية أو الطقس', categoryLabel: 'تأجيل تشغيلي' },
+  21: { arabic: 'تلف أو فقدان أثناء النقل', categoryLabel: 'سلامة الشحنة' },
+};
+
+export function translateBostaExceptionCode(code?: number | string | null): { arabic: string; categoryLabel: string } | null {
+  if (code === undefined || code === null || String(code).trim() === '') return null;
+  const num = Number(code);
+  if (!Number.isFinite(num)) return null;
+  return BOSTA_EXCEPTION_CODES[num] || null;
+}
 
 export function translateBostaExceptionReason(rawReason?: string | null): string {
   const cleaned = String(rawReason ?? '').trim();
@@ -82,7 +126,19 @@ export function translateBostaExceptionReason(rawReason?: string | null): string
   // Ignore generic state labels that aren't true exception reasons
   const lower = cleaned.toLowerCase();
   if (
-    ['delivered', 'pickup requested', 'in transit', 'created', 'package received', 'out for delivery'].includes(lower)
+    [
+      'delivered',
+      'exchanged',
+      'exchanged & returned',
+      'exchanged and returned',
+      'returned to business',
+      'returned to origin',
+      'pickup requested',
+      'in transit',
+      'created',
+      'package received',
+      'out for delivery',
+    ].includes(lower)
   ) {
     return '';
   }
@@ -96,10 +152,31 @@ export function translateBostaExceptionReason(rawReason?: string | null): string
   return cleaned;
 }
 
+export function parseCarrierDateValue(value?: string | number | Date | null): Date | null {
+  if (!value) return null;
+  if (value instanceof Date) return Number.isNaN(value.getTime()) ? null : value;
+  if (typeof value === 'number') {
+    const ms = value < 1e12 ? value * 1000 : value;
+    const d = new Date(ms);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const str = String(value).trim();
+  if (!str) return null;
+  // Bosta sends deliveryPromiseDate formatted as DD-MM-YYYY (e.g., 23-02-2023)
+  const ddmmyyyy = str.match(/^(\d{2})-(\d{2})-(\d{4})$/);
+  if (ddmmyyyy) {
+    const [, dd, mm, yyyy] = ddmmyyyy;
+    const d = new Date(`${yyyy}-${mm}-${dd}T12:00:00Z`);
+    return Number.isNaN(d.getTime()) ? null : d;
+  }
+  const dt = new Date(str);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+}
+
 export function formatArabicPromiseDate(value?: string | number | Date | null): string {
   if (!value) return '';
-  const dt = value instanceof Date ? value : new Date(value);
-  if (Number.isNaN(dt.getTime())) {
+  const dt = parseCarrierDateValue(value);
+  if (!dt) {
     return typeof value === 'string' ? value.trim() : '';
   }
   const now = new Date();
@@ -193,6 +270,26 @@ export function translateCarrierStatus(
 
   if (!norm) {
     return { arabic: 'قيد المتابعة', raw: '', tone: 'neutral', stage: 1 };
+  }
+
+  if (isExchangedAndReturnedStatusText(norm)) {
+    return {
+      arabic: 'تم الاستبدال مع العميل واستلام الطرد القديم المرتجع ✅',
+      raw,
+      tone: 'success',
+      stage: 4,
+    };
+  }
+
+  if (isExchangedStatusText(norm)) {
+    return {
+      arabic: norm.includes('returning')
+        ? 'تم الاستبدال مع العميل وجاري إرجاع الطرد القديم للمخزن'
+        : 'تم الاستبدال مع العميل بنجاح',
+      raw,
+      tone: 'success',
+      stage: 4,
+    };
   }
 
   if (
@@ -427,11 +524,19 @@ export function extractTrackingSummary(
     order?.bostaStatusCode ??
     null;
 
+  const deliveryType =
+    unwrapBostaDeliveryType(trackData?.type) ||
+    unwrapBostaDeliveryType(order?.bostaDeliveryType) ||
+    (order?.shipmentType === 'exchange' || order?.orderType === 'exchange' ? 'EXCHANGE' : '') ||
+    undefined;
+
   const status = translateCarrierStatus(rawState, rawCode, isTurbo);
 
   const expectedInternalStatus = isTurbo
     ? mapTurboStatus(rawCode, rawState)
-    : mapBostaStatus(rawState, Number.isFinite(Number(rawCode)) ? Number(rawCode) : null);
+    : mapBostaStatus(rawState, Number.isFinite(Number(rawCode)) ? Number(rawCode) : null, {
+        deliveryType,
+      });
 
   const courierName =
     String(
@@ -545,9 +650,36 @@ export function extractTrackingSummary(
         ''
     ).trim() || undefined;
 
+  const rawExceptionCode =
+    trackData?.exceptionCode ??
+    trackData?.state?.exceptionCode ??
+    order?.bostaExceptionCode;
+  const exceptionCode =
+    rawExceptionCode !== undefined && rawExceptionCode !== null && String(rawExceptionCode).trim() !== '' && Number.isFinite(Number(rawExceptionCode))
+      ? Number(rawExceptionCode)
+      : null;
+
+  const isConfirmedDelivery =
+    typeof trackData?.isConfirmedDelivery === 'boolean'
+      ? trackData.isConfirmedDelivery
+      : typeof order?.bostaIsConfirmedDelivery === 'boolean'
+      ? order.bostaIsConfirmedDelivery
+      : undefined;
+
+
+  const webhookCollectedCod =
+    order?.bostaWebhookCollectedCod !== undefined && Number.isFinite(Number(order.bostaWebhookCollectedCod))
+      ? Number(order.bostaWebhookCollectedCod)
+      : undefined;
+  const webhookCodDiff =
+    order?.bostaWebhookCodDiff !== undefined && Number.isFinite(Number(order.bostaWebhookCodDiff))
+      ? Number(order.bostaWebhookCodDiff)
+      : undefined;
+
+  const codeMappedException = !isTurbo ? translateBostaExceptionCode(exceptionCode) : null;
   const translatedExceptionReason = exceptionReason
     ? (isTurbo ? exceptionReason : translateBostaExceptionReason(exceptionReason) || exceptionReason)
-    : undefined;
+    : (codeMappedException?.arabic || undefined);
 
   const deliveryPromiseDate =
     String(
@@ -608,6 +740,17 @@ export function extractTrackingSummary(
     currentLocation,
     attemptsCount,
     codAmount,
+    goodsAmount:
+      Number(trackData?.goodsInfo?.amount) > 0
+        ? Number(trackData.goodsInfo.amount)
+        : Number(order?.insuranceBaseValue) > 0
+          ? Number(order?.insuranceBaseValue)
+          : undefined,
+    webhookCollectedCod,
+    webhookCodDiff,
+    isConfirmedDelivery,
+    deliveryType,
+    exceptionCode,
     exceptionReason,
     translatedExceptionReason,
     deliveryPromiseDate,
@@ -785,7 +928,16 @@ export function getOrderCarrierExceptionAlert(order: Order): OrderCarrierExcepti
     }
   }
 
-  const reasonText = translateBostaExceptionReason(rawReason) || undefined;
+  const rawExceptionCode =
+    order.bostaExceptionCode !== undefined && order.bostaExceptionCode !== null
+      ? Number(order.bostaExceptionCode)
+      : null;
+  const mappedCodeInfo = translateBostaExceptionCode(rawExceptionCode);
+
+  const reasonText =
+    translateBostaExceptionReason(rawReason) ||
+    mappedCodeInfo?.arabic ||
+    undefined;
   const rawPromiseDate = String(order.bostaPromiseDate || (order as any).deliveryPromiseDate || '').trim();
   const promiseDateText = rawPromiseDate ? formatArabicPromiseDate(rawPromiseDate) : undefined;
 
@@ -838,6 +990,8 @@ export function getOrderCarrierExceptionAlert(order: Order): OrderCarrierExcepti
   return {
     hasAlert,
     reasonText: resolvedReasonText,
+    exceptionCode: Number.isFinite(rawExceptionCode as number) ? rawExceptionCode : null,
+    exceptionCategoryLabel: mappedCodeInfo?.categoryLabel,
     promiseDateText: !isReturnedAlready ? promiseDateText : undefined,
     attemptsCount,
     maxAttempts,

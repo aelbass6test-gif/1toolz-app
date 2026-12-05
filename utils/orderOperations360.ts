@@ -17,11 +17,16 @@ import {
   TransactionLedgerRow,
   TwoWayCodAuditResult
 } from './codReconciliation';
+import {
+  isGenericConfirmItCancellationReason,
+  resolveOrderConfirmationState
+} from './confirmit';
 
 export interface Order360TimelineEvent {
   id: string;
   stage:
     | 'order_created'
+    | 'confirmation'
     | 'shipping'
     | 'whatsapp'
     | 'cash_cycle'
@@ -30,10 +35,14 @@ export interface Order360TimelineEvent {
     | 'bank_proof'
     | 'treasury'
     | 'claim'
-    | 'merchant_settlement';
+    | 'merchant_settlement'
+    | 'audit';
   title: string;
   subtitle?: string;
   date?: string;
+  timestampIso?: string;
+  actor?: string;
+  trackingNumber?: string;
   amount?: number;
   amountSign?: 'credit' | 'debit' | 'neutral';
   status: 'done' | 'warning' | 'error' | 'pending' | 'info';
@@ -539,32 +548,51 @@ export function buildOrder360Dossier(params: {
   };
 
   // --- 6. Financials & True Net Profit ---
-  const grossCod = round2(
-    sheetRow
-      ? sheetRow.sheetGrossAmount
-      : snap?.sheetGrossCod ?? (Number(order?.totalPrice) || Number(order?.productPrice) || 0)
-  );
-  const carrierFees = round2(
-    sheetRow ? sheetRow.sheetFeesAmount : snap?.sheetCarrierFees ?? Number(order?.shippingFee || 0)
-  );
-  const netPayout = round2(
-    sheetRow
-      ? sheetRow.sheetNetPayout
-      : snap?.sheetNetPayout ?? round2(grossCod - carrierFees)
-  );
-  const netVariance = round2(sheetRow ? sheetRow.netVariance : snap?.netVariance ?? 0);
-  const productCost = extractOrderProductCost(order);
-
+  const isCancelledOrder = Boolean(order && order.status === 'ملغي');
+  const isCancelledPreShipment = Boolean(isCancelledOrder && !sheetRow && !snap && !waybillNumber);
   const hasReturnStatus =
     sheetRow?.category === 'not_collected_customer' ||
     (order &&
-      ['مرتجع', 'فشل_التوصيل', 'مرتجع_بعد_الاستلام', 'ملغي'].includes(order.status));
+      ['مرتجع', 'فشل_التوصيل', 'مرتجع_بعد_الاستلام', 'تمت_الاعادة_لشركة_الشحن', 'ملغي'].includes(order.status));
+  const isReturnedWithoutSheet = Boolean(
+    order &&
+      !sheetRow &&
+      !snap &&
+      !isCancelledOrder &&
+      ['مرتجع', 'فشل_التوصيل', 'مرتجع_بعد_الاستلام', 'تمت_الاعادة_لشركة_الشحن'].includes(order.status)
+  );
 
-  // If returned, goods return to warehouse (cost isn't lost unless damaged & uncompensated); if delivered, subtract productCost
+  const grossCod = isCancelledPreShipment || isReturnedWithoutSheet
+    ? 0
+    : round2(
+        sheetRow
+          ? sheetRow.sheetGrossAmount
+          : snap?.sheetGrossCod ?? (Number(order?.totalPrice) || Number(order?.productPrice) || 0)
+      );
+  const carrierFees = isCancelledPreShipment
+    ? 0
+    : round2(
+        sheetRow ? sheetRow.sheetFeesAmount : snap?.sheetCarrierFees ?? Number(order?.shippingFee || 0)
+      );
+  const netPayout = isCancelledPreShipment
+    ? 0
+    : isReturnedWithoutSheet
+    ? round2(-carrierFees)
+    : round2(
+        sheetRow
+          ? sheetRow.sheetNetPayout
+          : snap?.sheetNetPayout ?? round2(grossCod - carrierFees)
+      );
+  const netVariance = round2(sheetRow ? sheetRow.netVariance : snap?.netVariance ?? 0);
+  const productCost = extractOrderProductCost(order);
+
+  // If returned or cancelled, goods remain/return to warehouse (cost isn't lost unless damaged & uncompensated)
   const effectiveProductCostForProfit = hasReturnStatus ? 0 : productCost;
   const trueNetProfit =
     sheetRow || snap || order
-      ? round2(netPayout + adjustmentsTotal - effectiveProductCostForProfit)
+      ? isCancelledPreShipment
+        ? round2(adjustmentsTotal)
+        : round2(netPayout + adjustmentsTotal - effectiveProductCostForProfit)
       : null;
 
   // --- 7. Lifecycle Stage ---
@@ -598,21 +626,41 @@ export function buildOrder360Dossier(params: {
   const isDelivered = Boolean(
     sheetRow?.sheetDeliveredAt ||
       snap?.deliveredAt ||
-      (order && ['تم_توصيلها', 'تم_التوصيل', 'تم_التحصيل', 'مدفوعة'].includes(order.status))
+      (order && ['تم_توصيلها', 'تم_التوصيل', 'تم_التحصيل', 'تم_الاستبدال', 'مدفوعة'].includes(order.status))
   );
+
+  const confirmItRemote = String(order?.confirmItSync?.remoteStatus || '').toLowerCase();
+  const akkedRemote = String(order?.akkedSync?.remoteStatus || '').toLowerCase();
+  const confirmState = resolveOrderConfirmationState(order, waybillNumber);
+  const isConfirmedOrder = confirmState.isConfirmed;
 
   const lifecycleSteps = [
     {
       id: 'order',
-      label: 'الأوردر بالمتجر',
-      done: Boolean(order),
-      active: !order
+      label: confirmState.isCancelled
+        ? 'ملغي قبل الشحن ✕'
+        : confirmState.status === 'help_requested'
+        ? 'طلب مساعدة (!)'
+        : isConfirmedOrder
+        ? 'الأوردر والتأكيد ✓'
+        : confirmState.status === 'waiting'
+        ? 'بانتظار رد العميل'
+        : 'الأوردر بالمتجر',
+      done: Boolean(order) && !confirmState.isCancelled && confirmState.status !== 'help_requested',
+      alert: confirmState.isCancelled || confirmState.status === 'help_requested' || confirmState.status === 'unreachable',
+      active: Boolean(order && !isConfirmedOrder && !confirmState.isCancelled)
+    },
+    {
+      id: 'waybill',
+      label: waybillNumber ? `بوليصة الشحن` : confirmState.isCancelled ? 'لم تُصدر بوليصة' : 'إصدار البوليصة',
+      done: Boolean(waybillNumber),
+      active: Boolean(isConfirmedOrder && !waybillNumber && !confirmState.isCancelled)
     },
     {
       id: 'delivery',
-      label: hasReturnStatus ? 'مرتجع شحن' : 'تسليم الشحنة',
-      done: isDelivered || Boolean(hasReturnStatus),
-      alert: Boolean(hasReturnStatus && compensationsTotal === 0)
+      label: isCancelledPreShipment ? 'ملغي' : hasReturnStatus ? 'مرتجع شحن' : 'تسليم الشحنة',
+      done: isDelivered || (Boolean(hasReturnStatus) && !isCancelledPreShipment),
+      alert: Boolean(hasReturnStatus && !isCancelledPreShipment && compensationsTotal === 0)
     },
     {
       id: 'cycle',
@@ -627,15 +675,10 @@ export function buildOrder360Dossier(params: {
       alert: forensicCashout?.verdict === 'short_cashout_deficit'
     },
     {
-      id: 'bank',
-      label: 'وصول البنك',
-      done: bankProof.verified,
-      alert: bankRejected || bankMissingOrShort
-    },
-    {
       id: 'treasury',
-      label: 'الخزينة',
-      done: treasuryProof.deposited
+      label: treasuryProof.deposited ? 'البنك والخزينة' : 'وصول البنك والخزينة',
+      done: bankProof.verified || treasuryProof.deposited,
+      alert: bankRejected || bankMissingOrShort
     }
   ];
 
@@ -643,27 +686,301 @@ export function buildOrder360Dossier(params: {
   const timeline: Order360TimelineEvent[] = [];
 
   if (order) {
+    const orderCreatedIso = order.createdAt || order.date || '';
     timeline.push({
       id: `tl_order_${order.id}`,
       stage: 'order_created',
       title: `إنشاء الأوردر #${order.orderNumber || order.id.slice(0, 6)} بالمتجر`,
       subtitle: `${order.customerName || '-'}${order.items?.length ? ` · ${order.items.length} صنف` : ''}${order.shippingCompany ? ` · ${order.shippingCompany}` : ''}`,
       date: String(order.date || order.createdAt || '').slice(0, 10),
+      timestampIso: orderCreatedIso,
+      actor: order.assignedToName || order.createdBy || 'النظام',
       amount: round2(Number(order.totalPrice) || Number(order.productPrice) || 0),
       amountSign: 'neutral',
       status: 'done',
       badge: order.status
     });
 
-    // Shipment timeline events (keep up to 4 most recent carrier checkpoints)
+    // Advance payment event if recorded on the order
+    if (Number(order.advancePayment || 0) > 0) {
+      timeline.push({
+        id: `tl_adv_${order.id}`,
+        stage: 'adjustment',
+        title: `تحصيل عربون / دفعة مقدمة على الأوردر`,
+        subtitle: order.cashHolderName
+          ? `العهدة / المستلم: ${order.cashHolderName}`
+          : 'مخصوم من إجمالي التحصيل عند الاستلام (COD)',
+        date: String(order.date || order.createdAt || '').slice(0, 10),
+        timestampIso: orderCreatedIso,
+        amount: round2(Number(order.advancePayment)),
+        amountSign: 'credit',
+        status: 'done',
+        badge: 'عربون'
+      });
+    }
+
+    // Confirm It Sync Events
+    if (order.confirmItSync?.sentAt) {
+      timeline.push({
+        id: `tl_confirmit_sent_${order.id}`,
+        stage: 'confirmation',
+        title: `إرسال الطلب لتأكيد العميل عبر Confirm It`,
+        subtitle: order.confirmItSync.confirmItOrderId
+          ? `معرّف الطلب في Confirm It: #${order.confirmItSync.confirmItOrderId}`
+          : `تم الإرسال التلقائي لنظام التأكيد (Confirm It)`,
+        date: String(order.confirmItSync.sentAt).slice(0, 10),
+        timestampIso: order.confirmItSync.sentAt,
+        actor: 'Confirm It API',
+        status: order.confirmItSync.status === 'failed' ? 'error' : 'info',
+        badge: 'Confirm It',
+        reference: order.confirmItSync.confirmItOrderId ? String(order.confirmItSync.confirmItOrderId) : undefined
+      });
+    }
+    if (order.confirmItSync?.helpRequested) {
+      const helpDate =
+        order.confirmItSync.helpRequestedAt ||
+        order.confirmItSync.remoteUpdatedAt ||
+        order.updatedAt ||
+        order.date ||
+        '';
+      timeline.push({
+        id: `tl_confirmit_help_${order.id}`,
+        stage: 'confirmation',
+        title: 'العميل طلب مساعدة على واتساب (Confirm It)',
+        subtitle:
+          order.confirmItSync.helpMessage ||
+          'ضغط العميل على خيار المساعدة أو تعديل البيانات أثناء محادثة Confirm It',
+        date: String(helpDate).slice(0, 10),
+        timestampIso: helpDate,
+        actor: 'Confirm It Bot',
+        status: 'warning',
+        badge: 'طلب مساعدة'
+      });
+    }
+    if (confirmItRemote === 'confirmed' || confirmItRemote === 'cancelled' || confirmItRemote === 'unreachable') {
+      const confDate = order.confirmItSync?.remoteUpdatedAt || order.confirmedAt || order.updatedAt || order.date || '';
+      const cancelReasonRaw = String(order.cancellationReason || order.confirmItSync?.cancellationReason || '').trim();
+      const hasCustomReason = Boolean(cancelReasonRaw && !isGenericConfirmItCancellationReason(cancelReasonRaw));
+      timeline.push({
+        id: `tl_confirmit_res_${order.id}`,
+        stage: 'confirmation',
+        title:
+          confirmItRemote === 'confirmed'
+            ? 'تم تأكيد الطلب من العميل عبر Confirm It'
+            : confirmItRemote === 'cancelled'
+            ? 'تم إلغاء الطلب من العميل عبر Confirm It'
+            : 'تعذر الوصول للعميل عبر Confirm It',
+        subtitle:
+          confirmItRemote === 'confirmed'
+            ? 'اعتمد العميل بيانات الطلب والعنوان بنجاح'
+            : confirmItRemote === 'cancelled'
+            ? hasCustomReason
+              ? `سبب الإلغاء: ${cancelReasonRaw}`
+              : 'طلب العميل إلغاء الشحنة عبر نظام التأكيد'
+            : 'لم يتم الرد على محاولات التأكيد الآلية',
+        date: String(confDate).slice(0, 10),
+        timestampIso: confDate,
+        actor: 'Confirm It Webhook',
+        status:
+          confirmItRemote === 'confirmed'
+            ? 'done'
+            : confirmItRemote === 'cancelled'
+            ? 'error'
+            : 'warning',
+        badge:
+          confirmItRemote === 'confirmed'
+            ? 'مؤكد ✓'
+            : confirmItRemote === 'cancelled'
+            ? 'ملغي ✕'
+            : 'لم يرد'
+      });
+    }
+
+    // Akked Sync Events
+    if (order.akkedSync?.sentAt) {
+      timeline.push({
+        id: `tl_akked_sent_${order.id}`,
+        stage: 'confirmation',
+        title: `إرسال الطلب لتأكيد العميل عبر تطبيق أكد (Akked)`,
+        subtitle: order.akkedSync.messageId
+          ? `معرّف الرسالة: ${order.akkedSync.messageId}`
+          : 'تم الإرسال لنظام أكد (Akked)',
+        date: String(order.akkedSync.sentAt).slice(0, 10),
+        timestampIso: order.akkedSync.sentAt,
+        actor: 'Akked API',
+        status: order.akkedSync.status === 'failed' ? 'error' : 'info',
+        badge: 'أكد (Akked)'
+      });
+    }
+    if (akkedRemote === 'confirmed' || akkedRemote === 'cancelled') {
+      const akkDate = order.akkedSync?.remoteUpdatedAt || order.confirmedAt || order.updatedAt || order.date || '';
+      timeline.push({
+        id: `tl_akked_res_${order.id}`,
+        stage: 'confirmation',
+        title:
+          akkedRemote === 'confirmed'
+            ? 'تم تأكيد الطلب من العميل عبر تطبيق أكد (Akked)'
+            : 'تم إلغاء الطلب عبر تطبيق أكد (Akked)',
+        subtitle:
+          akkedRemote === 'confirmed'
+            ? 'اعتمد العميل الطلب عبر رسالة واتساب التفاعلية (أكد)'
+            : 'طلب العميل إلغاء الأوردر عبر أكد',
+        date: String(akkDate).slice(0, 10),
+        timestampIso: akkDate,
+        actor: 'Akked Webhook',
+        status: akkedRemote === 'confirmed' ? 'done' : 'error',
+        badge: akkedRemote === 'confirmed' ? 'مؤكد ✓' : 'ملغي ✕'
+      });
+    }
+
+    // Explicit Confirmation Logs & Call Attempts
+    if (Array.isArray(order.confirmationLogs) && order.confirmationLogs.length > 0) {
+      order.confirmationLogs.forEach((clog, idx) => {
+        timeline.push({
+          id: `tl_clog_${idx}_${clog.timestamp}`,
+          stage: 'confirmation',
+          title: `سجل تأكيد العميل: ${clog.action}`,
+          subtitle: `${clog.notes || ''}${clog.userName ? ` · بواسطة: ${clog.userName}` : ''}`.replace(/^ · /, ''),
+          date: String(clog.timestamp || '').slice(0, 10),
+          timestampIso: clog.timestamp,
+          actor: clog.userName,
+          status:
+            String(clog.action || '').toLowerCase().includes('confirm') ||
+            String(clog.action || '').includes('تأكيد')
+              ? 'done'
+              : 'info'
+        });
+      });
+    }
+
+    // Audit Logs (including automatic Bosta waybill creation from Confirm It, status changes, financial edits)
+    let waybillLoggedInAudit = false;
+    if (Array.isArray(order.auditLogs) && order.auditLogs.length > 0) {
+      order.auditLogs.forEach((alog, idx) => {
+        const act = String(alog.action || 'إجراء بالنظام');
+        const det = String(alog.details || '');
+        const combined = `${act} ${det}`;
+        const isWaybillLog =
+          combined.includes('بوليصة') ||
+          combined.includes('شحنة بوسطة') ||
+          combined.includes('شحنة تربو') ||
+          (Boolean(waybillNumber) && combined.includes(waybillNumber));
+        if (isWaybillLog) {
+          waybillLoggedInAudit = true;
+        }
+        const isConfirmLog =
+          !isWaybillLog &&
+          (combined.includes('Confirm It') ||
+            combined.includes('Akked') ||
+            combined.includes('تأكيد العميل'));
+
+        const isCancelAudit =
+          act.includes('إلغاء') || act.includes('الغاء') || act.includes('ملغي') || combined.toLowerCase().includes('cancel');
+        const isHelpAudit =
+          act.includes('طلب مساعدة') || combined.includes('طلب الدعم/المساعدة');
+        const isSendAudit =
+          act.includes('إرسال') || act.includes('ارسال');
+
+        // Deduplicate synthetic Confirm It / Akked events already emitted above
+        if (
+          isConfirmLog &&
+          !isWaybillLog &&
+          ((isSendAudit && (Boolean(order.confirmItSync?.sentAt) || Boolean(order.akkedSync?.sentAt))) ||
+            (isHelpAudit && Boolean(order.confirmItSync?.helpRequested)) ||
+            (isCancelAudit && (confirmItRemote === 'cancelled' || akkedRemote === 'cancelled')) ||
+            (!isSendAudit && !isHelpAudit && !isCancelAudit && (confirmItRemote === 'confirmed' || akkedRemote === 'confirmed')))
+        ) {
+          return;
+        }
+
+        const stageForLog: Order360TimelineEvent['stage'] = isWaybillLog
+          ? 'shipping'
+          : isConfirmLog
+          ? 'confirmation'
+          : combined.includes('مالي') || combined.includes('سعر') || combined.includes('عربون')
+          ? 'adjustment'
+          : 'audit';
+
+        const logStatus: Order360TimelineEvent['status'] = isCancelAudit
+          ? 'error'
+          : isHelpAudit
+          ? 'warning'
+          : isSendAudit
+          ? 'info'
+          : isWaybillLog || isConfirmLog
+          ? 'done'
+          : 'info';
+
+        timeline.push({
+          id: `tl_audit_${alog.id || idx}_${alog.timestamp}`,
+          stage: stageForLog,
+          title: act,
+          subtitle: det || undefined,
+          date: String(alog.timestamp || '').slice(0, 10),
+          timestampIso: alog.timestamp,
+          actor: alog.userEmail || alog.userName || 'النظام التلقائي',
+          trackingNumber: isWaybillLog && waybillNumber ? waybillNumber : undefined,
+          reference: isWaybillLog && waybillNumber ? waybillNumber : undefined,
+          status: logStatus,
+          badge: isWaybillLog && waybillNumber ? `بوليصة #${waybillNumber}` : undefined
+        });
+      });
+    }
+
+    // If a waybillNumber exists on the order (e.g. Bosta / Turbo) and wasn't already emitted by an auditLog, emit a dedicated Waybill Issued event!
+    if (waybillNumber && !waybillLoggedInAudit) {
+      const wbDate = order.lastShippingEventAt || order.confirmedAt || order.updatedAt || order.date || '';
+      timeline.push({
+        id: `tl_waybill_${waybillNumber}`,
+        stage: 'shipping',
+        title: `إصدار بوليصة شحن (${order.shippingCompany || 'بوسطة'}) رقم #${waybillNumber}`,
+        subtitle: [
+          order.bostaStatus ? `حالة الشحن: ${order.bostaStatus}` : 'تم ربط البوليصة بشركة الشحن',
+          order.governorate || order.city ? `الوجهة: ${[order.governorate, order.city].filter(Boolean).join(' - ')}` : ''
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        date: String(wbDate).slice(0, 10),
+        timestampIso: wbDate,
+        actor: order.shippingCompany || 'بوسطة API',
+        trackingNumber: waybillNumber,
+        reference: waybillNumber,
+        status: 'done',
+        badge: `بوليصة #${waybillNumber}`
+      });
+    }
+
+    // Shipping Points Deduction if paid with Bosta/Shipping points
+    if (Number(order.shippingPointsDeducted || 0) > 0) {
+      timeline.push({
+        id: `tl_pts_${order.id}`,
+        stage: 'shipping',
+        title: `سداد مصاريف الشحن من محفظة النقاط`,
+        subtitle: order.shippingPointsRefundedAt
+          ? 'تم استرداد النقاط بعد الإلغاء'
+          : `تم خصم ${order.shippingPointsDeducted} ج.م من رصيد النقاط لبوليصة #${waybillNumber || order.orderNumber}`,
+        date: String(order.shippingPointsDeductedAt || order.date || '').slice(0, 10),
+        timestampIso: order.shippingPointsDeductedAt,
+        amount: round2(Number(order.shippingPointsDeducted)),
+        amountSign: order.shippingPointsRefundedAt ? 'credit' : 'debit',
+        status: 'done',
+        badge: 'نقاط شحن ⭐'
+      });
+    }
+
+    // Shipment timeline events (all carrier checkpoints)
     if (Array.isArray(order.shipmentTimeline) && order.shipmentTimeline.length > 0) {
-      order.shipmentTimeline.slice(-4).forEach((ev, idx) => {
+      order.shipmentTimeline.slice(-8).forEach((ev, idx) => {
         timeline.push({
           id: `tl_ship_${idx}_${ev.eventAt}`,
           stage: 'shipping',
-          title: `حركة شحن (${ev.carrier || order!.shippingCompany}): ${ev.externalStatus}`,
-          subtitle: ev.reason || (ev.trackingNumber ? `بوليصة ${ev.trackingNumber}` : undefined),
+          title: `تحديث شركة الشحن (${ev.carrier || order!.shippingCompany}): ${ev.externalStatus}`,
+          subtitle: ev.reason || (ev.trackingNumber ? `بوليصة #${ev.trackingNumber}` : undefined),
           date: String(ev.eventAt || ev.receivedAt || '').slice(0, 10),
+          timestampIso: ev.eventAt || ev.receivedAt,
+          trackingNumber: ev.trackingNumber || waybillNumber || undefined,
+          reference: ev.trackingNumber || waybillNumber || undefined,
+          actor: ev.carrier || order!.shippingCompany,
           status: 'info'
         });
       });
@@ -678,6 +995,7 @@ export function buildOrder360Dossier(params: {
         title: `تواصل واتساب مع العميل (${order.whatsappLogs.length} رسالة)`,
         subtitle: (lastWa as any)?.templateName || (lastWa as any)?.message?.slice(0, 80),
         date: String((lastWa as any)?.sentAt || (lastWa as any)?.timestamp || '').slice(0, 10),
+        timestampIso: (lastWa as any)?.sentAt || (lastWa as any)?.timestamp,
         status: 'info'
       });
     }

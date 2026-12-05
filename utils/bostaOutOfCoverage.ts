@@ -341,15 +341,23 @@ export function resolveCanonicalGovernorate(rawValue?: string | null): string {
   return norm;
 }
 
-function escapeRegExp(str: string): string {
-  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+export function extractCanonicalGovernorateFromText(rawValue?: string | null): string {
+  const norm = normalizeArabicGeoText(rawValue);
+  if (!norm) return '';
+  for (const [canonical, aliases] of GOVERNORATE_CANONICAL_ENTRIES) {
+    for (const alias of aliases) {
+      if (norm === alias || containsWholePhrase(norm, alias)) {
+        return canonical;
+      }
+    }
+  }
+  return '';
 }
 
 function containsWholePhrase(normalizedHaystack: string, normalizedNeedle: string): boolean {
   if (!normalizedHaystack || !normalizedNeedle) return false;
   if (normalizedHaystack === normalizedNeedle) return true;
-  const regex = new RegExp(`(?:^|\\s)${escapeRegExp(normalizedNeedle)}(?:$|\\s)`);
-  return regex.test(normalizedHaystack);
+  return ` ${normalizedHaystack} `.includes(` ${normalizedNeedle} `);
 }
 
 const AMBIGUOUS_GENERIC_TERMS = new Set([
@@ -532,7 +540,36 @@ function compileCoverageEntry(item: BostaCoverageAreaItem): CompiledOutOfCoverag
   };
 }
 
+let _cachedBostaCoverageMatcherKey = '';
+let _cachedBostaCoverageMatcher: {
+  match: (input: {
+    governorate?: string | null;
+    city?: string | null;
+    shippingArea?: string | null;
+    customerAddress?: string | null;
+  }) => BostaCoverageMatchResult[];
+  hasMatch: (input: {
+    governorate?: string | null;
+    city?: string | null;
+    shippingArea?: string | null;
+    customerAddress?: string | null;
+  }) => boolean;
+} | null = null;
+
 export function createBostaOutOfCoverageMatcher(bostaConfig?: Partial<BostaConfig> | null) {
+  const coveredKey = Array.isArray(bostaConfig?.coveredDefaultAreaIds)
+    ? bostaConfig!.coveredDefaultAreaIds!.join(',')
+    : '';
+  const customKey = Array.isArray(bostaConfig?.customOutOfCoverageAreas)
+    ? bostaConfig!.customOutOfCoverageAreas!
+        .map((x) => `${x.id}|${x.governorate}|${x.center}|${x.area}`)
+        .join(';')
+    : '';
+  const cacheKey = `${coveredKey}::${customKey}`;
+  if (_cachedBostaCoverageMatcher && _cachedBostaCoverageMatcherKey === cacheKey) {
+    return _cachedBostaCoverageMatcher;
+  }
+
   const allOutItems = mergeBostaCoverageAreas(bostaConfig).filter((item) => !item.isCovered);
   const byGov = new Map<string, CompiledOutOfCoverageEntry[]>();
   const globalEntries: CompiledOutOfCoverageEntry[] = [];
@@ -628,7 +665,7 @@ export function createBostaOutOfCoverageMatcher(bostaConfig?: Partial<BostaConfi
     customerAddress?: string | null;
   }): BostaCoverageMatchResult[] => {
     const rawGov = input.governorate || input.shippingArea || '';
-    const normGov = resolveCanonicalGovernorate(rawGov);
+    const normGov = resolveCanonicalGovernorate(rawGov) || extractCanonicalGovernorateFromText(input.customerAddress);
     const normCity = normalizeArabicGeoText(input.city);
     const normAddr = normalizeArabicGeoText(input.customerAddress);
     const combinedLocationText = [normCity, normAddr].filter(Boolean).join(' ');
@@ -649,7 +686,7 @@ export function createBostaOutOfCoverageMatcher(bostaConfig?: Partial<BostaConfi
     customerAddress?: string | null;
   }): boolean => {
     const rawGov = input.governorate || input.shippingArea || '';
-    const normGov = resolveCanonicalGovernorate(rawGov);
+    const normGov = resolveCanonicalGovernorate(rawGov) || extractCanonicalGovernorateFromText(input.customerAddress);
     const normCity = normalizeArabicGeoText(input.city);
     const normAddr = normalizeArabicGeoText(input.customerAddress);
     const combinedLocationText = [normCity, normAddr].filter(Boolean).join(' ');
@@ -663,7 +700,10 @@ export function createBostaOutOfCoverageMatcher(bostaConfig?: Partial<BostaConfi
     return false;
   };
 
-  return { match, hasMatch };
+  const matcher = { match, hasMatch };
+  _cachedBostaCoverageMatcherKey = cacheKey;
+  _cachedBostaCoverageMatcher = matcher;
+  return matcher;
 }
 
 export function findBostaOutOfCoverageMatches(
@@ -676,6 +716,95 @@ export function findBostaOutOfCoverageMatches(
   bostaConfig?: Partial<BostaConfig> | null
 ): BostaCoverageMatchResult[] {
   return createBostaOutOfCoverageMatcher(bostaConfig).match(input);
+}
+
+export interface LiveBostaUnavailableMatch {
+  districtId: string;
+  governorate: string;
+  zone: string;
+  district: string;
+  matchedIn: 'city' | 'address';
+}
+
+export function findLiveBostaUnavailableDistrictMatches(
+  input: {
+    governorate?: string | null;
+    city?: string | null;
+    shippingArea?: string | null;
+    customerAddress?: string | null;
+  },
+  unavailableDistricts: Array<{
+    _id?: string;
+    districtId?: string;
+    cityNameAr?: string;
+    cityOtherName?: string;
+    cityName?: string;
+    zoneNameAr?: string;
+    zoneOtherName?: string;
+    zoneName?: string;
+    districtNameAr?: string;
+    districtOtherName?: string;
+    districtName?: string;
+    dropOffAvailability?: boolean;
+  }>
+): LiveBostaUnavailableMatch[] {
+  if (!Array.isArray(unavailableDistricts) || unavailableDistricts.length === 0) return [];
+  const rawGov = input.governorate || input.shippingArea || '';
+  const normGov =
+    resolveCanonicalGovernorate(rawGov) || extractCanonicalGovernorateFromText(input.customerAddress);
+  const normCity = normalizeArabicGeoText(input.city);
+  const normAddr = normalizeArabicGeoText(input.customerAddress);
+  if (!normCity && !normAddr) return [];
+
+  const combinedText = [normCity, normAddr].filter(Boolean).join(' ');
+  const seen = new Set<string>();
+  const results: LiveBostaUnavailableMatch[] = [];
+
+  for (const d of unavailableDistricts) {
+    if (d.dropOffAvailability !== false) continue;
+    const distLabel = String(d.districtNameAr || d.districtOtherName || d.districtName || '').trim();
+    const zoneLabel = String(d.zoneNameAr || d.zoneOtherName || d.zoneName || '').trim();
+    const govLabel = String(d.cityNameAr || d.cityOtherName || d.cityName || '').trim();
+    const distGov = resolveCanonicalGovernorate(govLabel);
+
+    // Require matching governorate if a governorate is known (prevents cross-governorate false alerts)
+    if (normGov && distGov && normGov !== distGov) continue;
+
+    const normDist = normalizeArabicGeoText(distLabel);
+    const normZone = normalizeArabicGeoText(zoneLabel);
+    if (!normDist || normDist.length < 4) continue;
+
+    const isAmbiguous =
+      AMBIGUOUS_GENERIC_TERMS.has(normDist) ||
+      isGenericVillageNumber(normDist) ||
+      normDist.length <= 4;
+
+    const inCity = containsWholePhrase(normCity, normDist);
+    const inAddr = containsWholePhrase(normAddr, normDist);
+    if (!inCity && !inAddr) continue;
+
+    // For short/generic names, require zone or exact governorate context
+    if (isAmbiguous) {
+      const hasZone = Boolean(normZone && containsWholePhrase(combinedText, normZone));
+      if (!hasZone && !(inCity && normGov && distGov && normGov === distGov)) continue;
+    }
+
+    const id = String(d.districtId || d._id || `${distGov}_${normDist}`);
+    if (seen.has(id)) continue;
+    seen.add(id);
+
+    results.push({
+      districtId: id,
+      governorate: govLabel,
+      zone: zoneLabel,
+      district: distLabel,
+      matchedIn: inCity ? 'city' : 'address',
+    });
+
+    if (results.length >= 4) break;
+  }
+
+  return results;
 }
 
 export function isBostaCarrierName(carrierName?: string | null): boolean {

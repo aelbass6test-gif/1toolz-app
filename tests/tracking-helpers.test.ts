@@ -3,8 +3,10 @@ import {
   buildCustomerWhatsAppMessage,
   extractNormalizedTimeline,
   extractTrackingSummary,
+  formatArabicPromiseDate,
   getOrderCarrierExceptionAlert,
   resolveOrderAttemptsInfo,
+  translateBostaExceptionCode,
   translateBostaExceptionReason,
   translateCarrierStatus,
 } from '../utils/trackingHelpers';
@@ -229,6 +231,46 @@ const deliveredOrderAlert = getOrderCarrierExceptionAlert({
   bostaReason: 'Customer postponed',
 } as any);
 assert.equal(deliveredOrderAlert.hasAlert, false);
+
+// 11. Official Bosta exceptionCode translation, DD-MM-YYYY promise dates, OTP confirmation, & COD diff
+assert.equal(translateBostaExceptionCode(1)?.arabic, 'العميل لا يرد على الهاتف');
+assert.equal(translateBostaExceptionCode(6)?.categoryLabel, 'تأجيل عميل');
+assert.ok(formatArabicPromiseDate('23-02-2027').length > 0);
+
+const otpAndCodSummary = extractTrackingSummary(
+  {
+    _id: 'bosta_otp_1',
+    trackingNumber: '55443322',
+    type: 'EXCHANGE',
+    isConfirmedDelivery: true,
+    cod: 480,
+    state: { value: 'Delivered', code: 45 },
+  },
+  {
+    id: 'ord-otp-1',
+    status: 'تم_الاستبدال',
+    totalPrice: 500,
+    bostaWebhookCollectedCod: 480,
+    bostaWebhookCodDiff: -20,
+    bostaIsConfirmedDelivery: true,
+    bostaDeliveryType: 'EXCHANGE',
+  } as any
+);
+assert.equal(otpAndCodSummary.isConfirmedDelivery, true);
+assert.equal(otpAndCodSummary.deliveryType, 'EXCHANGE');
+assert.equal(otpAndCodSummary.webhookCollectedCod, 480);
+assert.equal(otpAndCodSummary.webhookCodDiff, -20);
+
+const codeOnlyAlert = getOrderCarrierExceptionAlert({
+  id: 'ord-exc-code-only',
+  status: 'مؤجل',
+  shippingCompany: 'بوسطة',
+  bostaExceptionCode: 9,
+} as any);
+assert.equal(codeOnlyAlert.hasAlert, true);
+assert.equal(codeOnlyAlert.exceptionCode, 9);
+assert.equal(codeOnlyAlert.exceptionCategoryLabel, 'توفير كاش');
+assert.equal(codeOnlyAlert.reasonText, 'مبلغ التحصيل غير متوفر مع العميل حالياً');
 
 console.log('tracking-helpers tests passed');
 

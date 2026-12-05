@@ -95,6 +95,9 @@ import {
   DEFAULT_ZONE_RATE_CONFIG,
   exportCodClaimWorkbook,
   InternalFraudCategory,
+  isCustomerReturnPickupShipmentType,
+  isExchangeShipmentType,
+  isPickAndChooseShipmentType,
   LinkedCashoutAdjustmentItem,
   normalizeTrackingCode,
   parseExcelOrCsvFiles,
@@ -3611,14 +3614,95 @@ export default function CodHunterWorkspace({
         return;
       }
       const incomingNames = new Set(parsed.map(f => f.fileName.trim().toLowerCase()));
-      const remainingOld = uploadedFiles.filter(
+      const sameNameRemovedCount = uploadedFiles.filter(f =>
+        incomingNames.has(f.fileName.trim().toLowerCase())
+      ).length;
+      const remainingAfterName = uploadedFiles.filter(
         f => !incomingNames.has(f.fileName.trim().toLowerCase())
       );
+
+      const extractRowKeysForMerge = (file: UploadedSheetFile): Set<string> => {
+        const keys = new Set<string>();
+        const keyCols =
+          file.role === 'transactions'
+            ? ['transactions id', 'transaction id', 'المعرف']
+            : [
+                'order id',
+                'tracking number',
+                'tracking',
+                'waybill',
+                'بوليصة',
+                'رقم الشحنة',
+                'business reference number',
+                'business reference'
+              ];
+        file.rows.forEach(entry => {
+          const raw = entry.raw;
+          for (const k of Object.keys(raw)) {
+            const low = k.trim().toLowerCase();
+            if (keyCols.some(pat => low === pat || low.includes(pat))) {
+              const norm = normalizeTrackingCode(raw[k]);
+              if (norm) {
+                keys.add(norm);
+                return;
+              }
+            }
+          }
+        });
+        return keys;
+      };
+
+      const mergeableRoles = new Set<UploadedSheetRole>([
+        'cash_cycles',
+        'bosta_orders',
+        'warehouse_orders',
+        'transactions'
+      ]);
+      const incomingKeysByRole = new Map<UploadedSheetRole, Set<string>>();
+      parsed.forEach(pf => {
+        if (!mergeableRoles.has(pf.role)) return;
+        const bucket = incomingKeysByRole.get(pf.role) || new Set<string>();
+        extractRowKeysForMerge(pf).forEach(k => bucket.add(k));
+        incomingKeysByRole.set(pf.role, bucket);
+      });
+
+      let supersededFileCount = sameNameRemovedCount;
+      const overlappingKeys = new Set<string>();
+      const remainingOld = remainingAfterName.filter(oldFile => {
+        const incomingKeys = incomingKeysByRole.get(oldFile.role);
+        if (!incomingKeys || incomingKeys.size === 0) return true;
+        const oldKeys = extractRowKeysForMerge(oldFile);
+        if (oldKeys.size === 0) return true;
+        let matched = 0;
+        oldKeys.forEach(k => {
+          if (incomingKeys.has(k)) {
+            matched += 1;
+            overlappingKeys.add(k);
+          }
+        });
+        if (matched === oldKeys.size) {
+          supersededFileCount += 1;
+          return false;
+        }
+        return true;
+      });
+
       const nextFiles = [...remainingOld, ...parsed];
       setUploadedFiles(nextFiles);
       const totalRows = parsed.reduce((s, f) => s + f.rows.length, 0);
       const roleSummary = parsed.map(f => ROLE_LABELS[f.role]).join('، ');
-      notify(`تم تحميل ${parsed.length} ملف (${totalRows.toLocaleString('en-US')} صف) — ${roleSummary}`, 'success');
+      const mergeSuffix =
+        supersededFileCount > 0 && overlappingKeys.size > 0
+          ? ` · استبدال ${supersededFileCount} ملف قديم + تحديث ${overlappingKeys.size.toLocaleString('en-US')} شحنة`
+          : supersededFileCount > 0
+          ? ` · تم استبدال ${supersededFileCount} نسخة أقدم تلقائياً`
+          : overlappingKeys.size > 0
+          ? ` · تم تحديث ${overlappingKeys.size.toLocaleString('en-US')} شحنة للأحدث ودمج الإضافي`
+          : '';
+      notify(
+        `تم تحميل ${parsed.length} ملف (${totalRows.toLocaleString('en-US')} صف) — ${roleSummary}${mergeSuffix}`,
+        'success'
+      );
       if ((parsedPdf.length > 0 || parsedImages.length > 0) && parsedSheets.length === 0) {
         setWorkspaceView('audit');
         setActiveTab('cashout_audit');
@@ -3932,6 +4016,12 @@ export default function CodHunterWorkspace({
         (r.matchedOrder?.orderNumber || '').toLowerCase().includes(q) ||
         (r.matchedOrder?.customerName || '').toLowerCase().includes(q) ||
         (r.matchedOrder?.customerPhone || '').toLowerCase().includes(q) ||
+        (r.sheetType || '').toLowerCase().includes(q) ||
+        (r.oldType || '').toLowerCase().includes(q) ||
+        (r.isExchangeShipment ? 'تبديل استبدال exchange' : '').includes(q) ||
+        (r.isCustomerReturnPickup ? 'استرجاع إسترجاع ارجاع صيانة crp customer return pickup' : '').includes(q) ||
+        (r.isCarrierOnlinePayment || (r.onlinePaymentAmount || 0) > 0 ? 'أونلاين اونلاين فيزا كارت online card visa' : '').includes(q) ||
+        ((r.pointsCreditsUsed || 0) > 0 ? 'نقاط النقاط بونص points credits' : '').includes(q) ||
         r.phoneRaw.toLowerCase().includes(q)
       );
     });
@@ -4263,7 +4353,10 @@ export default function CodHunterWorkspace({
         (item.customerPhone || '').toLowerCase().includes(q) ||
         (item.brandName || '').toLowerCase().includes(q) ||
         (item.dropoffCity || '').toLowerCase().includes(q) ||
+        (item.shipmentType || '').toLowerCase().includes(q) ||
         (item.exceptionReason || '').toLowerCase().includes(q) ||
+        (item.translatedExceptionReason || '').toLowerCase().includes(q) ||
+        (item.reasonSummary || '').toLowerCase().includes(q) ||
         (item.matchedOrder?.orderNumber || '').toLowerCase().includes(q)
     );
   }, [auditResult.zeroAttemptReturns, q]);
@@ -4288,6 +4381,8 @@ export default function CodHunterWorkspace({
         (item.customerName || '').toLowerCase().includes(q) ||
         (item.customerPhone || '').toLowerCase().includes(q) ||
         (item.dropoffCity || '').toLowerCase().includes(q) ||
+        item.orderType.toLowerCase().includes(q) ||
+        'تبديل استبدال exchange'.includes(q) ||
         item.reasonSummary.toLowerCase().includes(q)
     );
   }, [auditResult.exchangeAudits, q]);
@@ -4686,13 +4781,16 @@ export default function CodHunterWorkspace({
       id: 'exchange_audits',
       group: 'audits',
       label: 'الاستبدال والجزئي',
-      count: auditResult.totals.exchangeIssueCount,
+      count:
+        auditResult.totals.exchangeIssueCount > 0
+          ? auditResult.totals.exchangeIssueCount
+          : auditResult.exchangeAudits.length,
       accent:
         auditResult.totals.exchangeIssueCount > 0
           ? 'text-amber-600 dark:text-amber-400'
-          : 'text-emerald-600 dark:text-emerald-400',
+          : 'text-indigo-600 dark:text-indigo-400',
       isAlert: auditResult.totals.exchangeIssueCount > 0,
-      hidden: uploadedFiles.length === 0
+      hidden: uploadedFiles.length === 0 && auditResult.exchangeAudits.length === 0
     },
     {
       id: 'customer_risk',
@@ -4892,6 +4990,104 @@ export default function CodHunterWorkspace({
     auditResult.totals.exchangeIssueCount +
     auditResult.pickupRequestsSummary.crossBrandSwapCount +
     forensicAlertsCount;
+
+  const renderShipmentTypeChip = (
+    row: Pick<
+      SheetAuditRow,
+      | 'sheetType'
+      | 'oldType'
+      | 'isExchangeShipment'
+      | 'isCustomerReturnPickup'
+      | 'isCarrierOnlinePayment'
+      | 'onlinePaymentAmount'
+      | 'pointsCreditsUsed'
+      | 'codFeeDifferenceDeducted'
+      | 'pointsUsageMode'
+      | 'matchedOrder'
+    >
+  ) => {
+    const isExch =
+      Boolean(row.isExchangeShipment) ||
+      isExchangeShipmentType(
+        row.sheetType,
+        row.oldType,
+        row.matchedOrder?.shipmentType,
+        row.matchedOrder?.orderType,
+        row.matchedOrder?.bostaDeliveryType
+      );
+    const isCrp =
+      !isExch &&
+      (Boolean(row.isCustomerReturnPickup) ||
+        isCustomerReturnPickupShipmentType(
+          row.sheetType,
+          row.oldType,
+          row.matchedOrder?.shipmentType,
+          row.matchedOrder?.orderType,
+          row.matchedOrder?.bostaDeliveryType
+        ));
+    const isOnline =
+      Boolean(row.isCarrierOnlinePayment) || (row.onlinePaymentAmount || 0) > 0;
+    const pointsUsed = row.pointsCreditsUsed || 0;
+
+    if (!isExch && !isCrp && !isOnline && pointsUsed <= 0) return null;
+    const isPartial = isExch && isPickAndChooseShipmentType(row.sheetType, row.oldType);
+    return (
+      <div className="flex flex-wrap items-center gap-1 mt-0.5">
+        {isExch && (
+          <span
+            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-black ${
+              isPartial
+                ? 'bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800'
+                : 'bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800'
+            }`}
+            title={
+              row.oldType && row.oldType !== row.sheetType
+                ? `النوع السابق بالشيت: ${row.oldType}`
+                : row.sheetType || 'EXCHANGE'
+            }
+          >
+            <span>{isPartial ? '📦 تسليم جزئي' : '🔄 تبديل'}</span>
+          </span>
+        )}
+        {isCrp && (
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-black bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800"
+            title={
+              row.oldType && row.oldType !== row.sheetType
+                ? `النوع السابق بالشيت: ${row.oldType}`
+                : row.sheetType || 'Customer Return Pickup'
+            }
+          >
+            <span>↩️ استرجاع من العميل</span>
+          </span>
+        )}
+        {isOnline && (
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-black bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800"
+            title="العميل دفع لشركة الشحن أونلاين / بالبطاقة"
+          >
+            <span>💳 دفع أونلاين</span>
+          </span>
+        )}
+        {pointsUsed > 0 && (
+          <span
+            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-black bg-violet-100 dark:bg-violet-950/70 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800"
+            title={
+              row.pointsUsageMode === 'partial_points_cod_diff'
+                ? `خصم من النقاط (${formatEgp(pointsUsed)}) + فرق المصاريف من المبلغ المحصل (${formatEgp(row.codFeeDifferenceDeducted || 0)})`
+                : `خصم مصاريف الشحنة من رصيد النقاط (${formatEgp(pointsUsed)})`
+            }
+          >
+            <span>
+              {row.pointsUsageMode === 'partial_points_cod_diff'
+                ? '⭐ نقاط + فرق من التحصيل'
+                : '⭐ خصم نقاط'}
+            </span>
+          </span>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div
@@ -8092,8 +8288,9 @@ export default function CodHunterWorkspace({
                           </td>
                         )}
                         <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="font-mono tabular-nums font-black text-slate-900 dark:text-white">
-                            {row.trackingKey}
+                          <div className="font-mono tabular-nums font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                            <span>{row.trackingKey}</span>
+                            {renderShipmentTypeChip(row)}
                           </div>
                           <div className="text-[11px] text-slate-500">
                             {row.fileName} (صف {row.rowIndex})
@@ -8335,7 +8532,10 @@ export default function CodHunterWorkspace({
                           </td>
                         )}
                         <td className="py-3 px-3 whitespace-nowrap">
-                          <div className="font-mono tabular-nums font-bold">{row.trackingKey}</div>
+                          <div className="font-mono tabular-nums font-bold flex items-center gap-1.5">
+                            <span>{row.trackingKey}</span>
+                            {renderShipmentTypeChip(row)}
+                          </div>
                           {row.matchedOrder &&
                             renderOrderTrigger(
                               row.matchedOrder,
@@ -8513,7 +8713,10 @@ export default function CodHunterWorkspace({
                   {filteredNotCollectedCustomer.map(row => (
                     <tr key={row.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <div className="font-mono tabular-nums font-bold">{row.trackingKey}</div>
+                        <div className="font-mono tabular-nums font-bold flex items-center gap-1.5">
+                          <span>{row.trackingKey}</span>
+                          {renderShipmentTypeChip(row)}
+                        </div>
                         {row.matchedOrder &&
                           renderOrderTrigger(
                             row.matchedOrder,
@@ -9309,8 +9512,27 @@ export default function CodHunterWorkspace({
                         }
                       >
                         <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="font-mono tabular-nums font-black text-slate-900 dark:text-white">
-                            {item.trackingKey}
+                          <div className="font-mono tabular-nums font-black text-slate-900 dark:text-white flex items-center gap-1.5">
+                            <span>{item.trackingKey}</span>
+                            {isExchangeShipmentType(
+                              item.orderType,
+                              item.matchedOrder?.shipmentType,
+                              item.matchedOrder?.orderType,
+                              item.matchedOrder?.bostaDeliveryType
+                            ) ? (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-black bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                                {isPickAndChooseShipmentType(item.orderType) ? '📦 جزئي' : '🔄 تبديل'}
+                              </span>
+                            ) : isCustomerReturnPickupShipmentType(
+                                item.orderType,
+                                item.matchedOrder?.shipmentType,
+                                item.matchedOrder?.orderType,
+                                item.matchedOrder?.bostaDeliveryType
+                              ) ? (
+                              <span className="inline-flex items-center px-1.5 py-0.5 rounded text-[10px] font-black bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                                ↩️ استرجاع من العميل
+                              </span>
+                            ) : null}
                           </div>
                           {item.matchedOrder &&
                             renderOrderTrigger(
@@ -9698,6 +9920,17 @@ export default function CodHunterWorkspace({
                               {item.sheetCashoutId}
                             </div>
                           )}
+                          {item.isPickAndChoose ? (
+                            <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black bg-sky-100 dark:bg-sky-950/60 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                              <span>📦 توصيل جزئي</span>
+                              <span className="font-mono text-[9px] opacity-80">(PICK_AND_CHOOSE)</span>
+                            </div>
+                          ) : item.isExchangeShipment ? (
+                            <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black bg-purple-100 dark:bg-purple-950/60 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800">
+                              <span>🔄 استبدال</span>
+                              <span className="font-mono text-[9px] opacity-80">(EXCHANGE)</span>
+                            </div>
+                          ) : null}
                         </td>
                         <td className="py-3 px-3">
                           <div className="font-bold text-slate-800 dark:text-slate-100">
@@ -9713,15 +9946,25 @@ export default function CodHunterWorkspace({
                           <div className="font-bold text-amber-700 dark:text-amber-300">
                             {item.sheetStatus}
                           </div>
+                          {item.isOutOfCoverage && (
+                            <div className="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-black bg-rose-100 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+                              <span>⚠️ خارج نطاق التغطية (Out of coverage)</span>
+                            </div>
+                          )}
                           {item.exceptionReason && (
-                            <div className="text-[11px] text-slate-500 mt-0.5">{item.exceptionReason}</div>
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                              {item.translatedExceptionReason || item.exceptionReason}
+                            </div>
                           )}
                         </td>
                         <td className="py-3 px-3 text-center font-mono tabular-nums whitespace-nowrap">
                           <span className="font-black text-rose-600 dark:text-rose-400">
                             {item.forwardAttempts} تسليم
                           </span>
-                          <div className="text-[10px] text-slate-500">الإجمالي: {item.totalAttempts}</div>
+                          <div className="text-[10px] text-slate-500">
+                            الإجمالي: {item.totalAttempts}
+                            {item.returnAttempts ? ` (مرتجع: ${item.returnAttempts})` : ''}
+                          </div>
                         </td>
                         <td
                           className={`py-3 px-3 text-left font-mono tabular-nums font-black whitespace-nowrap ${
@@ -9732,7 +9975,7 @@ export default function CodHunterWorkspace({
                         >
                           {item.shippingFeesDeducted > 0 ? formatEgp(item.shippingFeesDeducted) : '0 ج.م'}
                         </td>
-                        <td className="py-3 px-4 max-w-[270px] text-[11px] text-slate-600 dark:text-slate-300">
+                        <td className="py-3 px-4 max-w-[300px] text-[11px] text-slate-600 dark:text-slate-300">
                           {item.reasonSummary}
                         </td>
                       </tr>
@@ -10356,7 +10599,10 @@ export default function CodHunterWorkspace({
                     {filteredInTransitSheet.map(row => (
                       <tr key={row.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                         <td className="py-3 px-4 whitespace-nowrap">
-                          <div className="font-mono tabular-nums font-black">{row.trackingKey}</div>
+                          <div className="font-mono tabular-nums font-black flex items-center gap-1.5">
+                            <span>{row.trackingKey}</span>
+                            {renderShipmentTypeChip(row)}
+                          </div>
                           <div className="text-[11px] text-slate-500">
                             {row.sheetType || 'SEND'} {row.attemptsCount ? `· ${row.attemptsCount} محاولة` : ''}
                           </div>
@@ -11758,7 +12004,7 @@ export default function CodHunterWorkspace({
               </div>
 
               <div className="p-3 rounded-lg bg-rose-50/60 dark:bg-rose-950/25 border border-rose-200 dark:border-rose-900/50">
-                <div className="text-rose-700 dark:text-rose-300 text-[11px]">المسحوب من النقاط (تغليف)</div>
+                <div className="text-rose-700 dark:text-rose-300 text-[11px]">المسحوب من النقاط (شحن وتغليف)</div>
                 <div className="font-mono tabular-nums font-black text-base text-rose-600 dark:text-rose-400 mt-0.5">
                   -{formatEgp(auditResult.bostaCreditsSummary.totalSpentCredits)}
                 </div>
@@ -12316,7 +12562,10 @@ export default function CodHunterWorkspace({
                           </td>
                         )}
                         <td className="py-3 px-3 whitespace-nowrap">
-                          <div className="font-mono tabular-nums font-bold">{row.trackingKey}</div>
+                          <div className="font-mono tabular-nums font-bold flex items-center gap-1.5">
+                            <span>{row.trackingKey}</span>
+                            {renderShipmentTypeChip(row)}
+                          </div>
                           {row.matchedOrder ? (
                             renderOrderTrigger(
                               row.matchedOrder,
@@ -12390,7 +12639,10 @@ export default function CodHunterWorkspace({
                   {filteredDuplicates.map(row => (
                     <tr key={row.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
                       <td className="py-3 px-4 whitespace-nowrap">
-                        <div className="font-mono tabular-nums font-bold">{row.trackingKey}</div>
+                        <div className="font-mono tabular-nums font-bold flex items-center gap-1.5">
+                          <span>{row.trackingKey}</span>
+                          {renderShipmentTypeChip(row)}
+                        </div>
                         {row.matchedOrder &&
                           renderOrderTrigger(
                             row.matchedOrder,
@@ -12438,7 +12690,12 @@ export default function CodHunterWorkspace({
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                   {filteredNotFound.map(row => (
                     <tr key={row.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
-                      <td className="py-3 px-4 font-mono tabular-nums font-bold">{row.trackingKey}</td>
+                      <td className="py-3 px-4 font-mono tabular-nums font-bold whitespace-nowrap">
+                        <div className="flex items-center gap-1.5">
+                          <span>{row.trackingKey}</span>
+                          {renderShipmentTypeChip(row)}
+                        </div>
+                      </td>
                       <td className="py-3 px-3 font-mono tabular-nums text-slate-500">
                         {row.phoneRaw || '-'}
                       </td>
@@ -13206,6 +13463,9 @@ export default function CodHunterWorkspace({
         );
         const isRowReturned = (r: SheetAuditRow) => {
           const s = (r.sheetStatus || '').toLowerCase();
+          if (s.includes('exchanged') || s.includes('تم الاستبدال') || s.includes('تم التبديل')) {
+            return false;
+          }
           return (
             r.category === 'not_collected_customer' ||
             s.includes('return') ||
@@ -13213,7 +13473,7 @@ export default function CodHunterWorkspace({
             s.includes('fail') ||
             s.includes('مرتجع') ||
             s.includes('ملغي') ||
-            (r.sheetGrossAmount === 0 && r.sheetNetPayout <= 0)
+            (r.sheetGrossAmount === 0 && r.sheetNetPayout <= 0 && !r.isExchangeShipment)
           );
         };
         const getRowFormulaDelta = (r: SheetAuditRow) =>
@@ -14113,6 +14373,44 @@ export default function CodHunterWorkspace({
                   </div>
                   <h3 className="text-base font-black text-slate-900 dark:text-white font-mono tabular-nums mt-0.5 flex flex-wrap items-center gap-2">
                     <span>بوليصة {dossier360.waybillNumber || code}</span>
+                    {isExchangeShipmentType(
+                      sheetRow?.sheetType,
+                      sheetRow?.oldType,
+                      sheetRow?.isExchangeShipment ? 'EXCHANGE' : '',
+                      matchedOrder?.shipmentType,
+                      matchedOrder?.orderType,
+                      matchedOrder?.bostaDeliveryType
+                    ) && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-sans font-black bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                        {isPickAndChooseShipmentType(sheetRow?.sheetType, sheetRow?.oldType)
+                          ? '📦 تسليم جزئي'
+                          : '🔄 شحنة تبديل / استبدال'}
+                      </span>
+                    )}
+                    {(sheetRow?.isCustomerReturnPickup ||
+                      isCustomerReturnPickupShipmentType(
+                        sheetRow?.sheetType,
+                        sheetRow?.oldType,
+                        matchedOrder?.shipmentType,
+                        matchedOrder?.orderType,
+                        matchedOrder?.bostaDeliveryType
+                      )) && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-sans font-black bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                        ↩️ استرجاع من العميل (CRP / صيانة)
+                      </span>
+                    )}
+                    {(sheetRow?.isCarrierOnlinePayment || (sheetRow?.onlinePaymentAmount || 0) > 0) && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-sans font-black bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                        💳 دفع أونلاين لشركة الشحن
+                      </span>
+                    )}
+                    {(sheetRow?.pointsCreditsUsed || 0) > 0 && (
+                      <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-sans font-black bg-violet-100 dark:bg-violet-950/70 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800">
+                        {sheetRow?.pointsUsageMode === 'partial_points_cod_diff'
+                          ? '⭐ خصم نقاط + فرق من التحصيل'
+                          : '⭐ خصم شحنة من النقاط'}
+                      </span>
+                    )}
                     {(matchedOrder?.orderNumber || sheetRow?.businessRefKey) && (
                       <>
                         <span className="text-slate-300 dark:text-slate-700 font-sans">·</span>

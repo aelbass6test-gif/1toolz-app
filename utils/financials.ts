@@ -774,6 +774,7 @@ export const hasRealCarrierWaybill = (order: Order | null | undefined): boolean 
 export const isCancelledOrderWithShippingLoss = (order: Order | null | undefined): boolean => {
   if (!order || order.status !== 'ملغي') return false;
   if (order.shippingPointsRefundedAt) return false;
+  if ((order as any).bostaTerminatedBeforePickup) return false;
 
   const hasWaybill = hasRealCarrierWaybill(order);
 

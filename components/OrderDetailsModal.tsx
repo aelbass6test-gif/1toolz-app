@@ -6,7 +6,8 @@ import {
   FileText, DollarSign, Calculator, ChevronRight, Share2, Printer, 
   ExternalLink, Sparkles, History, Check, AlertTriangle, HelpCircle,
   TrendingUp, TrendingDown, Layers, FileSearch, ArrowDownRight, ArrowUpRight,
-  RotateCcw, RefreshCcw, MessageSquare, Zap, Loader2, Lock, FileSpreadsheet
+  RotateCcw, RefreshCcw, MessageSquare, Zap, Loader2, Lock, FileSpreadsheet, XCircle,
+  Search, Filter, ArrowUpDown, PhoneCall, Edit3
 } from 'lucide-react';
 import { Order, Settings, Wallet } from '../types';
 import { ORDER_STATUS_METADATA } from '../constants';
@@ -29,9 +30,26 @@ import { buildOrder360Dossier } from '../utils/orderOperations360';
 import { loadCodHunterState } from '../utils/codStorage';
 import { OrderOperationsTimelineView } from './OrderOperationsDossierModal';
 import { BankReceiptPreviewData, BankReceiptPreviewModal } from './BankReceiptPreviewModal';
-import { getActiveConfirmationProvider, isConfirmItEnabled, normalizeConfirmItStatus } from '../utils/confirmit';
+import { getActiveConfirmationProvider, isAkkedProviderEnabled, isConfirmItEnabled, isGenericConfirmItCancellationReason, isWhatsAppApiEnabled, normalizeConfirmItStatus, resolveOrderConfirmationState } from '../utils/confirmit';
+import { normalizeAkkedRemoteStatus } from '../utils/akked';
 import { canSendOrderConfirmation, getOrderCarrierActions, isSheetImportedOrder } from '../utils/orderActionRules';
 import { resolveOrderAttemptsInfo } from '../utils/trackingHelpers';
+
+const escapePrintHtml = (val: unknown): string =>
+  String(val ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+
+const formatWhatsAppPhone = (raw?: string | null): string => {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('01') && digits.length === 11) return `2${digits}`;
+  if (digits.startsWith('00')) return digits.slice(2);
+  return digits;
+};
 
 interface OrderDetailsModalProps {
   order: Order;
@@ -41,10 +59,13 @@ interface OrderDetailsModalProps {
   allOrders?: Order[];
   initialTab?: 'details' | 'financials' | 'tracking' | 'operations';
   onClose: () => void;
+  onEditOrder?: () => void;
   onAddTransaction?: (type: 'إيداع' | 'سحب', amount: number, note: string, category: any) => void;
   onSendWhatsAppAPI?: (templateId: string) => void;
   onSendToConfirmIt?: () => void;
   isConfirmItLoading?: boolean;
+  onSendToAkked?: () => void;
+  isAkkedLoading?: boolean;
 }
 
 export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({ 
@@ -55,17 +76,36 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   allOrders = [],
   initialTab = 'details',
   onClose,
+  onEditOrder,
   onAddTransaction,
   onSendWhatsAppAPI,
   onSendToConfirmIt,
-  isConfirmItLoading = false
+  isConfirmItLoading = false,
+  onSendToAkked,
+  isAkkedLoading = false
 }) => {
   const activeConfirmProvider = getActiveConfirmationProvider(settings);
+  const whatsappApiConnected = isWhatsAppApiEnabled(settings);
+  const confirmItConnected = isConfirmItEnabled(settings);
+  const akkedConnected = isAkkedProviderEnabled(settings);
   const confirmItRemote = normalizeConfirmItStatus(order.confirmItSync?.remoteStatus);
+  const confirmItHelpRequested = Boolean(order.confirmItSync?.helpRequested);
+  const confirmItHelpActive =
+    confirmItHelpRequested &&
+    confirmItRemote !== 'confirmed' &&
+    confirmItRemote !== 'cancelled' &&
+    order.status !== 'ملغي';
+  const resolvedCancelReason = String(order.cancellationReason || order.confirmItSync?.cancellationReason || '').trim();
+  const hasCustomCancelReason = Boolean(resolvedCancelReason && !isGenericConfirmItCancellationReason(resolvedCancelReason));
   const isConfirmItSentWaiting =
-    activeConfirmProvider === 'Confirm It' &&
+    confirmItConnected &&
     ['sent', 'already_exists'].includes(String(order.confirmItSync?.status || '')) &&
     !['confirmed', 'cancelled', 'unreachable'].includes(confirmItRemote);
+  const akkedRemote = normalizeAkkedRemoteStatus(order.akkedSync?.remoteStatus);
+  const isAkkedSentWaiting =
+    akkedConnected &&
+    order.akkedSync?.status === 'sent' &&
+    !['confirmed', 'cancelled'].includes(akkedRemote);
   const canSendConfirmActions = canSendOrderConfirmation(order);
   const carrierActions = getOrderCarrierActions(order);
   const isSheetImported = isSheetImportedOrder(order);
@@ -80,6 +120,12 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [showWhatsAppChatModal, setShowWhatsAppChatModal] = useState(false);
   const [previewedBankProof, setPreviewedBankProof] = useState<BankReceiptPreviewData | null>(null);
+  const [auditFilterCategory, setAuditFilterCategory] = useState<'all' | 'confirmation' | 'shipping' | 'status' | 'financial'>('all');
+  const [auditSearchQuery, setAuditSearchQuery] = useState('');
+  const [auditSortNewestFirst, setAuditSortNewestFirst] = useState(true);
+  const [isGeneratingPaylink, setIsGeneratingPaylink] = useState(false);
+  const [actionFeedback, setActionFeedback] = useState<{ type: 'success' | 'error' | 'info'; message: string; copyUrl?: string } | null>(null);
+  const [adjFeedback, setAdjFeedback] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
 
   const order360Dossier = useMemo(() => {
     const cloud = settings?.codCloudState;
@@ -92,6 +138,270 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
       settings
     });
   }, [order, settings, treasury, wallet]);
+
+  const effectiveWaybillNumber =
+    order.bostaTrackingNumber ||
+    order.waybillNumber ||
+    order.turboTrackingNumber ||
+    order360Dossier.waybillNumber ||
+    '';
+
+  const confirmationState = useMemo(
+    () => resolveOrderConfirmationState(order, effectiveWaybillNumber),
+    [order, effectiveWaybillNumber]
+  );
+
+  const isOrderConfirmedResolved = confirmationState.isConfirmed;
+  const confirmationBadgeText = confirmationState.label;
+
+  const unifiedAuditLogs = useMemo(() => {
+    const items: Array<{
+      id: string;
+      action: string;
+      details: string;
+      timestamp: string;
+      userEmail: string;
+      category: 'confirmation' | 'shipping' | 'status' | 'financial' | 'other';
+      tone: 'success' | 'danger' | 'warning' | 'info' | 'neutral';
+      waybillRef?: string;
+    }> = [];
+
+    const classify = (action: string, details: string): 'confirmation' | 'shipping' | 'status' | 'financial' | 'other' => {
+      const txt = `${action} ${details}`.toLowerCase();
+      if (txt.includes('بوليصة') || txt.includes('شحنة') || txt.includes('بوسطة') || txt.includes('تربو') || txt.includes('شحن')) {
+        return 'shipping';
+      }
+      if (txt.includes('confirm it') || txt.includes('akked') || txt.includes('أكد') || txt.includes('تأكيد') || txt.includes('طلب مساعدة')) {
+        return 'confirmation';
+      }
+      if (txt.includes('مالي') || txt.includes('سعر') || txt.includes('عربون') || txt.includes('خصم') || txt.includes('تحصيل')) {
+        return 'financial';
+      }
+      if (txt.includes('حالة') || txt.includes('تغيير') || txt.includes('إنشاء') || txt.includes('إلغاء')) {
+        return 'status';
+      }
+      return 'other';
+    };
+
+    const resolveLogTone = (
+      action: string,
+      details: string,
+      category: 'confirmation' | 'shipping' | 'status' | 'financial' | 'other'
+    ): 'success' | 'danger' | 'warning' | 'info' | 'neutral' => {
+      const combined = `${action} ${details}`;
+      const lower = combined.toLowerCase();
+      if (
+        action.includes('إلغاء') ||
+        action.includes('الغاء') ||
+        action.includes('ملغي') ||
+        action.includes('فشل') ||
+        action.includes('مرتجع') ||
+        lower.includes('cancel')
+      ) {
+        return 'danger';
+      }
+      if (
+        action.includes('طلب مساعدة') ||
+        combined.includes('طلب الدعم/المساعدة') ||
+        action.includes('لم يرد') ||
+        action.includes('تعذر')
+      ) {
+        return 'warning';
+      }
+      if (action.includes('إرسال') || action.includes('ارسال')) {
+        return 'info';
+      }
+      if (
+        category === 'confirmation' &&
+        (action.includes('تأكيد') || action.includes('مؤكد') || lower.includes('confirm'))
+      ) {
+        return 'success';
+      }
+      if (category === 'shipping') return 'info';
+      if (category === 'financial') return 'warning';
+      return 'neutral';
+    };
+
+    const rawAuditLogs = order.auditLogs || [];
+
+    // 1. Foundational creation entry if not already in auditLogs
+    const hasCreationInAudit = rawAuditLogs.some(l => String(l.action || '').includes('إنشاء الأوردر'));
+    if (!hasCreationInAudit) {
+      items.push({
+        id: `init_${order.id}`,
+        action: `إنشاء الأوردر #${order.orderNumber || order.id.slice(0, 6)}`,
+        details: `تم تسجيل طلب العميل ${order.customerName} (${order.customerPhone}) بقيمة إجمالية ${Number(order.totalPrice || order.productPrice || 0).toLocaleString()} ج.م — شركة الشحن: ${order.shippingCompany || 'بوسطة'}`,
+        timestamp: order.createdAt || order.date || new Date().toISOString(),
+        userEmail: order.createdBy || (order as any).createdByName || (order as any).salesEmployee || order.assignedToName || 'مدير المتجر',
+        category: 'status',
+        tone: 'info'
+      });
+    }
+
+    // 2. Confirm It / Akked events if not already explicitly logged in auditLogs
+    if (order.confirmItSync?.sentAt) {
+      const alreadyHasConfirmItSentAudit = rawAuditLogs.some(
+        l =>
+          (String(l.action || '').includes('إرسال') || String(l.action || '').includes('ارسال')) &&
+          (`${l.action || ''} ${l.details || ''}`.includes('Confirm It'))
+      );
+      if (!alreadyHasConfirmItSentAudit) {
+        items.push({
+          id: `ci_sent_${order.id}`,
+          action: 'إرسال الطلب إلى نظام التأكيد (Confirm It)',
+          details: order.confirmItSync.confirmItOrderId
+            ? `تم إرسال الطلب لتأكيد العميل تلقائياً عبر Confirm It (رقم المرجع #${order.confirmItSync.confirmItOrderId})`
+            : 'تم إرسال الطلب لتأكيد العميل عبر Confirm It',
+          timestamp: order.confirmItSync.sentAt,
+          userEmail: 'Confirm It API',
+          category: 'confirmation',
+          tone: 'info'
+        });
+      }
+    }
+    if (confirmItHelpRequested) {
+      const alreadyHasHelpAudit = rawAuditLogs.some(
+        l => String(l.action || '').includes('طلب مساعدة') || String(l.details || '').includes('طلب الدعم/المساعدة')
+      );
+      if (!alreadyHasHelpAudit) {
+        items.push({
+          id: `ci_help_${order.id}`,
+          action: 'العميل طلب مساعدة على واتساب (Confirm It)',
+          details: order.confirmItSync?.helpMessage
+            ? `طلب العميل المساعدة عبر واتساب Confirm It: ${order.confirmItSync.helpMessage}`
+            : 'طلب العميل المساعدة أو التواصل مع الدعم عبر واتساب Confirm It',
+          timestamp: order.confirmItSync?.helpRequestedAt || order.confirmItSync?.remoteUpdatedAt || order.updatedAt || order.date,
+          userEmail: 'Confirm It Bot',
+          category: 'confirmation',
+          tone: 'warning'
+        });
+      }
+    }
+    if (confirmItRemote === 'confirmed' || confirmItRemote === 'cancelled') {
+      const alreadyHasConfirmItOutcomeAudit = rawAuditLogs.some(l => {
+        const act = String(l.action || '');
+        const combined = `${act} ${l.details || ''}`;
+        if (!combined.includes('Confirm It')) return false;
+        return confirmItRemote === 'confirmed'
+          ? act.includes('تأكيد تلقائي') || act.includes('تأكيد الطلب')
+          : act.includes('إلغاء') || act.includes('الغاء');
+      });
+      if (!alreadyHasConfirmItOutcomeAudit) {
+        items.push({
+          id: `ci_res_${order.id}`,
+          action: confirmItRemote === 'confirmed' ? 'تأكيد الطلب عبر Confirm It ✓' : 'إلغاء الطلب عبر Confirm It ✕',
+          details:
+            confirmItRemote === 'confirmed'
+              ? 'قام العميل بتأكيد الطلب والعنوان عبر نظام Confirm It'
+              : hasCustomCancelReason
+              ? `طلب العميل إلغاء الأوردر عبر Confirm It — السبب: ${resolvedCancelReason}`
+              : 'طلب العميل إلغاء الأوردر عبر نظام Confirm It',
+          timestamp: order.confirmItSync?.remoteUpdatedAt || order.confirmedAt || order.updatedAt || order.date,
+          userEmail: 'Confirm It Webhook',
+          category: 'confirmation',
+          tone: confirmItRemote === 'confirmed' ? 'success' : 'danger'
+        });
+      }
+    }
+    if (order.akkedSync?.sentAt) {
+      const alreadyHasAkkedSentAudit = rawAuditLogs.some(
+        l =>
+          (String(l.action || '').includes('إرسال') || String(l.action || '').includes('ارسال')) &&
+          (`${l.action || ''} ${l.details || ''}`.includes('Akked') || `${l.action || ''} ${l.details || ''}`.includes('أكد'))
+      );
+      if (!alreadyHasAkkedSentAudit) {
+        items.push({
+          id: `ak_sent_${order.id}`,
+          action: 'إرسال الطلب إلى تطبيق أكد (Akked)',
+          details: 'تم إرسال رسالة تأكيد الطلب التفاعلية للعميل عبر تطبيق أكد (Akked)',
+          timestamp: order.akkedSync.sentAt,
+          userEmail: 'Akked API',
+          category: 'confirmation',
+          tone: 'info'
+        });
+      }
+    }
+    if (akkedRemote === 'confirmed' || akkedRemote === 'cancelled') {
+      const alreadyHasAkkedOutcomeAudit = rawAuditLogs.some(l => {
+        const act = String(l.action || '');
+        const combined = `${act} ${l.details || ''}`;
+        if (!combined.includes('Akked') && !combined.includes('أكد')) return false;
+        return akkedRemote === 'confirmed'
+          ? act.includes('تأكيد تلقائي') || act.includes('تأكيد الطلب')
+          : act.includes('إلغاء') || act.includes('الغاء');
+      });
+      if (!alreadyHasAkkedOutcomeAudit) {
+        items.push({
+          id: `ak_res_${order.id}`,
+          action: akkedRemote === 'confirmed' ? 'تأكيد الطلب عبر أكد (Akked) ✓' : 'إلغاء الطلب عبر أكد (Akked) ✕',
+          details:
+            akkedRemote === 'confirmed'
+              ? 'قام العميل بتأكيد الطلب عبر رسالة واتساب التفاعلية (أكد)'
+              : 'قام العميل بإلغاء الطلب عبر تطبيق أكد',
+          timestamp: order.akkedSync?.remoteUpdatedAt || order.confirmedAt || order.updatedAt || order.date,
+          userEmail: 'Akked Webhook',
+          category: 'confirmation',
+          tone: akkedRemote === 'confirmed' ? 'success' : 'danger'
+        });
+      }
+    }
+
+    // 3. Explicit confirmationLogs
+    (order.confirmationLogs || []).forEach((clog, idx) => {
+      const act = `سجل تأكيد العميل (${clog.action})`;
+      const det = clog.notes || 'تم تسجيل محاولة/إجراء تأكيد مع العميل';
+      items.push({
+        id: `clog_${idx}_${clog.timestamp}`,
+        action: act,
+        details: det,
+        timestamp: clog.timestamp,
+        userEmail: clog.userName || 'موظف التأكيد',
+        category: 'confirmation',
+        tone: resolveLogTone(act, det, 'confirmation')
+      });
+    });
+
+    // 4. Existing auditLogs
+    rawAuditLogs.forEach((log, idx) => {
+      const act = log.action || 'إجراء بالنظام';
+      const det = log.details || '';
+      const cat = classify(act, det);
+      const wbMatch = det.match(/\b(\d{8,14})\b/);
+      items.push({
+        id: log.id || `alog_${idx}_${log.timestamp}`,
+        action: act,
+        details: det,
+        timestamp: log.timestamp,
+        userEmail: log.userEmail || log.userName || 'النظام التلقائي',
+        category: cat,
+        tone: resolveLogTone(act, det, cat),
+        waybillRef: wbMatch?.[1] || (cat === 'shipping' && effectiveWaybillNumber ? effectiveWaybillNumber : undefined)
+      });
+    });
+
+    // 5. Shipment timeline checkpoints
+    (order.shipmentTimeline || []).forEach((ev, idx) => {
+      const act = `تحديث شحن (${ev.carrier || order.shippingCompany}): ${ev.externalStatus}`;
+      const det = ev.reason || (ev.trackingNumber ? `تحديث حالة البوليصة رقم #${ev.trackingNumber}` : 'تحديث حالة الشحنة من شركة الشحن');
+      items.push({
+        id: `ship_ev_${idx}_${ev.eventAt}`,
+        action: act,
+        details: det,
+        timestamp: ev.eventAt || ev.receivedAt,
+        userEmail: `${ev.carrier || order.shippingCompany || 'شركة الشحن'} (${ev.source === 'webhook' ? 'Webhook' : 'تلقائي'})`,
+        category: 'shipping',
+        tone: resolveLogTone(act, det, 'shipping'),
+        waybillRef: ev.trackingNumber || effectiveWaybillNumber || undefined
+      });
+    });
+
+    return items.sort((a, b) => {
+      const ta = new Date(a.timestamp).getTime();
+      const tb = new Date(b.timestamp).getTime();
+      if (Number.isNaN(ta) || Number.isNaN(tb)) return 0;
+      return ta - tb;
+    });
+  }, [order, confirmItRemote, akkedRemote, confirmItHelpRequested, hasCustomCancelReason, resolvedCancelReason, effectiveWaybillNumber]);
 
   const handleOpenAttachedBankProof = async () => {
     const bp = order360Dossier.bankProof;
@@ -198,7 +508,42 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
     return accId;
   };
 
-  const { profit, loss, carrierFees, productCost: safeProductCost, netRevenue } = calculateOrderProfitLoss(order, settings);
+  const isOrderCancelled = order.status === 'ملغي';
+  const rawFinancials = calculateOrderProfitLoss(order, settings);
+  const previewDeliveredFinancials = useMemo(() => {
+    if (
+      rawFinancials.profit === 0 &&
+      rawFinancials.loss === 0 &&
+      !isOrderCancelled &&
+      !['مرتجع', 'فشل_التوصيل', 'تمت_الاعادة_لشركة_الشحن', 'مرتجع_بعد_الاستلام'].includes(order.status)
+    ) {
+      return calculateOrderProfitLoss({ ...order, status: 'تم_التوصيل' }, settings);
+    }
+    return null;
+  }, [order, settings, isOrderCancelled, rawFinancials.profit, rawFinancials.loss]);
+
+  const profit = isOrderCancelled
+    ? rawFinancials.loss > 0
+      ? -rawFinancials.loss
+      : rawFinancials.profit > 0
+      ? rawFinancials.profit
+      : 0
+    : previewDeliveredFinancials
+    ? previewDeliveredFinancials.profit - previewDeliveredFinancials.loss
+    : rawFinancials.profit > 0
+    ? rawFinancials.profit
+    : rawFinancials.loss > 0
+    ? -rawFinancials.loss
+    : order360Dossier.financials.trueNetProfit ?? 0;
+  const loss = rawFinancials.loss;
+  const carrierFees =
+    rawFinancials.carrierFees > 0
+      ? rawFinancials.carrierFees
+      : previewDeliveredFinancials?.carrierFees || order360Dossier.financials.carrierFees || Number(order.shippingFee || 0);
+  const safeProductCost =
+    rawFinancials.productCost > 0
+      ? rawFinancials.productCost
+      : previewDeliveredFinancials?.productCost || order360Dossier.financials.productCost || 0;
   const compAccountName = getCompensationAccountName();
   const effectiveCompAmount = order.compensationAmount || (isFlexShipCovered ? (order.flexShipFee || loss) : 0);
 
@@ -262,22 +607,51 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   const { applyReturnFee, returnFeeAmount } = getEffectiveReturnShippingFee(order, settings);
   const standardShippingFee = isAllInclusiveSheet ? actualSheetCarrierFee : safeShippingFee;
 
-  // Success rate calculations
+  // Success rate calculations (strictly over finalized deliveries vs returns — matching CustomerDeliveryRateBadge)
   let customerSuccessRate = -1;
   let customerCompleted = 0;
+  let customerFinalizedTotal = 0;
   let customerTotal = 0;
   if (allOrders && allOrders.length > 0 && order.customerPhone) {
-    const customerOrders = allOrders.filter(o => o.customerPhone === order.customerPhone);
+    const cleanTargetPhone = order.customerPhone.replace(/\D/g, '');
+    const targetLast8 = cleanTargetPhone.slice(-8);
+    const customerOrders = allOrders.filter(o => {
+      const p1 = (o.customerPhone || '').replace(/\D/g, '');
+      const p2 = (o.customerPhone2 || '').replace(/\D/g, '');
+      return (targetLast8.length >= 6 && ((p1 && p1.slice(-8) === targetLast8) || (p2 && p2.slice(-8) === targetLast8))) || o.customerPhone === order.customerPhone;
+    });
     if (customerOrders.length > 0) {
-        const successful = customerOrders.filter(o => ['تم_التوصيل', 'تم_التحصيل', 'مدفوعة', 'تم_توصيلها'].includes(o.status)).length;
-        customerSuccessRate = (successful / customerOrders.length) * 100;
-        customerCompleted = successful;
-        customerTotal = customerOrders.length;
+      customerTotal = customerOrders.length;
+      let delivered = 0;
+      let returned = 0;
+      customerOrders.forEach(o => {
+        const st = String(o.status || '').toLowerCase();
+        const wasDispatched = Boolean(
+          o.waybillNumber || o.bostaTrackingNumber || o.turboTrackingNumber ||
+          (o as any).trackingNumber || (o as any).shipmentId || (o as any).shippedAt
+        );
+        if (['تم_التوصيل', 'تم_التحصيل', 'مدفوعة', 'تم_توصيلها'].includes(o.status)) {
+          delivered++;
+        } else if (
+          ['مرتجع', 'فشل_التوصيل', 'تمت_الاعادة_لشركة_الشحن', 'مرتجع_بعد_الاستلام'].includes(o.status) ||
+          (o.status === 'ملغي' && wasDispatched) ||
+          st.includes('مرتجع') ||
+          st.includes('returned')
+        ) {
+          returned++;
+        }
+      });
+      customerCompleted = delivered;
+      customerFinalizedTotal = delivered + returned;
+      if (customerFinalizedTotal > 0) {
+        customerSuccessRate = (delivered / customerFinalizedTotal) * 100;
+      }
     }
   }
 
-  const successRateText = customerSuccessRate === -1 ? '' : (customerSuccessRate < 40 ? 'عميل نسبة استلامه منخفضة' : (customerSuccessRate > 80 ? 'عميل نشط وموثوق جداً' : 'نسبة استلام متوسطة'));
-  const successRateColor = customerSuccessRate === -1 ? '' : (customerSuccessRate < 40 ? 'text-rose-600 bg-rose-50 border-rose-200 dark:bg-rose-900/20 dark:text-rose-400 dark:border-rose-800' : (customerSuccessRate > 80 ? 'text-emerald-600 bg-emerald-50 border-emerald-200 dark:bg-emerald-900/20 dark:text-emerald-400 dark:border-emerald-800' : 'text-amber-600 bg-amber-50 border-amber-200 dark:bg-amber-900/20 dark:text-amber-400 dark:border-amber-800'));
+  const successRateText = customerSuccessRate === -1 ? '' : (customerSuccessRate < 50 ? 'عميل نسبة استلامه منخفضة' : (customerSuccessRate >= 75 ? 'عميل نشط وموثوق جداً' : 'نسبة استلام متوسطة'));
+  const successRateColor = customerSuccessRate === -1 ? '' : (customerSuccessRate < 50 ? 'text-rose-600 bg-rose-50 border-rose-200 dark:bg-rose-900/20 dark:text-rose-400 dark:border-rose-800' : (customerSuccessRate >= 75 ? 'text-emerald-600 bg-emerald-50 border-emerald-200 dark:bg-emerald-900/20 dark:text-emerald-400 dark:border-emerald-800' : 'text-amber-600 bg-amber-50 border-amber-200 dark:bg-amber-900/20 dark:text-amber-400 dark:border-amber-800'));
+  const canShowExchangeReturnActions = !['ملغي', 'في_انتظار_المكالمة', 'جاري_المراجعة', 'قيد_التنفيذ', 'مؤكد', 'مؤجل', 'مجدول'].includes(order.status);
 
   // Duplicate detection
   let duplicateOrder: Order | null = null;
@@ -329,7 +703,7 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   const isWalletSettled = order.paymentStatus === 'مدفوع';
   const isOrderCollected = ['تم_التحصيل', 'مدفوعة'].includes(order.status);
   const isOrderDelivered = ['تم_التوصيل', 'تم_توصيلها'].includes(order.status);
-  const isOrderFailedOrReturned = ['مرتجع', 'فشل_التوصيل', 'مرتجع_جزئي', 'ملغي', 'مؤرشف', 'مرتجع_بعد_الاستلام', 'تمت_الاعادة_لشركة_الشحن'].includes(order.status);
+  const isOrderFailedOrReturned = ['مرتجع', 'فشل_التوصيل', 'مرتجع_جزئي', 'مؤرشف', 'مرتجع_بعد_الاستلام', 'تمت_الاعادة_لشركة_الشحن'].includes(order.status);
 
   let walletMessage = '';
   let walletStatusStyle = '';
@@ -337,6 +711,11 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
   if (isWalletSettled) {
       walletMessage = 'تمت تسوية المستحقات وتحويلها بنجاح إلى حسابك ضمن الدورة المالية.';
       walletStatusStyle = 'emerald';
+  } else if (isOrderCancelled) {
+      walletMessage = loss > 0
+        ? `تم إلغاء الطلب مع قيد مصاريف شحن غير مستردة بقيمة ${loss.toLocaleString()} ج.م على المحفظة.`
+        : 'تم إلغاء هذا الطلب قبل التحصيل. لا توجد مستحقات أو أرباح مقيدة بالمحفظة.';
+      walletStatusStyle = loss > 0 ? 'rose' : 'slate';
   } else if (isOrderCollected) {
       walletMessage = 'تم التحصيل من العميل. المبلغ متوفر بمحفظتك وقيد الانتظار لدورة السحب النقدي القادمة.';
       walletStatusStyle = 'indigo';
@@ -398,7 +777,11 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
     }
   };
 
+  const isMoneyHashConfigured = Boolean(settings.moneyHashConfig?.isActive && (settings.moneyHashConfig as any)?.apiKey?.trim());
+
   const handleGenerateMoneyHashPaylink = async () => {
+    setActionFeedback(null);
+    setIsGeneratingPaylink(true);
     try {
       const mhConfig = settings.moneyHashConfig || DEFAULT_MONEYHASH_CONFIG;
       const res = await createMoneyHashIntent({
@@ -414,15 +797,31 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
 
       if (res.success && res.payUrl) {
         const waMsg = buildMoneyHashWhatsAppMessage(order, res.payUrl, settings.storeName || 'المتجر الإلكتروني');
-        const cleanPhone = (order.customerPhone || '').replace(/\D/g, '');
-        const targetPhone = cleanPhone.startsWith('01') ? '2' + cleanPhone : cleanPhone;
+        const targetPhone = formatWhatsAppPhone(order.customerPhone);
         const waUrl = `https://wa.me/${targetPhone}?text=${encodeURIComponent(waMsg)}`;
-        window.open(waUrl, '_blank');
+        try {
+          await navigator.clipboard.writeText(res.payUrl);
+        } catch {
+          // ignore clipboard permission issues
+        }
+        setActionFeedback({
+          type: 'success',
+          message: 'تم إنشاء رابط الدفع ونسخه تلقائياً — يمكنك إرساله مباشرة عبر واتساب.',
+          copyUrl: waUrl
+        });
       } else {
-        alert(res.message || 'تعذر إنشاء رابط الدفع. يرجى التأكد من تفعيل إعدادات MoneyHash وتوفير المفتاح السري.');
+        setActionFeedback({
+          type: 'error',
+          message: res.message || 'تعذر إنشاء رابط الدفع. يرجى التأكد من تفعيل إعدادات MoneyHash وتوفير المفتاح السري.'
+        });
       }
     } catch (err: any) {
-      alert('خطأ في إنشاء رابط الدفع: ' + (err.message || 'حاول مرة أخرى'));
+      setActionFeedback({
+        type: 'error',
+        message: 'خطأ في إنشاء رابط الدفع: ' + (err?.message || 'حاول مرة أخرى')
+      });
+    } finally {
+      setIsGeneratingPaylink(false);
     }
   };
 
@@ -434,30 +833,46 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
         
         {/* Executive Header Section */}
         <div className="bg-slate-50/80 dark:bg-[#0f1523]/80 backdrop-blur-xl border-b border-slate-200/80 dark:border-white/10 p-5 sm:p-6 flex flex-col gap-5">
-          <div className="flex justify-between items-start">
-            <div className="flex items-center gap-3">
+          <div className="flex justify-between items-start gap-3 flex-wrap">
+            <div className="flex items-center gap-2.5 flex-wrap">
               <button 
                 onClick={onClose} 
-                className="p-2.5 bg-white hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-rose-950/30 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 rounded-2xl transition-all shadow-sm border border-slate-200/60 dark:border-white/5 active:scale-95"
+                className="p-2.5 bg-white hover:bg-rose-50 dark:bg-slate-800 dark:hover:bg-rose-950/30 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 rounded-2xl transition-all shadow-sm border border-slate-200/60 dark:border-white/5 active:scale-95 cursor-pointer"
                 title="إغلاق النافذة"
               >
                 <X size={20} />
               </button>
               <button 
                 onClick={handlePrintSummary} 
-                className="flex items-center gap-2.5 px-4 py-2.5 bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 border border-slate-200/80 dark:border-white/10 rounded-2xl font-black text-slate-700 dark:text-slate-200 text-xs sm:text-sm transition-all shadow-sm hover:border-indigo-300 dark:hover:border-indigo-500/40 active:scale-95"
+                className="flex items-center gap-2.5 px-4 py-2.5 bg-white dark:bg-slate-800 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 border border-slate-200/80 dark:border-white/10 rounded-2xl font-black text-slate-700 dark:text-slate-200 text-xs sm:text-sm transition-all shadow-sm hover:border-indigo-300 dark:hover:border-indigo-500/40 active:scale-95 cursor-pointer"
               >
                 <Printer size={16} className="text-indigo-600 dark:text-indigo-400" />
                 <span>طباعة الفاتورة</span>
               </button>
-              <button 
-                onClick={handleGenerateMoneyHashPaylink} 
-                className="flex items-center gap-2 px-4 py-2.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white rounded-2xl font-black text-xs sm:text-sm transition-all shadow-md shadow-purple-600/20 active:scale-95 cursor-pointer"
-                title="إنشاء رابط دفع إلكتروني MoneyHash وإرساله للعميل عبر واتساب"
-              >
-                <Zap size={16} className="text-purple-200" />
-                <span>رابط دفع MoneyHash 💳</span>
-              </button>
+              {onEditOrder && !carrierActions.isSheetLocked && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    onEditOrder();
+                  }}
+                  className="flex items-center gap-2 px-4 py-2.5 bg-white dark:bg-slate-800 hover:bg-emerald-50 dark:hover:bg-emerald-950/30 border border-slate-200/80 dark:border-white/10 rounded-2xl font-black text-slate-700 dark:text-slate-200 text-xs sm:text-sm transition-all shadow-sm hover:border-emerald-300 dark:hover:border-emerald-500/40 active:scale-95 cursor-pointer"
+                >
+                  <Edit3 size={15} className="text-emerald-600 dark:text-emerald-400" />
+                  <span>تعديل الطلب</span>
+                </button>
+              )}
+              {isMoneyHashConfigured && !isOrderCancelled && order.paymentStatus !== 'مدفوع' && (
+                <button 
+                  onClick={handleGenerateMoneyHashPaylink}
+                  disabled={isGeneratingPaylink}
+                  className="flex items-center gap-2 px-4 py-2.5 bg-gradient-to-r from-purple-600 to-indigo-600 hover:from-purple-500 hover:to-indigo-500 text-white rounded-2xl font-black text-xs sm:text-sm transition-all shadow-md shadow-purple-600/20 active:scale-95 cursor-pointer disabled:opacity-60"
+                  title="إنشاء رابط دفع إلكتروني MoneyHash وإرساله للعميل عبر واتساب"
+                >
+                  {isGeneratingPaylink ? <Loader2 size={16} className="animate-spin text-purple-200" /> : <Zap size={16} className="text-purple-200" />}
+                  <span>{isGeneratingPaylink ? 'جاري إنشاء الرابط...' : 'رابط دفع MoneyHash'}</span>
+                </button>
+              )}
             </div>
             
             <div className="text-right">
@@ -492,9 +907,11 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                 <span className={`px-3 py-1 rounded-xl text-xs font-black shadow-xs border ${
                   order.paymentStatus === 'مدفوع' 
                     ? 'bg-emerald-500/10 text-emerald-600 border-emerald-500/20 dark:bg-emerald-500/20 dark:text-emerald-400' 
+                    : isOrderCancelled
+                    ? 'bg-slate-200/70 text-slate-600 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700'
                     : 'bg-amber-500/10 text-amber-600 border-amber-500/20 dark:bg-amber-500/20 dark:text-amber-400'
                 }`}>
-                  {order.paymentStatus === 'مدفوع' ? '✓ مدفوع ومسوى' : '⏳ بانتظار السداد'}
+                  {order.paymentStatus === 'مدفوع' ? '✓ مدفوع ومسوى' : isOrderCancelled ? '✕ ملغي — بدون سداد' : '⏳ بانتظار السداد'}
                 </span>
                 {isSheetImported && (
                   <span className="px-3 py-1 rounded-xl text-xs font-black shadow-xs bg-indigo-500/10 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 border border-indigo-500/25 flex items-center gap-1.5">
@@ -540,11 +957,9 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
             >
               <History size={16} />
               <span>تتبع الحالات وسجل التدقيق</span>
-              {order.auditLogs && order.auditLogs.length > 0 && (
-                <span className={`px-2 py-0.5 rounded-full text-[10px] ${activeTab === 'tracking' ? 'bg-white/20 text-white' : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300'}`}>
-                  {order.auditLogs.length}
-                </span>
-              )}
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono tabular-nums ${activeTab === 'tracking' ? 'bg-white/20 text-white' : 'bg-slate-100 dark:bg-slate-700 text-slate-600 dark:text-slate-300'}`}>
+                {unifiedAuditLogs.length}
+              </span>
             </button>
 
             <button 
@@ -557,12 +972,16 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
             >
               <Calculator size={16} />
               <span>معادلة الربح والخسارة المفصلة</span>
-              <span className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+              <span className={`px-2 py-0.5 rounded-full text-[10px] font-black font-mono tabular-nums ${
                 activeTab === 'financials' 
                   ? 'bg-white/20 text-white' 
+                  : isOrderCancelled && profit === 0
+                  ? 'bg-slate-200 text-slate-600 dark:bg-slate-700 dark:text-slate-300'
                   : profit >= 0 ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-900/30 dark:text-emerald-400' : 'bg-rose-100 text-rose-700 dark:bg-rose-900/30 dark:text-rose-400'
               }`}>
-                {profit >= 0 ? `+${profit.toFixed(0)}` : `${profit.toFixed(0)}`} ج.م
+                {isOrderCancelled && profit === 0
+                  ? '0 ج.م (ملغي)'
+                  : `${profit >= 0 ? `+${Number(profit.toFixed(1))}` : `${Number(profit.toFixed(1))}`} ج.م`}
               </span>
             </button>
 
@@ -598,6 +1017,39 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
             </button>
           </div>
         </div>
+
+        {actionFeedback && (
+          <div className={`px-6 py-3 border-b text-xs font-bold flex items-center justify-between gap-3 flex-row-reverse ${
+            actionFeedback.type === 'success'
+              ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-800 text-emerald-800 dark:text-emerald-200'
+              : actionFeedback.type === 'error'
+              ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-800 text-rose-800 dark:text-rose-200'
+              : 'bg-sky-50 dark:bg-sky-950/40 border-sky-200 dark:border-sky-800 text-sky-800 dark:text-sky-200'
+          }`}>
+            <div className="flex items-center gap-2 flex-row-reverse">
+              <span>{actionFeedback.message}</span>
+              {actionFeedback.copyUrl && (
+                <a
+                  href={actionFeedback.copyUrl}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-black"
+                >
+                  <ExternalLink size={12} />
+                  <span>فتح واتساب</span>
+                </a>
+              )}
+            </div>
+            <button
+              type="button"
+              onClick={() => setActionFeedback(null)}
+              className="p-1 rounded-lg hover:bg-black/5 dark:hover:bg-white/10 cursor-pointer"
+              aria-label="إغلاق الإشعار"
+            >
+              <X size={14} />
+            </button>
+          </div>
+        )}
 
         {/* Content Body */}
         <div className="flex-1 overflow-y-auto p-4 sm:p-6 md:p-8 custom-scrollbar bg-slate-50/50 dark:bg-[#070a12]/50">
@@ -670,17 +1122,19 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                 {/* Quick Communication Card */}
                 <div className="bg-white dark:bg-[#0f1523] rounded-[2rem] border border-slate-200/80 dark:border-white/10 p-6 shadow-sm flex flex-col sm:flex-row justify-between items-end sm:items-center gap-4">
                   <div className="flex flex-wrap items-center gap-2.5">
-                    <button
-                      onClick={() => setShowWhatsAppChatModal(true)}
-                      className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl shadow-md shadow-emerald-600/20 transition-all active:scale-95"
-                      title="عرض سجل ومحادثات ورسائل الواتساب لهذا الطلب"
-                    >
-                      <MessageSquare size={14} />
-                      <span>💬 محادثة ورسائل الواتساب</span>
-                    </button>
+                    {whatsappApiConnected && (
+                      <button
+                        onClick={() => setShowWhatsAppChatModal(true)}
+                        className="flex items-center gap-2 px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-black text-xs rounded-xl shadow-md shadow-emerald-600/20 transition-all active:scale-95"
+                        title="عرض سجل ومحادثات ورسائل الواتساب لهذا الطلب"
+                      >
+                        <MessageSquare size={14} />
+                        <span>💬 محادثة ورسائل الواتساب</span>
+                      </button>
+                    )}
 
                     <a 
-                      href={`https://wa.me/${order.customerPhone.replace(/\D/g, '')}?text=${encodeURIComponent(`مرحباً أستاذ ${order.customerName}، بخصوص طلبك رقم #${order.orderNumber || order.id.slice(0,6)} من متجرنا...`)}`} 
+                      href={`https://wa.me/${formatWhatsAppPhone(order.customerPhone)}?text=${encodeURIComponent(`مرحباً أستاذ ${order.customerName}، بخصوص طلبك رقم #${order.orderNumber || order.id.slice(0,6)} من متجرنا...`)}`} 
                       target="_blank" 
                       rel="noreferrer"
                       className="flex items-center gap-2 px-4 py-2 bg-emerald-100 hover:bg-emerald-200 text-emerald-700 dark:bg-emerald-900/20 dark:text-emerald-400 font-black text-xs rounded-xl border border-emerald-200/50 dark:border-emerald-500/20 transition-all active:scale-95"
@@ -689,7 +1143,7 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                       <span>واتساب (يدوي)</span>
                     </a>
                     
-                    {activeConfirmProvider === 'WhatsApp API' && (canSendConfirmActions || carrierActions.canSendCarrierTrackingNotification) && (
+                    {whatsappApiConnected && activeConfirmProvider === 'WhatsApp API' && (canSendConfirmActions || carrierActions.canSendCarrierTrackingNotification) && (
                       <>
                         {canSendConfirmActions && (
                           <button 
@@ -712,22 +1166,78 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                       </>
                     )}
 
-                    {canSendConfirmActions && isConfirmItEnabled(settings) && onSendToConfirmIt && (
-                      <button
-                        onClick={() => onSendToConfirmIt()}
-                        disabled={isConfirmItLoading}
-                        className="flex items-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs rounded-xl shadow-md shadow-emerald-700/20 transition-all active:scale-95 disabled:opacity-60"
-                        title={isConfirmItSentWaiting ? "تم الإرسال إلى Confirm It وبانتظار رد العميل" : "إرسال الطلب لتأكيد العميل عبر Confirm It"}
-                      >
-                        {isConfirmItLoading ? <Loader2 size={14} className="animate-spin" /> : isConfirmItSentWaiting ? <Clock size={14} /> : <CheckCircle2 size={14} />}
-                        <span>
-                          {isConfirmItLoading
-                            ? 'جاري الإرسال...'
-                            : isConfirmItSentWaiting
-                            ? 'إعادة الإرسال (Confirm It)'
-                            : 'تأكيد عبر Confirm It'}
+                    {confirmItHelpActive && (
+                      <span className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-100 dark:bg-amber-950/60 text-amber-900 dark:text-amber-300 font-black text-xs rounded-xl border border-amber-400 dark:border-amber-600 shadow-xs">
+                        <AlertTriangle size={14} className="animate-pulse" />
+                        <span>العميل طلب مساعدة (Confirm It)</span>
+                      </span>
+                    )}
+
+                    {confirmItHelpRequested && confirmationState.isCancelled && (
+                      <span className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-amber-50 dark:bg-amber-950/40 text-amber-800 dark:text-amber-300 font-black text-xs rounded-xl border border-amber-300 dark:border-amber-700/70">
+                        <AlertTriangle size={14} />
+                        <span>طلب مساعدة قبل الإلغاء</span>
+                      </span>
+                    )}
+
+                    {confirmItConnected && (
+                      canSendConfirmActions && onSendToConfirmIt ? (
+                        <button
+                          onClick={() => onSendToConfirmIt()}
+                          disabled={isConfirmItLoading}
+                          className="flex items-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs rounded-xl shadow-md shadow-emerald-700/20 transition-all active:scale-95 disabled:opacity-60 cursor-pointer"
+                          title={isConfirmItSentWaiting ? "تم الإرسال إلى Confirm It وبانتظار رد العميل" : "إرسال الطلب لتأكيد العميل عبر Confirm It"}
+                        >
+                          {isConfirmItLoading ? <Loader2 size={14} className="animate-spin" /> : isConfirmItSentWaiting ? <Clock size={14} /> : <CheckCircle2 size={14} />}
+                          <span>
+                            {isConfirmItLoading
+                              ? 'جاري الإرسال...'
+                              : isConfirmItSentWaiting
+                              ? 'إعادة الإرسال (Confirm It)'
+                              : 'تأكيد عبر Confirm It'}
+                          </span>
+                        </button>
+                      ) : confirmationState.isConfirmed && confirmationState.provider === 'Confirm It' ? (
+                        <span className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-black text-xs rounded-xl border border-emerald-200 dark:border-emerald-500/20">
+                          <CheckCircle2 size={14} />
+                          <span>مؤكد عبر Confirm It</span>
                         </span>
-                      </button>
+                      ) : confirmItRemote === 'cancelled' ? (
+                        <span className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-400 font-black text-xs rounded-xl border border-rose-200 dark:border-rose-500/20">
+                          <XCircle size={14} />
+                          <span>ملغي عبر Confirm It</span>
+                        </span>
+                      ) : null
+                    )}
+
+                    {akkedConnected && (
+                      canSendConfirmActions && onSendToAkked ? (
+                        <button
+                          onClick={() => onSendToAkked()}
+                          disabled={isAkkedLoading}
+                          className="flex items-center gap-2 px-4 py-2 bg-emerald-700 hover:bg-emerald-800 text-white font-black text-xs rounded-xl shadow-md shadow-emerald-700/20 transition-all active:scale-95 disabled:opacity-60 cursor-pointer"
+                          title={isAkkedSentWaiting ? "تم الإرسال إلى أكد وبانتظار رد العميل" : "إرسال الطلب لتأكيد العميل عبر أكد (Akked)"}
+                        >
+                          {isAkkedLoading ? <Loader2 size={14} className="animate-spin" /> : isAkkedSentWaiting ? <Clock size={14} /> : <CheckCircle2 size={14} />}
+                          <span>
+                            {isAkkedLoading
+                              ? 'جاري الإرسال...'
+                              : isAkkedSentWaiting
+                              ? 'إعادة الإرسال (أكد)'
+                              : 'تأكيد عبر أكد (Akked)'}
+                          </span>
+                        </button>
+                      ) : confirmationState.isConfirmed && confirmationState.provider === 'أكد (Akked)' ? (
+                        <span className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 font-black text-xs rounded-xl border border-emerald-200 dark:border-emerald-500/20">
+                          <CheckCircle2 size={14} />
+                          <span>مؤكد عبر أكد (Akked)</span>
+                        </span>
+                      ) : akkedRemote === 'cancelled' ? (
+                        <span className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-rose-50 dark:bg-rose-500/10 text-rose-700 dark:text-rose-400 font-black text-xs rounded-xl border border-rose-200 dark:border-rose-500/20">
+                          <XCircle size={14} />
+                          <span>ملغي عبر أكد (Akked)</span>
+                        </span>
+                      ) : null
                     )}
 
                     <a 
@@ -740,9 +1250,15 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                   </div>
                   <div className="text-right">
                     <span className="text-xs font-black text-slate-400 uppercase tracking-widest block mb-1">حالة التواصل</span>
-                    <div className="flex items-center justify-end gap-2">
+                    <div className="flex flex-wrap items-center justify-end gap-2">
+                      {attemptsInfo.mode !== 'carrier' && confirmationState.automatedSendsCount > 0 && (
+                        <span className="px-2.5 py-0.5 bg-sky-50 dark:bg-sky-950/50 font-black text-xs rounded-lg text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800 inline-flex items-center gap-1">
+                          <MessageSquare size={11} />
+                          <span>{confirmationState.automatedSendsCount} رسالة ({confirmationState.provider || 'واتساب'})</span>
+                        </span>
+                      )}
                       <span className="text-xs font-black text-slate-700 dark:text-slate-200">
-                        {attemptsInfo.mode === 'carrier' ? 'محاولات التوصيل:' : 'محاولات التأكيد:'}
+                        {attemptsInfo.mode === 'carrier' ? 'محاولات التوصيل:' : 'محاولات الاتصال:'}
                       </span>
                       <span
                         title={attemptsInfo.label}
@@ -758,6 +1274,48 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                     </div>
                   </div>
                 </div>
+
+                {confirmItHelpActive && (
+                  <div className="bg-amber-50 dark:bg-amber-950/40 border border-amber-300 dark:border-amber-700/70 rounded-2xl p-4 sm:p-5 text-right flex flex-col sm:flex-row-reverse items-start sm:items-center justify-between gap-3 shadow-xs">
+                    <div className="flex items-start gap-3 flex-row-reverse">
+                      <div className="w-10 h-10 rounded-xl bg-amber-500/15 text-amber-700 dark:text-amber-300 flex items-center justify-center shrink-0 border border-amber-400/40">
+                        <AlertTriangle size={20} className="animate-pulse" />
+                      </div>
+                      <div className="space-y-1">
+                        <h4 className="font-black text-amber-900 dark:text-amber-200 text-sm">
+                          العميل طلب مساعدة على واتساب (Confirm It)
+                        </h4>
+                        <p className="text-xs font-bold text-amber-800/90 dark:text-amber-300/90 leading-relaxed">
+                          {order.confirmItSync?.helpMessage || 'ضغط العميل على خيار المساعدة أثناء رسالة التأكيد — يُرجى التواصل معه هاتفياً أو عبر واتساب للرد على استفساره وتأكيد الطلب.'}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {(order.status === 'ملغي' || confirmItRemote === 'cancelled' || akkedRemote === 'cancelled') && resolvedCancelReason && (
+                  <div className="bg-rose-50 dark:bg-rose-950/35 border border-rose-200 dark:border-rose-800/70 rounded-2xl p-4 sm:p-5 text-right flex flex-col gap-1.5 shadow-xs">
+                    <div className="flex items-center justify-between flex-row-reverse gap-2">
+                      <h4 className="font-black text-rose-800 dark:text-rose-200 text-sm flex items-center gap-2 flex-row-reverse">
+                        <XCircle size={17} className="text-rose-600 dark:text-rose-400" />
+                        <span>سبب إلغاء الطلب</span>
+                      </h4>
+                      {((order as any).cancelledVia || confirmItRemote === 'cancelled' || akkedRemote === 'cancelled') && (
+                        <span className="px-2.5 py-0.5 rounded-lg text-[10px] font-black bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800">
+                          {(order as any).cancelledVia || (confirmItRemote === 'cancelled' ? 'Confirm It' : 'أكد (Akked)')}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-sm font-black text-rose-950 dark:text-rose-100 leading-relaxed">
+                      {resolvedCancelReason}
+                    </p>
+                    {!hasCustomCancelReason && (confirmItRemote === 'cancelled' || String((order as any).cancelledVia || '').includes('Confirm It')) && (
+                      <p className="text-[11px] font-bold text-rose-700/80 dark:text-rose-300/80">
+                        لم يُدخل العميل سبباً إضافياً على واتساب حتى الآن — سيظهر تلقائياً هنا فور إدخاله ومزامنة الطلب.
+                      </p>
+                    )}
+                  </div>
+                )}
 
                 {/* Customer Details Card */}
                 <div className="bg-white dark:bg-[#0f1523] rounded-[2rem] border border-slate-200/80 dark:border-white/10 overflow-hidden shadow-sm">
@@ -866,7 +1424,9 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                     <table className="w-full text-right text-sm">
                       <thead className="bg-slate-50/50 dark:bg-slate-800/30 text-slate-400 font-black text-xs border-b border-slate-200/60 dark:border-white/5">
                         <tr>
-                          <th className="py-3.5 px-6 font-black text-center">خيارات الاستبدال / الإرجاع</th>
+                          {canShowExchangeReturnActions && (
+                            <th className="py-3.5 px-6 font-black text-center">خيارات الاستبدال / الإرجاع</th>
+                          )}
                           <th className="py-3.5 px-6 font-black">الإجمالي</th>
                           <th className="py-3.5 px-6 font-black">سعر الوحدة</th>
                           <th className="py-3.5 px-6 font-black">الكمية</th>
@@ -876,26 +1436,28 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                       <tbody className="divide-y divide-slate-100 dark:divide-white/5">
                         {order.items?.map((item, idx) => (
                           <tr key={idx} className="hover:bg-slate-50/50 dark:hover:bg-slate-800/30 transition-colors">
-                            <td className="py-4 px-6 text-center">
-                              <div className="flex items-center justify-center gap-2">
-                                <button
-                                  onClick={() => handleExchangeItem(item, idx)}
-                                  className="flex items-center gap-1 px-2.5 py-1.5 bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/30 dark:hover:bg-purple-900/40 text-purple-600 dark:text-purple-400 rounded-xl text-xs font-black transition-all border border-purple-100/50 dark:border-purple-900/30 active:scale-95 cursor-pointer"
-                                  title="استبدال هذا المنتج"
-                                >
-                                  <ArrowRightLeft size={13} />
-                                  <span>استبدال</span>
-                                </button>
-                                <button
-                                  onClick={() => handleReturnItem(item, idx)}
-                                  className="flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 dark:hover:bg-rose-900/40 text-rose-600 dark:text-rose-400 rounded-xl text-xs font-black transition-all border border-rose-100/50 dark:border-rose-900/30 active:scale-95 cursor-pointer"
-                                  title="إرجاع هذا المنتج"
-                                >
-                                  <RotateCcw size={13} />
-                                  <span>مرتجع</span>
-                                </button>
-                              </div>
-                            </td>
+                            {canShowExchangeReturnActions && (
+                              <td className="py-4 px-6 text-center">
+                                <div className="flex items-center justify-center gap-2">
+                                  <button
+                                    onClick={() => handleExchangeItem(item, idx)}
+                                    className="flex items-center gap-1 px-2.5 py-1.5 bg-purple-50 hover:bg-purple-100 dark:bg-purple-950/30 dark:hover:bg-purple-900/40 text-purple-600 dark:text-purple-400 rounded-xl text-xs font-black transition-all border border-purple-100/50 dark:border-purple-900/30 active:scale-95 cursor-pointer"
+                                    title="استبدال هذا المنتج"
+                                  >
+                                    <ArrowRightLeft size={13} />
+                                    <span>استبدال</span>
+                                  </button>
+                                  <button
+                                    onClick={() => handleReturnItem(item, idx)}
+                                    className="flex items-center gap-1 px-2.5 py-1.5 bg-rose-50 hover:bg-rose-100 dark:bg-rose-950/30 dark:hover:bg-rose-900/40 text-rose-600 dark:text-rose-400 rounded-xl text-xs font-black transition-all border border-rose-100/50 dark:border-rose-900/30 active:scale-95 cursor-pointer"
+                                    title="إرجاع هذا المنتج"
+                                  >
+                                    <RotateCcw size={13} />
+                                    <span>مرتجع</span>
+                                  </button>
+                                </div>
+                              </td>
+                            )}
                             <td className="py-4 px-6 font-black text-indigo-600 dark:text-indigo-400">
                               {((item.price || 0) * (item.quantity || 1)).toLocaleString()} <span className="text-[10px] font-normal">ج.م</span>
                             </td>
@@ -923,7 +1485,7 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                           </tr>
                         )) || (
                           <tr>
-                            <td colSpan={5} className="py-8 text-center text-slate-400 font-bold">لا توجد منتجات مسجلة في هذا الطلب</td>
+                            <td colSpan={canShowExchangeReturnActions ? 5 : 4} className="py-8 text-center text-slate-400 font-bold">لا توجد منتجات مسجلة في هذا الطلب</td>
                           </tr>
                         )}
                       </tbody>
@@ -973,45 +1535,65 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
               <div className="w-full lg:w-[360px] space-y-5 lg:order-1">
                 
                 {/* Collection Amount Card */}
-                <div className="bg-gradient-to-br from-indigo-600 to-indigo-800 text-white rounded-[2rem] p-6 shadow-xl shadow-indigo-500/20 text-right relative overflow-hidden">
+                <div className={`rounded-[2rem] p-6 text-right relative overflow-hidden ${
+                  isOrderCancelled
+                    ? 'bg-gradient-to-br from-slate-700 to-slate-900 text-white shadow-lg shadow-slate-500/15'
+                    : 'bg-gradient-to-br from-indigo-600 to-indigo-800 text-white shadow-xl shadow-indigo-500/20'
+                }`}>
                   <div className="absolute top-0 left-0 w-32 h-32 bg-white/10 rounded-full blur-2xl -translate-x-10 -translate-y-10 pointer-events-none"></div>
-                  <span className="text-indigo-200 font-black text-xs uppercase tracking-widest block mb-1.5">المطلوب تحصيله عند الاستلام</span>
+                  <span className={`${isOrderCancelled ? 'text-slate-300' : 'text-indigo-200'} font-black text-xs uppercase tracking-widest block mb-1.5`}>
+                    {isOrderCancelled ? 'قيمة الطلب الملغي (لا يوجد تحصيل)' : 'المطلوب تحصيله عند الاستلام'}
+                  </span>
                   <div className="flex items-baseline justify-end gap-1.5 mb-3">
-                    <span className="text-3xl sm:text-4xl font-black tabular-nums">{(totalAmountToCollect ?? 0).toLocaleString()}</span>
-                    <span className="text-sm font-bold text-indigo-200">ج.م</span>
+                    <span className={`text-3xl sm:text-4xl font-black tabular-nums ${isOrderCancelled ? 'line-through opacity-80' : ''}`}>{(totalAmountToCollect ?? 0).toLocaleString()}</span>
+                    <span className={`text-sm font-bold ${isOrderCancelled ? 'text-slate-300' : 'text-indigo-200'}`}>ج.م</span>
                   </div>
-                  <div className="pt-3 border-t border-indigo-400/30 flex justify-between items-center text-xs font-bold text-indigo-100">
-                    <span className="bg-white/15 px-2.5 py-1 rounded-lg">إجمالي فاتورة العميل</span>
-                    <span>شامل المنتجات ورسوم التوصيل</span>
+                  <div className={`pt-3 border-t ${isOrderCancelled ? 'border-slate-500/40 text-slate-200' : 'border-indigo-400/30 text-indigo-100'} flex justify-between items-center text-xs font-bold`}>
+                    <span className="bg-white/15 px-2.5 py-1 rounded-lg">{isOrderCancelled ? 'الطلب ملغي' : 'إجمالي فاتورة العميل'}</span>
+                    <span>{isOrderCancelled ? 'لن يتم تحصيل أي مبالغ' : 'شامل المنتجات ورسوم التوصيل'}</span>
                   </div>
                 </div>
 
                 {/* Quick Profit Highlight Card */}
                 <div className={`rounded-[2rem] border p-6 text-right shadow-sm transition-all ${
-                  profit >= 0 
+                  isOrderCancelled && profit === 0
+                    ? 'bg-slate-100/80 dark:bg-slate-800/40 border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200'
+                    : profit >= 0 
                     ? 'bg-emerald-500/10 dark:bg-emerald-500/15 border-emerald-500/30 text-emerald-950 dark:text-emerald-100' 
                     : 'bg-rose-500/10 dark:bg-rose-500/15 border-rose-500/30 text-rose-950 dark:text-rose-100'
                 }`}>
                   <div className="flex items-center justify-end gap-2 mb-2">
-                    <span className={`text-xs font-black uppercase tracking-widest ${profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
-                      {profit >= 0 ? '💎 الصافي الربحي المتوقع' : '⚠️ صافي الخسارة المتوقعة'}
+                    <span className={`text-xs font-black uppercase tracking-widest ${
+                      isOrderCancelled && profit === 0
+                        ? 'text-slate-600 dark:text-slate-300'
+                        : profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                    }`}>
+                      {isOrderCancelled && profit === 0
+                        ? 'الطلب ملغي — لا يوجد ربح أو خسارة'
+                        : profit >= 0 ? '💎 الصافي الربحي المتوقع' : '⚠️ صافي الخسارة'}
                     </span>
-                    <WalletIcon size={16} className={profit >= 0 ? 'text-emerald-500' : 'text-rose-500'} />
+                    <WalletIcon size={16} className={isOrderCancelled && profit === 0 ? 'text-slate-500' : profit >= 0 ? 'text-emerald-500' : 'text-rose-500'} />
                   </div>
                   <div className="flex items-baseline justify-end gap-1.5 mb-2">
-                    <span className={`text-3xl font-black tabular-nums ${profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'}`}>
+                    <span className={`text-3xl font-black tabular-nums ${
+                      isOrderCancelled && profit === 0
+                        ? 'text-slate-700 dark:text-slate-200'
+                        : profit >= 0 ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'
+                    }`}>
                       {(profit ?? 0).toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 })}
                     </span>
                     <span className="text-xs font-bold opacity-75">ج.م</span>
                   </div>
                   <p className="text-[11px] font-bold text-slate-600 dark:text-slate-400 leading-relaxed">
-                    {profit >= 0 
+                    {isOrderCancelled && profit === 0
+                      ? 'تم إلغاء الطلب قبل الشحن؛ لا يتم احتساب أي أرباح أو تكاليف على المتجر.'
+                      : profit >= 0 
                       ? 'الربح الصافي بعد خصم كافة التكاليف ومصاريف الشحن من الفاتورة.' 
-                      : 'هذا الأوردر يحقق خسارة بسبب تكاليف الشحن المرتفعة أو الخصم.'}
+                      : 'هذا الأوردر يحقق خسارة بسبب تكاليف الشحن غير المستردة أو المرتجع.'}
                   </p>
                   <button 
                     onClick={() => setActiveTab('financials')}
-                    className="mt-4 w-full py-2.5 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 font-black text-xs rounded-xl border border-slate-200/80 dark:border-white/10 text-slate-800 dark:text-white transition-all flex items-center justify-center gap-1.5 shadow-2xs"
+                    className="mt-4 w-full py-2.5 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 font-black text-xs rounded-xl border border-slate-200/80 dark:border-white/10 text-slate-800 dark:text-white transition-all flex items-center justify-center gap-1.5 shadow-2xs cursor-pointer"
                   >
                     <span>عرض تحليل المعادلة المالية بالكامل</span>
                     <ChevronRight size={14} className="rotate-180 text-indigo-500" />
@@ -1097,20 +1679,50 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                 <div className="flex items-center gap-4 bg-white/10 backdrop-blur-xl p-5 rounded-3xl border border-white/15 z-10 w-full md:w-auto justify-end">
                   <div className="text-right">
                     <span className="text-xs font-bold text-indigo-200 block mb-1">
-                      {isReturnedOrFailed ? 'صافي خسارة / تسوية المرتجع:' : 'الربح الصافي المحقق / المتوقع:'}
+                      {isOrderCancelled
+                        ? 'صافي التسوية للطلب الملغي:'
+                        : isReturnedOrFailed
+                        ? 'صافي خسارة / تسوية المرتجع:'
+                        : 'الربح الصافي المحقق / المتوقع:'}
                     </span>
                     <div className="flex items-baseline justify-end gap-1.5">
-                      <span className={`text-3xl sm:text-4xl font-black tabular-nums ${profit >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
-                        {profit >= 0 ? `+${(profit ?? 0).toLocaleString()}` : `${(profit ?? 0).toLocaleString()}`}
+                      <span className={`text-3xl sm:text-4xl font-black tabular-nums ${
+                        isOrderCancelled && profit === 0
+                          ? 'text-slate-200'
+                          : profit >= 0 ? 'text-emerald-400' : 'text-rose-400'
+                      }`}>
+                        {isOrderCancelled && profit === 0
+                          ? '0'
+                          : profit >= 0 ? `+${(profit ?? 0).toLocaleString()}` : `${(profit ?? 0).toLocaleString()}`}
                       </span>
                       <span className="text-xs font-bold text-slate-300">ج.م</span>
                     </div>
                   </div>
-                  <div className={`w-14 h-14 rounded-2xl flex items-center justify-center ${profit >= 0 ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'}`}>
-                    {profit >= 0 ? <TrendingUp size={28} /> : <TrendingDown size={28} />}
+                  <div className={`w-14 h-14 rounded-2xl flex items-center justify-center ${
+                    isOrderCancelled && profit === 0
+                      ? 'bg-slate-500/20 text-slate-300'
+                      : profit >= 0 ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400'
+                  }`}>
+                    {isOrderCancelled && profit === 0 ? <XCircle size={28} /> : profit >= 0 ? <TrendingUp size={28} /> : <TrendingDown size={28} />}
                   </div>
                 </div>
               </div>
+
+              {isOrderCancelled && (
+                <div className="bg-slate-100/90 dark:bg-slate-800/60 border border-slate-300/80 dark:border-slate-700 rounded-2xl p-4 sm:p-5 text-right flex items-center justify-between gap-3 flex-row-reverse">
+                  <div className="flex items-center gap-3 flex-row-reverse">
+                    <div className="w-10 h-10 rounded-xl bg-rose-500/10 text-rose-600 dark:text-rose-400 flex items-center justify-center shrink-0">
+                      <XCircle size={20} />
+                    </div>
+                    <div>
+                      <h4 className="font-black text-sm text-slate-800 dark:text-white">هذا الطلب ملغي — الأرقام أدناه مرجعية فقط</h4>
+                      <p className="text-xs font-bold text-slate-600 dark:text-slate-300 mt-0.5">
+                        لا يتم احتساب إيرادات أو أرباح هذا الطلب ضمن تقارير المتجر أو المحفظة المالية.
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {/* Dedicated Exchange Financial Notice Banner */}
               {isShipmentExchange && (
@@ -1393,24 +2005,44 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
                           />
                         </div>
                       </div>
+                      {adjFeedback && (
+                        <div className={`p-3 rounded-xl text-xs font-bold text-right ${
+                          adjFeedback.type === 'error'
+                            ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+                            : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800'
+                        }`}>
+                          {adjFeedback.message}
+                        </div>
+                      )}
                       <div className="flex justify-end gap-3 pt-2">
                         <button 
-                          onClick={() => setShowAdjustmentForm(false)}
-                          className="px-5 py-2.5 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 text-slate-700 dark:text-slate-300 font-black text-xs rounded-xl transition-all"
+                          onClick={() => {
+                            setShowAdjustmentForm(false);
+                            setAdjFeedback(null);
+                          }}
+                          className="px-5 py-2.5 bg-slate-200 dark:bg-slate-700 hover:bg-slate-300 text-slate-700 dark:text-slate-300 font-black text-xs rounded-xl transition-all cursor-pointer"
                         >
                           إلغاء
                         </button>
                         <button 
                           onClick={() => {
                             const amt = parseFloat(adjAmount);
-                            if (amt > 0 && adjNote) {
-                              onAddTransaction('سحب', amt, `${adjNote} - أوردر #${order.orderNumber || order.id.slice(0,6)}`, 'expense_shipping_fees');
-                              setShowAdjustmentForm(false);
-                              setAdjAmount('');
-                              setAdjNote('');
+                            if (!Number.isFinite(amt) || amt <= 0) {
+                              setAdjFeedback({ type: 'error', message: 'يرجى إدخال مبلغ صحيح أكبر من صفر.' });
+                              return;
                             }
+                            if (!adjNote.trim()) {
+                              setAdjFeedback({ type: 'error', message: 'يرجى كتابة سبب الخصم أو وصف المصروف.' });
+                              return;
+                            }
+                            onAddTransaction('سحب', amt, `${adjNote.trim()} - أوردر #${order.orderNumber || order.id.slice(0,6)}`, 'expense_shipping_fees');
+                            setShowAdjustmentForm(false);
+                            setAdjAmount('');
+                            setAdjNote('');
+                            setAdjFeedback(null);
+                            setActionFeedback({ type: 'success', message: `تم قيد مصروف بقيمة ${amt.toLocaleString()} ج.م على المحفظة بنجاح.` });
                           }}
-                          className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl shadow-lg shadow-indigo-600/25 transition-all active:scale-95"
+                          className="px-6 py-2.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black text-xs rounded-xl shadow-lg shadow-indigo-600/25 transition-all active:scale-95 cursor-pointer"
                         >
                           تأكيد وقيد المصروف في المحفظة
                         </button>
@@ -1424,175 +2056,521 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
           )}
 
           {/* TAB 3: TRACKING & TIMELINE (تتبع الحالات وسجل التدقيق) */}
-          {activeTab === 'tracking' && (
-            <div className="space-y-6 animate-in fade-in zoom-in-95 duration-200 max-w-4xl mx-auto">
-              
-              {/* Timeline Header Card */}
-              <div className="bg-white dark:bg-[#0f1523] rounded-[2rem] border border-slate-200/80 dark:border-white/10 p-6 shadow-sm flex flex-col sm:flex-row justify-between items-center gap-4 text-right">
-                <div className="flex items-center gap-3">
-                  <div className="w-12 h-12 rounded-2xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
-                    <Clock size={24} />
+          {activeTab === 'tracking' && (() => {
+            const isShippingReached = Boolean(
+              effectiveWaybillNumber ||
+                ['تم_الارسال', 'قيد_الشحن', 'تم_توصيلها', 'تم_التوصيل', 'تم_التحصيل', 'مدفوعة'].includes(order.status)
+            );
+            const isDeliveryDone = Boolean(
+              ['تم_توصيلها', 'تم_التوصيل', 'تم_التحصيل', 'مدفوعة'].includes(order.status) ||
+                order360Dossier.sheetRow?.sheetDeliveredAt
+            );
+            const isSettlementDone = Boolean(
+              ['تم_التحصيل', 'مدفوعة'].includes(order.status) ||
+                order360Dossier.treasuryProof.deposited ||
+                order360Dossier.bankProof.verified ||
+                order360Dossier.cashoutId
+            );
+
+            const filteredAuditLogs = unifiedAuditLogs
+              .filter(item => {
+                if (auditFilterCategory !== 'all' && item.category !== auditFilterCategory) return false;
+                if (!auditSearchQuery.trim()) return true;
+                const q = auditSearchQuery.trim().toLowerCase();
+                return `${item.action} ${item.details} ${item.userEmail} ${item.waybillRef || ''}`
+                  .toLowerCase()
+                  .includes(q);
+              });
+            const displayedAuditLogs = auditSortNewestFirst
+              ? [...filteredAuditLogs].reverse()
+              : filteredAuditLogs;
+
+            const handlePrintAuditTrail = () => {
+              const html = `
+                <!DOCTYPE html>
+                <html lang="ar" dir="rtl">
+                <head>
+                  <meta charset="UTF-8" />
+                  <title>سجل التدقيق وتتبع الحالات — طلب #${escapePrintHtml(order.orderNumber || order.id.slice(0, 6))}</title>
+                  <style>
+                    body { font-family: 'Cairo', 'Segoe UI', Tahoma, sans-serif; margin: 24px; color: #0f172a; direction: rtl; }
+                    h1 { font-size: 20px; margin-bottom: 6px; }
+                    .meta { font-size: 12px; color: #475569; margin-bottom: 18px; border-bottom: 2px solid #e2e8f0; padding-bottom: 12px; }
+                    table { width: 100%; border-collapse: collapse; font-size: 12px; }
+                    th, td { border: 1px solid #cbd5e1; padding: 8px 10px; text-align: right; }
+                    th { background: #f1f5f9; font-weight: 800; }
+                  </style>
+                </head>
+                <body>
+                  <h1>سجل التدقيق والنشاطات التفصيلي — طلب #${escapePrintHtml(order.orderNumber || order.id.slice(0, 6))}</h1>
+                  <div class="meta">العميل: ${escapePrintHtml(order.customerName)} (${escapePrintHtml(order.customerPhone)}) | الحالة: ${escapePrintHtml(statusInfo.label)} ${effectiveWaybillNumber ? `| البوليصة: #${escapePrintHtml(effectiveWaybillNumber)}` : ''}</div>
+                  <table>
+                    <thead>
+                      <tr>
+                        <th>#</th>
+                        <th>الإجراء</th>
+                        <th>التفاصيل</th>
+                        <th>بواسطة</th>
+                        <th>التوقيت</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      ${displayedAuditLogs
+                        .map(
+                          (l, i) => `
+                        <tr>
+                          <td>${i + 1}</td>
+                          <td><strong>${escapePrintHtml(l.action)}</strong></td>
+                          <td>${escapePrintHtml(l.details)}</td>
+                          <td>${escapePrintHtml(l.userEmail)}</td>
+                          <td>${escapePrintHtml(new Intl.DateTimeFormat('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(l.timestamp)))}</td>
+                        </tr>
+                      `
+                        )
+                        .join('')}
+                    </tbody>
+                  </table>
+                </body>
+                </html>
+              `;
+              printHTMLDirectly(html);
+            };
+
+            return (
+              <div className="space-y-6 animate-in fade-in zoom-in-95 duration-200 max-w-4xl mx-auto">
+                
+                {/* Timeline Header Card */}
+                <div className="bg-white dark:bg-[#0f1523] rounded-[2rem] border border-slate-200/80 dark:border-white/10 p-6 shadow-sm flex flex-col sm:flex-row justify-between items-center gap-4 text-right">
+                  <div className="flex items-center gap-3">
+                    <div className="w-12 h-12 rounded-2xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                      <Clock size={24} />
+                    </div>
+                    <div className="text-right">
+                      <h3 className="text-base font-black text-slate-900 dark:text-white">الجدول الزمني ومراحل تنفيذ الأوردر</h3>
+                      <p className="text-xs font-bold text-slate-500">تتبع كامل لكل إجراء وتغيير حالة تم على الشحنة منذ لحظة إنشائها</p>
+                    </div>
                   </div>
-                  <div className="text-right">
-                    <h3 className="text-base font-black text-slate-900 dark:text-white">الجدول الزمني ومراحل تنفيذ الأوردر</h3>
-                    <p className="text-xs font-bold text-slate-500">تتبع كامل لكل إجراء وتغيير حالة تم على الشحنة منذ لحظة إنشائها</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {effectiveWaybillNumber && (
+                      <button
+                        type="button"
+                        onClick={() => handleCopy(effectiveWaybillNumber, 'tracking_waybill')}
+                        className="px-3 py-1.5 rounded-xl bg-indigo-50 dark:bg-indigo-950/60 border border-indigo-200 dark:border-indigo-800 text-indigo-700 dark:text-indigo-300 font-black text-xs flex items-center gap-1.5 cursor-pointer hover:bg-indigo-100 transition-colors"
+                        title="نسخ رقم البوليصة"
+                      >
+                        <Truck size={14} />
+                        <span className="font-mono" dir="ltr">#{effectiveWaybillNumber}</span>
+                        {copiedField === 'tracking_waybill' ? <Check size={13} className="text-emerald-600" /> : <Copy size={13} />}
+                      </button>
+                    )}
+                    <span className="text-xs font-black text-slate-400">الحالة الحالية:</span>
+                    <span className={`px-3.5 py-1.5 rounded-xl font-black text-xs shadow-xs ${statusInfo.color} flex items-center gap-1.5`}>
+                      {isOrderCancelled || isReturnedOrFailed ? <XCircle size={14} /> : <CheckCircle2 size={14} />}
+                      <span>{statusInfo.label}</span>
+                    </span>
                   </div>
                 </div>
-                <div className="flex items-center gap-2">
-                  <span className="text-xs font-black text-slate-400">الحالة الحالية:</span>
-                  <span className={`px-3.5 py-1.5 rounded-xl font-black text-xs shadow-xs ${statusInfo.color} flex items-center gap-1.5`}>
-                    <CheckCircle2 size={14} />
-                    <span>{statusInfo.label}</span>
-                  </span>
+
+                {/* Step-by-Step Visual Progress Bar (Interactive Click-to-Filter) */}
+                <div className="bg-white dark:bg-[#0f1523] rounded-[2rem] border border-slate-200/80 dark:border-white/10 p-6 shadow-sm">
+                  <div className="flex flex-wrap items-center justify-between gap-2 mb-6 flex-row-reverse">
+                    <h4 className="font-black text-slate-800 dark:text-white text-sm text-right">مراحل التوصيل الرئيسية</h4>
+                    <span className="text-[11px] font-bold text-slate-400">اضغط على أي مرحلة لفلترة سجل التدقيق بالأسفل</span>
+                  </div>
+                  <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 relative">
+                    
+                    {/* Step 1: Order Created */}
+                    <button
+                      type="button"
+                      onClick={() => setAuditFilterCategory(prev => (prev === 'status' ? 'all' : 'status'))}
+                      className={`flex sm:flex-col items-center sm:text-center gap-3 p-4 bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-500/30 rounded-2xl relative cursor-pointer transition-all hover:shadow-md ${
+                        auditFilterCategory === 'status' ? 'ring-2 ring-emerald-500' : ''
+                      }`}
+                    >
+                      <div className="w-10 h-10 rounded-xl bg-emerald-500 text-white flex items-center justify-center font-black text-sm shadow-md shadow-emerald-500/25 flex-shrink-0">
+                        ✓
+                      </div>
+                      <div className="text-right sm:text-center">
+                        <span className="text-xs font-black text-slate-900 dark:text-white block">1. إنشاء الأوردر</span>
+                        <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 block mt-0.5">تم تسجيل البيانات بنجاح</span>
+                      </div>
+                    </button>
+
+                    {/* Step 2: Review & Confirmation */}
+                    <button
+                      type="button"
+                      onClick={() => setAuditFilterCategory(prev => (prev === 'confirmation' ? 'all' : 'confirmation'))}
+                      className={`flex sm:flex-col items-center sm:text-center gap-3 p-4 rounded-2xl border transition-all cursor-pointer hover:shadow-md ${
+                        auditFilterCategory === 'confirmation'
+                          ? confirmationState.status === 'cancelled'
+                            ? 'ring-2 ring-rose-500'
+                            : confirmationState.status === 'help_requested' || confirmationState.status === 'unreachable'
+                            ? 'ring-2 ring-amber-500'
+                            : confirmationState.status === 'waiting'
+                            ? 'ring-2 ring-sky-500'
+                            : 'ring-2 ring-emerald-500'
+                          : ''
+                      } ${
+                        confirmationState.status === 'confirmed'
+                          ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-500/30 text-slate-900 dark:text-white'
+                          : confirmationState.status === 'cancelled'
+                          ? 'bg-rose-50/80 dark:bg-rose-950/25 border-rose-400/50 text-slate-900 dark:text-white'
+                          : confirmationState.status === 'help_requested' || confirmationState.status === 'unreachable'
+                          ? 'bg-amber-50/80 dark:bg-amber-950/25 border-amber-400/60 text-slate-900 dark:text-white'
+                          : confirmationState.status === 'waiting'
+                          ? 'bg-sky-50/80 dark:bg-sky-950/25 border-sky-400/50 text-slate-900 dark:text-white'
+                          : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-white/5 text-slate-500 dark:text-slate-400'
+                      }`}
+                    >
+                      <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm flex-shrink-0 ${
+                        confirmationState.status === 'confirmed'
+                          ? 'bg-emerald-500 text-white shadow-md shadow-emerald-500/25'
+                          : confirmationState.status === 'cancelled'
+                          ? 'bg-rose-600 text-white shadow-md shadow-rose-600/25'
+                          : confirmationState.status === 'help_requested' || confirmationState.status === 'unreachable'
+                          ? 'bg-amber-500 text-white shadow-md shadow-amber-500/25'
+                          : confirmationState.status === 'waiting'
+                          ? 'bg-sky-500 text-white shadow-md shadow-sky-500/25'
+                          : 'bg-slate-200 dark:bg-slate-700 text-slate-500'
+                      }`}>
+                        {confirmationState.status === 'confirmed'
+                          ? '✓'
+                          : confirmationState.status === 'cancelled'
+                          ? '✕'
+                          : confirmationState.status === 'help_requested' || confirmationState.status === 'unreachable'
+                          ? '!'
+                          : confirmationState.status === 'waiting'
+                          ? <Clock size={16} />
+                          : '2'}
+                      </div>
+                      <div className="text-right sm:text-center">
+                        <span className="text-xs font-black block">2. المراجعة والتأكيد</span>
+                        <span className={`text-[10px] font-bold block mt-0.5 ${
+                          confirmationState.status === 'confirmed'
+                            ? 'text-emerald-700 dark:text-emerald-400'
+                            : confirmationState.status === 'cancelled'
+                            ? 'text-rose-700 dark:text-rose-400'
+                            : confirmationState.status === 'help_requested' || confirmationState.status === 'unreachable'
+                            ? 'text-amber-700 dark:text-amber-300'
+                            : confirmationState.status === 'waiting'
+                            ? 'text-sky-700 dark:text-sky-300'
+                            : ''
+                        }`}>
+                          {confirmationBadgeText}
+                        </span>
+                        {confirmationState.sublabel && (
+                          <span className="text-[10px] font-bold text-slate-600 dark:text-slate-300 block mt-0.5 leading-snug">
+                            {confirmationState.sublabel}
+                          </span>
+                        )}
+                      </div>
+                    </button>
+
+                    {/* Step 3: Shipping & Waybill */}
+                    <button
+                      type="button"
+                      onClick={() => setAuditFilterCategory(prev => (prev === 'shipping' ? 'all' : 'shipping'))}
+                      className={`flex sm:flex-col items-center sm:text-center gap-3 p-4 rounded-2xl border transition-all cursor-pointer hover:shadow-md ${
+                        auditFilterCategory === 'shipping' ? 'ring-2 ring-indigo-500' : ''
+                      } ${
+                        isDeliveryDone
+                          ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-500/30 text-slate-900 dark:text-white'
+                          : isReturnedOrFailed
+                          ? 'bg-rose-50/70 dark:bg-rose-950/20 border-rose-400/40 text-slate-900 dark:text-white'
+                          : isShippingReached
+                          ? 'bg-indigo-50/70 dark:bg-indigo-950/25 border-indigo-500/40 text-slate-900 dark:text-white'
+                          : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-white/5 text-slate-400'
+                      }`}
+                    >
+                      <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm flex-shrink-0 ${
+                        isDeliveryDone
+                          ? 'bg-emerald-500 text-white shadow-md shadow-emerald-500/25'
+                          : isReturnedOrFailed
+                          ? 'bg-rose-500 text-white shadow-md shadow-rose-500/25'
+                          : isShippingReached
+                          ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/25'
+                          : 'bg-slate-200 dark:bg-slate-700 text-slate-500'
+                      }`}>
+                        {isDeliveryDone ? '✓' : isReturnedOrFailed ? '↩' : isShippingReached ? '✓' : isOrderCancelled ? '—' : '3'}
+                      </div>
+                      <div className="text-right sm:text-center">
+                        <span className="text-xs font-black block">3. الشحن والتوصيل</span>
+                        <span className={`text-[10px] font-bold block mt-0.5 ${
+                          isReturnedOrFailed
+                            ? 'text-rose-600 dark:text-rose-400'
+                            : isShippingReached ? 'text-indigo-700 dark:text-indigo-300 font-mono' : ''
+                        }`}>
+                          {isReturnedOrFailed
+                            ? 'مرتجع / تعذر التسليم'
+                            : effectiveWaybillNumber
+                            ? `تم إصدار بوليصة #${effectiveWaybillNumber}`
+                            : isOrderCancelled
+                            ? 'ملغي قبل إصدار البوليصة'
+                            : 'إصدار بوليصة وتسليم للشاحن'}
+                        </span>
+                      </div>
+                    </button>
+
+                    {/* Step 4: Collection & Settlement */}
+                    <button
+                      type="button"
+                      onClick={() => setAuditFilterCategory(prev => (prev === 'financial' ? 'all' : 'financial'))}
+                      className={`flex sm:flex-col items-center sm:text-center gap-3 p-4 rounded-2xl border transition-all cursor-pointer hover:shadow-md ${
+                        auditFilterCategory === 'financial' ? 'ring-2 ring-emerald-500' : ''
+                      } ${
+                        isSettlementDone
+                          ? 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-500/40 text-slate-900 dark:text-white'
+                          : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-white/5 text-slate-400'
+                      }`}
+                    >
+                      <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm flex-shrink-0 ${
+                        isSettlementDone
+                          ? 'bg-emerald-600 text-white shadow-md shadow-emerald-500/25'
+                          : 'bg-slate-200 dark:bg-slate-700 text-slate-500'
+                      }`}>
+                        {isSettlementDone ? '✓' : isOrderCancelled ? '—' : '4'}
+                      </div>
+                      <div className="text-right sm:text-center">
+                        <span className="text-xs font-black block">4. التحصيل والتسوية</span>
+                        <span className="text-[10px] font-bold block mt-0.5">
+                          {isSettlementDone
+                            ? order360Dossier.cashoutId
+                              ? `دفعة تحويل ${order360Dossier.cashoutId}`
+                              : 'تم التحصيل والتسوية'
+                            : isOrderCancelled
+                            ? 'ملغي — لا يوجد تحصيل'
+                            : 'استلام النقود وقيدها بالمحفظة'}
+                        </span>
+                      </div>
+                    </button>
+
+                  </div>
                 </div>
-              </div>
 
-              {/* Step-by-Step Visual Progress Bar */}
-              <div className="bg-white dark:bg-[#0f1523] rounded-[2rem] border border-slate-200/80 dark:border-white/10 p-6 shadow-sm">
-                <h4 className="font-black text-slate-800 dark:text-white text-sm mb-6 text-right">مراحل التوصيل الرئيسية</h4>
-                <div className="grid grid-cols-1 sm:grid-cols-4 gap-4 relative">
-                  
-                  {/* Step 1 */}
-                  <div className="flex sm:flex-col items-center sm:text-center gap-3 p-4 bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-500/30 rounded-2xl relative">
-                    <div className="w-10 h-10 rounded-xl bg-emerald-500 text-white flex items-center justify-center font-black text-sm shadow-md shadow-emerald-500/25 flex-shrink-0">
-                      ✓
+                {/* Detailed Audit Logs Timeline Feed with Interactive Options */}
+                <div className="bg-white dark:bg-[#0f1523] rounded-[2rem] border border-slate-200/80 dark:border-white/10 p-6 shadow-sm space-y-5 text-right">
+                  <div className="flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 border-b border-slate-200 dark:border-white/5 pb-4 flex-row-reverse">
+                    <div className="flex items-center gap-2">
+                      <FileSearch size={18} className="text-indigo-500" />
+                      <h4 className="font-black text-slate-800 dark:text-white text-base">
+                        سجل التدقيق والنشاطات التفصيلي (Audit Trail)
+                      </h4>
+                      <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400">
+                        {unifiedAuditLogs.length} عملية
+                      </span>
                     </div>
-                    <div className="text-right sm:text-center">
-                      <span className="text-xs font-black text-slate-900 dark:text-white block">1. إنشاء الأوردر</span>
-                      <span className="text-[10px] font-bold text-slate-500 block mt-0.5">تم تسجيل البيانات بنجاح</span>
-                    </div>
-                  </div>
 
-                  {/* Step 2 */}
-                  <div className={`flex sm:flex-col items-center sm:text-center gap-3 p-4 rounded-2xl border transition-all ${
-                    !['في_انتظار_المكالمة', 'ملغي'].includes(order.status)
-                      ? 'bg-emerald-50/60 dark:bg-emerald-950/20 border-emerald-500/30 text-slate-900 dark:text-white'
-                      : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-white/5 text-slate-400'
-                  }`}>
-                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm flex-shrink-0 ${
-                      !['في_انتظار_المكالمة', 'ملغي'].includes(order.status)
-                        ? 'bg-emerald-500 text-white shadow-md shadow-emerald-500/25'
-                        : 'bg-slate-200 dark:bg-slate-700 text-slate-500'
-                    }`}>
-                      2
-                    </div>
-                    <div className="text-right sm:text-center">
-                      <span className="text-xs font-black block">2. المراجعة والتأكيد</span>
-                      <span className="text-[10px] font-bold block mt-0.5">تأكيد العنوان والمنتجات</span>
-                    </div>
-                  </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const text = displayedAuditLogs
+                            .map(
+                              (l, idx) =>
+                                `${idx + 1}. [${l.action}] ${l.details} (${new Intl.DateTimeFormat('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(l.timestamp))} - ${l.userEmail})`
+                            )
+                            .join('\n');
+                          handleCopy(text, 'audit_full_copy');
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        {copiedField === 'audit_full_copy' ? (
+                          <>
+                            <Check size={13} className="text-emerald-600" />
+                            <span className="text-emerald-600">تم نسخ السجل</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={13} />
+                            <span>نسخ السجل</span>
+                          </>
+                        )}
+                      </button>
 
-                  {/* Step 3 */}
-                  <div className={`flex sm:flex-col items-center sm:text-center gap-3 p-4 rounded-2xl border transition-all ${
-                    ['تم_الارسال', 'قيد_الشحن', 'تم_توصيلها', 'تم_التوصيل', 'تم_التحصيل', 'مدفوعة'].includes(order.status)
-                      ? 'bg-indigo-50/60 dark:bg-indigo-950/20 border-indigo-500/30 text-slate-900 dark:text-white'
-                      : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-white/5 text-slate-400'
-                  }`}>
-                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm flex-shrink-0 ${
-                      ['تم_الارسال', 'قيد_الشحن', 'تم_توصيلها', 'تم_التوصيل', 'تم_التحصيل', 'مدفوعة'].includes(order.status)
-                        ? 'bg-indigo-600 text-white shadow-md shadow-indigo-600/25'
-                        : 'bg-slate-200 dark:bg-slate-700 text-slate-500'
-                    }`}>
-                      3
-                    </div>
-                    <div className="text-right sm:text-center">
-                      <span className="text-xs font-black block">3. الشحن والتوصيل</span>
-                      <span className="text-[10px] font-bold block mt-0.5">إصدار بوليصة وتسليم للشاحن</span>
+                      <button
+                        type="button"
+                        onClick={handlePrintAuditTrail}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 text-xs font-bold cursor-pointer transition-colors"
+                      >
+                        <Printer size={13} />
+                        <span>طباعة السجل</span>
+                      </button>
                     </div>
                   </div>
 
-                  {/* Step 4 */}
-                  <div className={`flex sm:flex-col items-center sm:text-center gap-3 p-4 rounded-2xl border transition-all ${
-                    ['تم_التحصيل', 'مدفوعة'].includes(order.status)
-                      ? 'bg-emerald-50/80 dark:bg-emerald-950/30 border-emerald-500/40 text-slate-900 dark:text-white'
-                      : 'bg-slate-50 dark:bg-slate-800/40 border-slate-200 dark:border-white/5 text-slate-400'
-                  }`}>
-                    <div className={`w-10 h-10 rounded-xl flex items-center justify-center font-black text-sm flex-shrink-0 ${
-                      ['تم_التحصيل', 'مدفوعة'].includes(order.status)
-                        ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/25'
-                        : 'bg-slate-200 dark:bg-slate-700 text-slate-500'
-                    }`}>
-                      4
+                  {/* Filter Pills + Search + Sort Options Bar */}
+                  <div className="flex flex-col sm:flex-row justify-between items-stretch sm:items-center gap-3 flex-row-reverse bg-slate-50/70 dark:bg-slate-900/50 p-3 rounded-2xl border border-slate-200/60 dark:border-white/5">
+                    <div className="flex flex-wrap items-center gap-1.5 justify-end">
+                      <Filter size={14} className="text-slate-400 ml-1" />
+                      {(
+                        [
+                          { id: 'all', label: 'الكل' },
+                          { id: 'confirmation', label: 'تأكيد العميل (Confirm It / أكد)' },
+                          { id: 'shipping', label: 'الشحن والبوليصة' },
+                          { id: 'status', label: 'الحالات والإنشاء' },
+                          { id: 'financial', label: 'الماليات' }
+                        ] as const
+                      ).map(tab => (
+                        <button
+                          key={tab.id}
+                          type="button"
+                          onClick={() => setAuditFilterCategory(tab.id)}
+                          className={`px-3 py-1.5 rounded-xl text-xs font-black transition-all cursor-pointer ${
+                            auditFilterCategory === tab.id
+                              ? 'bg-indigo-600 text-white shadow-xs'
+                              : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 border border-slate-200/70 dark:border-slate-700 hover:bg-slate-100'
+                          }`}
+                        >
+                          {tab.label}
+                        </button>
+                      ))}
                     </div>
-                    <div className="text-right sm:text-center">
-                      <span className="text-xs font-black block">4. التحصيل والتسوية</span>
-                      <span className="text-[10px] font-bold block mt-0.5">استلام النقود وقيدها بالمحفظة</span>
+
+                    <div className="flex items-center gap-2">
+                      <div className="relative flex-1 sm:flex-initial">
+                        <Search size={14} className="text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={auditSearchQuery}
+                          onChange={e => setAuditSearchQuery(e.target.value)}
+                          placeholder="بحث في سجل التدقيق..."
+                          className="w-full sm:w-52 pr-8 pl-3 py-1.5 text-xs font-bold rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-100 outline-none focus:ring-2 focus:ring-indigo-500 text-right"
+                        />
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => setAuditSortNewestFirst(prev => !prev)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 hover:bg-slate-100 text-xs font-black text-slate-700 dark:text-slate-200 cursor-pointer whitespace-nowrap"
+                      >
+                        <ArrowUpDown size={13} className="text-indigo-500" />
+                        <span>{auditSortNewestFirst ? 'الأحدث أولاً' : 'الأقدم أولاً'}</span>
+                      </button>
                     </div>
                   </div>
 
-                </div>
-              </div>
+                  {displayedAuditLogs.length > 0 ? (
+                    <div className="space-y-4 relative before:absolute before:right-6 before:top-4 before:bottom-4 before:w-0.5 before:bg-slate-200 dark:before:bg-slate-800">
+                      {displayedAuditLogs.map((log, idx) => {
+                        const isShipping = log.category === 'shipping';
+                        const isFinancial = log.category === 'financial';
+                        const isStatusChange = log.category === 'status';
+                        const bulletClass =
+                          log.tone === 'danger'
+                            ? 'bg-rose-600 text-white'
+                            : log.tone === 'warning'
+                            ? 'bg-amber-500 text-white'
+                            : log.tone === 'success'
+                            ? 'bg-emerald-600 text-white'
+                            : isShipping
+                            ? 'bg-purple-600 text-white'
+                            : log.tone === 'info'
+                            ? 'bg-sky-600 text-white'
+                            : isStatusChange
+                            ? 'bg-indigo-600 text-white'
+                            : 'bg-slate-500 text-white';
+                        const bulletGlyph =
+                          log.tone === 'danger'
+                            ? '✕'
+                            : log.tone === 'warning'
+                            ? '!'
+                            : log.tone === 'success'
+                            ? '✓'
+                            : isShipping
+                            ? '📦'
+                            : isFinancial
+                            ? '💰'
+                            : log.tone === 'info' && log.category === 'confirmation'
+                            ? '↗'
+                            : isStatusChange
+                            ? '🔄'
+                            : '•';
+                        const badgeClass =
+                          log.tone === 'danger'
+                            ? 'bg-rose-50 text-rose-700 dark:bg-rose-500/15 dark:text-rose-300'
+                            : log.tone === 'warning'
+                            ? 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300'
+                            : log.tone === 'success'
+                            ? 'bg-emerald-50 text-emerald-700 dark:bg-emerald-500/15 dark:text-emerald-300'
+                            : isShipping
+                            ? 'bg-purple-50 text-purple-600 dark:bg-purple-500/15 dark:text-purple-400'
+                            : log.tone === 'info'
+                            ? 'bg-sky-50 text-sky-700 dark:bg-sky-500/15 dark:text-sky-300'
+                            : isStatusChange
+                            ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400'
+                            : 'bg-slate-200/60 text-slate-700 dark:bg-slate-700 dark:text-slate-300';
 
-              {/* Detailed Audit Logs Timeline Feed */}
-              <div className="bg-white dark:bg-[#0f1523] rounded-[2rem] border border-slate-200/80 dark:border-white/10 p-6 shadow-sm space-y-6 text-right">
-                <div className="flex justify-between items-center border-b border-slate-200 dark:border-white/5 pb-4 flex-row-reverse">
-                  <h4 className="font-black text-slate-800 dark:text-white text-base flex items-center gap-2">
-                    <FileSearch size={18} className="text-indigo-500" />
-                    <span>سجل التدقيق والنشاطات التفصيلي (Audit Trail)</span>
-                  </h4>
-                  <span className="text-xs font-black text-slate-400">
-                    عدد السجلات: {order.auditLogs?.length || 0} عملية
-                  </span>
-                </div>
-
-                {order.auditLogs && order.auditLogs.length > 0 ? (
-                  <div className="space-y-4 relative before:absolute before:right-6 before:top-4 before:bottom-4 before:w-0.5 before:bg-slate-200 dark:before:bg-slate-800">
-                    {order.auditLogs.slice().reverse().map((log, idx) => {
-                      const isStatusChange = log.action.includes('حالة') || log.action.includes('تغيير');
-                      const isFinancial = log.action.includes('مالي') || log.action.includes('سعر') || log.action.includes('عربون');
-                      const isShipping = log.action.includes('بوليصة') || log.action.includes('شحن');
-
-                      return (
-                        <div key={idx} className="relative pr-14 group">
-                          {/* Timeline Marker Bullet */}
-                          <div className={`absolute right-3 top-4 w-6.5 h-6.5 rounded-full border-4 border-white dark:border-[#0f1523] flex items-center justify-center text-[10px] z-10 shadow-sm ${
-                            isStatusChange ? 'bg-indigo-600 text-white' :
-                            isFinancial ? 'bg-emerald-600 text-white' :
-                            isShipping ? 'bg-purple-600 text-white' :
-                            'bg-slate-500 text-white'
-                          }`}>
-                            {isStatusChange ? '🔄' : isFinancial ? '💰' : isShipping ? '📦' : '•'}
-                          </div>
-
-                          <div className="p-5 bg-slate-50/80 dark:bg-slate-800/40 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 rounded-2xl border border-slate-200/60 dark:border-white/5 transition-all">
-                            <div className="flex justify-between items-start mb-2 flex-row-reverse">
-                              <span className={`px-3 py-1 rounded-xl text-xs font-black ${
-                                isStatusChange ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400' :
-                                isFinancial ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400' :
-                                isShipping ? 'bg-purple-50 text-purple-600 dark:bg-purple-500/15 dark:text-purple-400' :
-                                'bg-slate-200/60 text-slate-700 dark:bg-slate-700 dark:text-slate-300'
-                              }`}>
-                                {log.action}
-                              </span>
-                              <span className="text-[11px] font-bold text-slate-400 font-mono">
-                                {new Intl.DateTimeFormat('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(log.timestamp))}
-                              </span>
+                        return (
+                          <div key={log.id || idx} className="relative pr-14 group">
+                            {/* Timeline Marker Bullet */}
+                            <div className={`absolute right-3 top-4 w-6.5 h-6.5 rounded-full border-4 border-white dark:border-[#0f1523] flex items-center justify-center text-[10px] font-black z-10 shadow-sm ${bulletClass}`}>
+                              {bulletGlyph}
                             </div>
-                            
-                            <p className="text-sm font-bold text-slate-800 dark:text-slate-200 leading-relaxed mb-3">
-                              {log.details}
-                            </p>
-                            
-                            <div className="flex items-center justify-end gap-2 text-[11px] font-bold text-slate-400 pt-2 border-t border-slate-200/40 dark:border-white/5">
-                              <span>بواسطة المستخدم: <strong className="text-slate-600 dark:text-slate-300 font-mono">{log.userEmail || 'النظام التلقائي'}</strong></span>
-                              <UserIcon size={12} className="opacity-60" />
+
+                            <div className="p-5 bg-slate-50/80 dark:bg-slate-800/40 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 rounded-2xl border border-slate-200/60 dark:border-white/5 transition-all">
+                              <div className="flex flex-wrap justify-between items-start gap-2 mb-2 flex-row-reverse">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <span className={`px-3 py-1 rounded-xl text-xs font-black ${badgeClass}`}>
+                                    {log.action}
+                                  </span>
+
+                                  {log.waybillRef && (
+                                    <button
+                                      type="button"
+                                      onClick={() => handleCopy(log.waybillRef!, `wb_${log.id}`)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 text-[11px] font-black font-mono cursor-pointer hover:bg-indigo-100"
+                                      title="نسخ رقم البوليصة"
+                                    >
+                                      <span>بوليصة #{log.waybillRef}</span>
+                                      {copiedField === `wb_${log.id}` ? <Check size={12} className="text-emerald-600" /> : <Copy size={12} />}
+                                    </button>
+                                  )}
+                                </div>
+
+                                <span className="text-[11px] font-bold text-slate-400 font-mono">
+                                  {(() => {
+                                    const d = new Date(log.timestamp);
+                                    return Number.isNaN(d.getTime())
+                                      ? log.timestamp
+                                      : new Intl.DateTimeFormat('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }).format(d);
+                                  })()}
+                                </span>
+                              </div>
+                              
+                              <p className="text-sm font-bold text-slate-800 dark:text-slate-200 leading-relaxed mb-3">
+                                {log.details}
+                              </p>
+                              
+                              <div className="flex items-center justify-end gap-2 text-[11px] font-bold text-slate-400 pt-2 border-t border-slate-200/40 dark:border-white/5">
+                                <span>بواسطة: <strong className="text-slate-600 dark:text-slate-300 font-mono">{log.userEmail || 'النظام التلقائي'}</strong></span>
+                                <UserIcon size={12} className="opacity-60" />
+                              </div>
                             </div>
                           </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-                ) : (
-                  <div className="py-16 text-center text-slate-400 bg-slate-50/50 dark:bg-slate-800/20 rounded-3xl border border-dashed border-slate-200 dark:border-slate-800 space-y-2">
-                    <History size={36} className="mx-auto text-slate-300 dark:text-slate-600 mb-2" />
-                    <p className="text-base font-black text-slate-600 dark:text-slate-300">لا يوجد سجل أنشطة مسجل لهذا الأوردر حتى الآن</p>
-                    <p className="text-xs font-bold text-slate-400">سيظهر هنا أي تغيير في حالة الشحنة أو تعديل في الفاتورة مستقبلاً</p>
-                  </div>
-                )}
-              </div>
+                        );
+                      })}
+                    </div>
+                  ) : (
+                    <div className="py-12 text-center text-slate-400 bg-slate-50/50 dark:bg-slate-800/20 rounded-3xl border border-dashed border-slate-200 dark:border-slate-800 space-y-3">
+                      <History size={32} className="mx-auto text-slate-300 dark:text-slate-600" />
+                      <p className="text-sm font-black text-slate-600 dark:text-slate-300">لا توجد سجلات مطابقة للفلتر المحدد</p>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setAuditFilterCategory('all');
+                          setAuditSearchQuery('');
+                        }}
+                        className="px-4 py-2 rounded-xl bg-indigo-50 dark:bg-indigo-950/50 text-indigo-600 dark:text-indigo-400 text-xs font-black cursor-pointer"
+                      >
+                        عرض كل السجلات ({unifiedAuditLogs.length})
+                      </button>
+                    </div>
+                  )}
+                </div>
 
-            </div>
-          )}
+              </div>
+            );
+          })()}
 
           {/* TAB 4: UNIFIED 360 OPERATIONS TIMELINE */}
           {activeTab === 'operations' && (
@@ -1600,6 +2578,7 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
               <OrderOperationsTimelineView
                 dossier={order360Dossier}
                 onPreviewBankProof={handleOpenAttachedBankProof}
+                onNavigateTab={setActiveTab}
                 onInspectCashout={
                   storeId
                     ? () => {
@@ -1630,7 +2609,7 @@ export const OrderDetailsModal: React.FC<OrderDetailsModalProps> = ({
 
       </div>
 
-      {showWhatsAppChatModal && (
+      {whatsappApiConnected && showWhatsAppChatModal && (
         <OrderWhatsAppChatModal
           order={order}
           orders={allOrders.length > 0 ? allOrders : [order]}

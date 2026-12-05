@@ -121,7 +121,15 @@ export const showOrderWebNotification = (
   }
 
   try {
-    const total = (order.productPrice || 0) + (order.shippingFee || 0) - (order.discount || 0);
+    const hasManualOverride =
+      order.totalAmountOverride !== undefined &&
+      order.totalAmountOverride !== null &&
+      !Number.isNaN(Number(order.totalAmountOverride));
+    const total = hasManualOverride
+      ? Number(order.totalAmountOverride)
+      : typeof order.totalPrice === 'number' && !Number.isNaN(order.totalPrice)
+      ? order.totalPrice
+      : Math.max(0, (order.productPrice || 0) + (order.shippingFee || 0) - (order.discount || 0) - (order.advancePayment || 0));
     const orderNum = order.orderNumber || order.id || 'جديد';
     const customer = order.customerName || 'عميل جديد';
     const city = order.governorate || order.shippingArea || 'غير محدد';

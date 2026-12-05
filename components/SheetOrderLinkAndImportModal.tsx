@@ -18,6 +18,9 @@ import {
 import { Order, OrderItem, OrderStatus, PaymentStatus, Product, Settings, ShippingOption } from '../types';
 import { generateBostaShippingOptions } from '../constants';
 import {
+  isCustomerReturnPickupShipmentType,
+  isExchangeShipmentType,
+  isPickAndChooseShipmentType,
   resolveSheetFlexShipOrderFields,
   SheetAuditRow,
   normalizeTrackingCode
@@ -69,6 +72,9 @@ export interface SheetOrderImportPayload {
   flexShipCompanyFee?: number;
   flexShipFeePaidByCustomer?: boolean;
   flexShipTransactionAdded?: boolean;
+  shipmentType?: Order['shipmentType'];
+  orderType?: Order['orderType'];
+  bostaDeliveryType?: string;
 }
 
 export interface SheetOrderLinkUpdatePayload {
@@ -86,6 +92,9 @@ export interface SheetOrderLinkUpdatePayload {
   flexShipCompanyFee?: number;
   flexShipFeePaidByCustomer?: boolean;
   flexShipTransactionAdded?: boolean;
+  shipmentType?: Order['shipmentType'];
+  orderType?: Order['orderType'];
+  bostaDeliveryType?: string;
 }
 
 export interface SheetOrderUpdatePayload {
@@ -120,6 +129,9 @@ export interface SheetOrderUpdatePayload {
   flexShipCompanyFee?: number;
   flexShipFeePaidByCustomer?: boolean;
   flexShipTransactionAdded?: boolean;
+  shipmentType?: Order['shipmentType'];
+  orderType?: Order['orderType'];
+  bostaDeliveryType?: string;
 }
 
 export interface SheetOrderLinkAndImportModalProps {
@@ -644,15 +656,21 @@ export default function SheetOrderLinkAndImportModal({
 
   // Infer default statuses from sheet row
   const sheetStatusLower = (sheetRow.sheetStatus || '').toLowerCase();
+  const isExchangedRow =
+    sheetStatusLower.includes('exchanged') ||
+    sheetStatusLower.includes('تم الاستبدال') ||
+    sheetStatusLower.includes('تم التبديل');
   const isReturnedRow =
-    sheetRow.category === 'not_collected_customer' ||
-    sheetStatusLower.includes('return') ||
-    sheetStatusLower.includes('cancel') ||
-    sheetStatusLower.includes('fail') ||
-    sheetStatusLower.includes('مرتجع');
+    !isExchangedRow &&
+    (sheetRow.category === 'not_collected_customer' ||
+      sheetStatusLower.includes('return') ||
+      sheetStatusLower.includes('cancel') ||
+      sheetStatusLower.includes('fail') ||
+      sheetStatusLower.includes('مرتجع'));
   const isDeliveredRow =
     !isReturnedRow &&
-    (sheetStatusLower.includes('deliver') ||
+    (isExchangedRow ||
+      sheetStatusLower.includes('deliver') ||
       sheetStatusLower.includes('تم التسليم') ||
       Boolean(sheetRow.sheetDeliveredAt) ||
       sheetRow.sheetGrossAmount > 0);
@@ -662,6 +680,8 @@ export default function SheetOrderLinkAndImportModal({
     ? 'مرتجع'
     : hasCashout && isDeliveredRow
     ? 'تم_التحصيل'
+    : isExchangedRow
+    ? 'تم_الاستبدال'
     : isDeliveredRow
     ? 'تم_التوصيل'
     : 'قيد_الشحن';
@@ -1151,7 +1171,22 @@ export default function SheetOrderLinkAndImportModal({
         : 0,
       flexShipFeePaidByCustomer: enableFlexShip && flexShipPaidByCustomer,
       flexShipTransactionAdded:
-        enableFlexShip && flexShipPaidByCustomer && walletShippingSource === 'carrier'
+        enableFlexShip && flexShipPaidByCustomer && walletShippingSource === 'carrier',
+      ...(isExchangeShipmentType(sheetRow.sheetType, sheetRow.oldType, sheetRow.isExchangeShipment ? 'EXCHANGE' : '')
+        ? {
+            shipmentType: 'exchange' as const,
+            orderType: 'exchange' as const,
+            bostaDeliveryType: sheetRow.sheetType || sheetRow.oldType || 'EXCHANGE'
+          }
+        : sheetRow.isCustomerReturnPickup ||
+          isCustomerReturnPickupShipmentType(sheetRow.sheetType, sheetRow.oldType)
+        ? {
+            shipmentType: 'return' as const,
+            bostaDeliveryType: sheetRow.sheetType || sheetRow.oldType || 'CRP'
+          }
+        : sheetRow.sheetType
+        ? { bostaDeliveryType: sheetRow.sheetType }
+        : {})
     });
     onClose();
   };
@@ -1197,7 +1232,40 @@ export default function SheetOrderLinkAndImportModal({
       flexShipTransactionAdded:
         enableFlexShip && flexShipPaidByCustomer && walletShippingSource === 'carrier'
           ? true
-          : resolvedMatchedOrder.flexShipTransactionAdded
+          : resolvedMatchedOrder.flexShipTransactionAdded,
+      ...(isExchangeShipmentType(
+        sheetRow.sheetType,
+        sheetRow.oldType,
+        sheetRow.isExchangeShipment ? 'EXCHANGE' : '',
+        resolvedMatchedOrder.shipmentType,
+        resolvedMatchedOrder.orderType,
+        resolvedMatchedOrder.bostaDeliveryType
+      )
+        ? {
+            shipmentType: 'exchange' as const,
+            orderType: 'exchange' as const,
+            bostaDeliveryType:
+              sheetRow.sheetType || sheetRow.oldType || resolvedMatchedOrder.bostaDeliveryType || 'EXCHANGE'
+          }
+        : sheetRow.isCustomerReturnPickup ||
+          isCustomerReturnPickupShipmentType(
+            sheetRow.sheetType,
+            sheetRow.oldType,
+            resolvedMatchedOrder.shipmentType,
+            resolvedMatchedOrder.orderType,
+            resolvedMatchedOrder.bostaDeliveryType
+          )
+        ? {
+            shipmentType:
+              resolvedMatchedOrder.shipmentType === 'maintenance_pickup'
+                ? ('maintenance_pickup' as const)
+                : ('return' as const),
+            bostaDeliveryType:
+              sheetRow.sheetType || sheetRow.oldType || resolvedMatchedOrder.bostaDeliveryType || 'CRP'
+          }
+        : sheetRow.sheetType
+        ? { bostaDeliveryType: sheetRow.sheetType }
+        : {})
     });
     onClose();
   };
@@ -1243,6 +1311,39 @@ export default function SheetOrderLinkAndImportModal({
               flexShipTransactionAdded:
                 enableFlexShip && flexShipPaidByCustomer && walletShippingSource === 'carrier'
             }
+          : {}),
+        ...(isExchangeShipmentType(
+          sheetRow.sheetType,
+          sheetRow.oldType,
+          sheetRow.isExchangeShipment ? 'EXCHANGE' : '',
+          selectedExistingOrder.shipmentType,
+          selectedExistingOrder.orderType,
+          selectedExistingOrder.bostaDeliveryType
+        )
+          ? {
+              shipmentType: 'exchange' as const,
+              orderType: 'exchange' as const,
+              bostaDeliveryType:
+                sheetRow.sheetType || sheetRow.oldType || selectedExistingOrder.bostaDeliveryType || 'EXCHANGE'
+            }
+          : sheetRow.isCustomerReturnPickup ||
+            isCustomerReturnPickupShipmentType(
+              sheetRow.sheetType,
+              sheetRow.oldType,
+              selectedExistingOrder.shipmentType,
+              selectedExistingOrder.orderType,
+              selectedExistingOrder.bostaDeliveryType
+            )
+          ? {
+              shipmentType:
+                selectedExistingOrder.shipmentType === 'maintenance_pickup'
+                  ? ('maintenance_pickup' as const)
+                  : ('return' as const),
+              bostaDeliveryType:
+                sheetRow.sheetType || sheetRow.oldType || selectedExistingOrder.bostaDeliveryType || 'CRP'
+            }
+          : sheetRow.sheetType
+          ? { bostaDeliveryType: sheetRow.sheetType }
           : {})
       });
     } else {
@@ -1264,8 +1365,50 @@ export default function SheetOrderLinkAndImportModal({
         {/* Header */}
         <div className="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-start justify-between gap-3 shrink-0">
           <div>
-            <h3 className="text-base font-black text-slate-900 dark:text-white">
-              ربط / تنزيل الأوردر وتسوية فرق سعر الشحن
+            <h3 className="text-base font-black text-slate-900 dark:text-white flex flex-wrap items-center gap-2">
+              <span>ربط / تنزيل الأوردر وتسوية فرق سعر الشحن</span>
+              {(sheetRow.isExchangeShipment ||
+                isExchangeShipmentType(
+                  sheetRow.sheetType,
+                  sheetRow.oldType,
+                  resolvedMatchedOrder?.shipmentType,
+                  resolvedMatchedOrder?.orderType,
+                  resolvedMatchedOrder?.bostaDeliveryType
+                )) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-black bg-indigo-100 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800">
+                  <span>
+                    {isPickAndChooseShipmentType(sheetRow.sheetType, sheetRow.oldType)
+                      ? '📦 تسليم جزئي'
+                      : '🔄 شحنة تبديل / استبدال'}
+                  </span>
+                </span>
+              )}
+              {(sheetRow.isCustomerReturnPickup ||
+                isCustomerReturnPickupShipmentType(
+                  sheetRow.sheetType,
+                  sheetRow.oldType,
+                  resolvedMatchedOrder?.shipmentType,
+                  resolvedMatchedOrder?.orderType,
+                  resolvedMatchedOrder?.bostaDeliveryType
+                )) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-black bg-amber-100 dark:bg-amber-950/70 text-amber-800 dark:text-amber-300 border border-amber-200 dark:border-amber-800">
+                  <span>↩️ شحنة استرجاع من العميل / صيانة</span>
+                </span>
+              )}
+              {(sheetRow.isCarrierOnlinePayment || (sheetRow.onlinePaymentAmount || 0) > 0) && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-black bg-sky-100 dark:bg-sky-950/70 text-sky-700 dark:text-sky-300 border border-sky-200 dark:border-sky-800">
+                  <span>💳 دفع أونلاين لشركة الشحن</span>
+                </span>
+              )}
+              {(sheetRow.pointsCreditsUsed || 0) > 0 && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[11px] font-black bg-violet-100 dark:bg-violet-950/70 text-violet-700 dark:text-violet-300 border border-violet-200 dark:border-violet-800">
+                  <span>
+                    {sheetRow.pointsUsageMode === 'partial_points_cod_diff'
+                      ? '⭐ خصم نقاط + فرق من التحصيل'
+                      : '⭐ خصم شحنة من النقاط'}
+                  </span>
+                </span>
+              )}
             </h3>
             <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-slate-500">
               <span className="font-mono tabular-nums font-bold text-indigo-600 dark:text-indigo-400">

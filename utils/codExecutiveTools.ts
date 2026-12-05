@@ -17,6 +17,7 @@ import {
   TwoWayCodAuditResult,
   UploadedSheetFile
 } from './codReconciliation';
+import { unwrapBostaDeliveryType } from './shippingStatus';
 
 const round2 = (n: number): number => Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
 
@@ -192,7 +193,7 @@ export async function fetchBostaDeliveriesAsUploadedFile(params: {
       raw: {
         'Tracking Number': tracking,
         'Business Reference': d?.businessReference || '',
-        Type: d?.type?.value || d?.type || 'Deliver',
+        Type: unwrapBostaDeliveryType(d?.type) || 'Deliver',
         State: String(stateValue),
         COD: cod,
         'Shipping Fees': shippingFee,

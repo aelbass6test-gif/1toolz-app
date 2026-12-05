@@ -4,15 +4,24 @@ import type { D1LikeDatabase } from "./d1Types";
 import {
   applyConfirmItRemoteState,
   buildConfirmItOrderPayload,
+  enrichConfirmItRemoteOrderDetail,
+  extractConfirmItCancellationReason,
+  extractConfirmItEventsArray,
+  extractConfirmItHelpRequest,
+  fetchConfirmItDashboardOrdersMap,
   generateConfirmItSecretHex,
   isConfirmItLoginOrRedirectResponse,
+  isGenericConfirmItCancellationReason,
   resolveConfirmItConfigFromSettings,
   resolveConfirmItTarget,
   isOrderPaidOnlineForConfirmIt,
   normalizeConfirmItStatus,
   signInConfirmItSession,
-  timingSafeSecretEqual
+  timingSafeSecretEqual,
+  type ConfirmItDetailProbeState
 } from "../../utils/confirmit";
+import { cancelPrePickupWaybillAndRefund } from "../../utils/carrierPrePickupCancel";
+import { hasBostaShipmentBeenPickedUp } from "../../utils/shippingStatus";
 
 function response(request: Request, env: any, body: unknown, status = 200): Response {
   const origin = request.headers.get("Origin") || "";
@@ -115,6 +124,17 @@ const buildPatch = (ord: any) => ({
   waybillNumber: ord.waybillNumber,
   bostaTrackingNumber: ord.bostaTrackingNumber,
   bostaDeliveryId: ord.bostaDeliveryId,
+  turboTrackingNumber: ord.turboTrackingNumber,
+  turboDeliveryId: ord.turboDeliveryId,
+  cancelledWaybillNumber: ord.cancelledWaybillNumber,
+  bostaStatus: ord.bostaStatus,
+  bostaStatusCode: ord.bostaStatusCode,
+  bostaTerminatedAt: ord.bostaTerminatedAt,
+  bostaTerminatedBeforePickup: ord.bostaTerminatedBeforePickup,
+  shippingAndInsuranceDeducted: ord.shippingAndInsuranceDeducted,
+  inspectionFeeDeducted: ord.inspectionFeeDeducted,
+  returnFeeDeducted: ord.returnFeeDeducted,
+  shippingPointsRefundedAt: ord.shippingPointsRefundedAt,
   updatedAt: ord.updatedAt
 });
 
@@ -274,25 +294,41 @@ async function callback(request: Request, env: any, db: D1LikeDatabase): Promise
   const rawStatus = String(
     body?.status || body?.confirmation_status || body?.order_status || body?.data?.status || url.searchParams.get("status") || rawEvent || ""
   ).trim();
+  const helpInfo = extractConfirmItHelpRequest(body, rawEvent);
+  const extractedCancelReason = extractConfirmItCancellationReason(body);
   const remotePayload = {
     ...(typeof body === "object" && body ? body : {}),
     id: body?.id ?? body?.data?.id ?? currentOrder?.confirmItSync?.confirmItOrderId,
     status: rawStatus,
     responded_at: body?.responded_at || body?.updated_at || new Date().toISOString(),
-    cancellation_reason: body?.cancellation_reason || body?.cancel_reason || body?.reason || body?.data?.reason || "",
-    help_requested: Boolean(
-      body?.help_requested ||
-      body?.support_requested ||
-      body?.needs_support ||
-      rawEvent.toLowerCase().includes("support") ||
-      rawEvent.toLowerCase().includes("help")
-    )
+    cancellation_reason: extractedCancelReason,
+    help_requested: helpInfo.helpRequested,
+    ...(helpInfo.helpRequestedAt ? { help_requested_at: helpInfo.helpRequestedAt } : {}),
+    ...(helpInfo.helpMessage ? { help_message: helpInfo.helpMessage } : {})
   };
 
   const nowIso = new Date().toISOString();
   const transition = applyConfirmItRemoteState(currentOrder, remotePayload, cfg, nowIso, extRef || String(currentOrder.orderNumber || currentOrder.id), orderIndex);
   let updatedOrder = transition.changed ? { ...transition.updatedOrder } : { ...currentOrder };
   let extraChanged = false;
+
+  if (
+    updatedOrder.status === "ملغي" &&
+    (transition.shouldAutoCancelCarrier || (transition.changed && !hasBostaShipmentBeenPickedUp(currentOrder)))
+  ) {
+    const cancelRes = await cancelPrePickupWaybillAndRefund(updatedOrder, store, {
+      sourceLabel: "Confirm It Bot",
+      nowIso,
+      previousStatusBeforeCancel: currentOrder.status,
+      bostaFallbackApiKey: env?.BOSTA_API_KEY,
+      turboFallbackApiKey: env?.TURBO_API_KEY,
+      suffix: `cf_wh_${orderIndex}`
+    });
+    updatedOrder = cancelRes.order;
+    if (cancelRes.storeMutated || cancelRes.terminated || cancelRes.rejectedAlreadyPickedUp) {
+      extraChanged = true;
+    }
+  }
 
   const rawFinancial = String(body?.financial_status || body?.data?.financial_status || "").toLowerCase();
   if (rawFinancial === "paid" || rawEvent.toLowerCase().includes("paid")) {
@@ -415,27 +451,88 @@ async function runSyncForStore(env: any, db: D1LikeDatabase, storeId: string, st
   const syncedOrders: Array<Record<string, any>> = [];
   const now = new Date().toISOString();
 
-  for (const item of remoteOrders) {
-    const ref = String(item?.external_id || item?.order_number || item?.reference || "").replace(/^#/, "").trim();
+  const dashboardOrdersMap = await fetchConfirmItDashboardOrdersMap({
+    ordersEndpointUrl: cfg.resolved.url,
+    sessionCookie: cfg.sessionCookie
+  });
+
+  const detailProbeState: ConfirmItDetailProbeState = { mode: "unknown", fetchedCount: 0 };
+  const sortedRemoteOrders = [...remoteOrders].sort((a, b) => {
+    const tA = Date.parse(String(a?.updated_at || a?.responded_at || a?.created_at || "")) || 0;
+    const tB = Date.parse(String(b?.updated_at || b?.responded_at || b?.created_at || "")) || 0;
+    if (tA !== tB) return tB - tA;
+    return (Number(b?.id) || 0) - (Number(a?.id) || 0);
+  });
+
+  for (const rawItem of sortedRemoteOrders) {
+    const ref = String(rawItem?.external_id || rawItem?.order_number || rawItem?.reference || "").replace(/^#/, "").trim();
     if (!ref) continue;
     const idx = orders.findIndex((o: any) => String(o.orderNumber || "").replace(/^#/, "") === ref || String(o.id) === ref || String(o.confirmItSync?.orderNumberSent || "").replace(/^#/, "") === ref);
     if (idx < 0) continue;
     const current = orders[idx];
-    const remoteStatus = normalizeConfirmItStatus(item?.status);
-    const help = Boolean(item?.help_requested || item?.support_requested || item?.needs_support || remoteStatus.includes("help") || remoteStatus.includes("support") || String(item?.support || "").includes("مساعدة"));
-    if (!remoteStatus && !help) continue;
+    const dashMatch =
+      (rawItem?.id !== undefined && rawItem?.id !== null ? dashboardOrdersMap.byId.get(String(rawItem.id)) : undefined) ||
+      dashboardOrdersMap.byExternalId.get(ref);
+    const item = dashMatch ? { ...rawItem, ...dashMatch, id: rawItem.id ?? dashMatch.id } : rawItem;
 
-    const transition = applyConfirmItRemoteState(current, item, cfg, now, ref, idx);
+    const initialStatus = normalizeConfirmItStatus(item?.status);
+    const initialHelp = extractConfirmItHelpRequest(item);
+    const initialCancelReason = extractConfirmItCancellationReason(item);
+    const listHasEvents = extractConfirmItEventsArray(item).length > 0;
+    const hasDashboardFields = Boolean(dashMatch);
+    const needsHelpDetail =
+      (!initialStatus || initialStatus === "pending" || initialStatus === "unreachable") &&
+      !initialHelp.helpRequested &&
+      !current.confirmItSync?.helpRequested &&
+      !listHasEvents &&
+      !hasDashboardFields;
+    const needsCancelReasonDetail =
+      initialStatus === "cancelled" &&
+      !initialCancelReason &&
+      !hasDashboardFields &&
+      isGenericConfirmItCancellationReason(current.cancellationReason || current.confirmItSync?.cancellationReason);
+
+    const enrichedItem =
+      needsHelpDetail || needsCancelReasonDetail
+        ? await enrichConfirmItRemoteOrderDetail({
+            remote: item,
+            ordersEndpointUrl: cfg.resolved.url,
+            sessionCookie: cfg.sessionCookie,
+            probeState: detailProbeState
+          })
+        : item;
+
+    const remoteStatus = normalizeConfirmItStatus(enrichedItem?.status);
+    const help = extractConfirmItHelpRequest(enrichedItem);
+    const cancelReason = extractConfirmItCancellationReason(enrichedItem);
+    if (!remoteStatus && !help.helpRequested && !cancelReason) continue;
+
+    const transition = applyConfirmItRemoteState(current, enrichedItem, cfg, now, ref, idx);
     if (!transition.changed) {
       syncedOrders.push(buildPatch(current));
       continue;
     }
 
-    const updated = transition.updatedOrder;
+    let updated = transition.updatedOrder;
     confirmedCount += transition.confirmedIncrement;
     cancelledCount += transition.cancelledIncrement;
     unreachableCount += transition.unreachableIncrement;
     preservedCarrierCount += transition.preservedCarrierIncrement;
+
+    if (
+      updated.status === "ملغي" &&
+      (transition.shouldAutoCancelCarrier || (transition.changed && !hasBostaShipmentBeenPickedUp(current)))
+    ) {
+      const cancelRes = await cancelPrePickupWaybillAndRefund(updated, store, {
+        sourceLabel: "Confirm It Bot",
+        nowIso: now,
+        previousStatusBeforeCancel: current.status,
+        bostaFallbackApiKey: env?.BOSTA_API_KEY,
+        turboFallbackApiKey: env?.TURBO_API_KEY,
+        suffix: `cf_sync_${idx}`
+      });
+      updated = cancelRes.order;
+    }
 
     orders[idx] = updated;
     updatedCount++;

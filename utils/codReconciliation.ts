@@ -10,6 +10,16 @@ import {
 import { calculateOrderProfitLoss, getCompanySpecificFees } from './financials';
 import { getEffectivePrepaidShippingPoints } from './shippingPointsWallet';
 import { CARRIER_PRESETS, detectCarrierFromHeadersAndFilename } from './codCarrierPresets';
+import {
+  isCarrierOnlinePaymentMethod,
+  isCustomerReturnPickupType,
+  isExchangeDeliveryType,
+  isExchangedAndReturnedStatusText,
+  isExchangedStatusText,
+  isPickAndChooseDeliveryType,
+  unwrapBostaDeliveryType
+} from './shippingStatus';
+import { translateBostaExceptionReason } from './trackingHelpers';
 
 // Brand Family normalization merges ONLY spelling/orthography variants of the exact same brand (NO merging of distinct brands like "وان تولز" vs "إن تولز")
 export const getBrandFamilyMeta = (name?: string): { key: string; label: string } => {
@@ -114,6 +124,10 @@ export interface SheetRowFeeBreakdown {
   discountsAndCredits: number;
   flexShipAmount: number;
   flexShipFees?: number;
+  pointsCreditsUsed?: number;
+  onlinePaymentAmount?: number;
+  depositAmount?: number;
+  onlinePaymentFees?: number;
 }
 
 export type WarehouseReturnStatus =
@@ -140,6 +154,16 @@ export interface SheetAuditRow {
   dropoffAddress?: string;
   packageDescription?: string;
   sheetType?: string;
+  oldType?: string;
+  isExchangeShipment?: boolean;
+  isCustomerReturnPickup?: boolean;
+  onlinePaymentAmount?: number;
+  depositAmount?: number;
+  carrierPaymentMethod?: string;
+  isCarrierOnlinePayment?: boolean;
+  pointsCreditsUsed?: number;
+  codFeeDifferenceDeducted?: number;
+  pointsUsageMode?: 'full_points' | 'partial_points_cod_diff';
   currentHub?: string;
   exceptionReason?: string;
   attemptsCount?: number;
@@ -910,9 +934,16 @@ export interface ZeroAttemptReturnAlert {
   brandName?: string;
   dropoffCity?: string;
   sheetStatus: string;
+  shipmentType?: string;
+  oldType?: string;
+  isPickAndChoose?: boolean;
+  isExchangeShipment?: boolean;
   exceptionReason?: string;
+  translatedExceptionReason?: string;
+  isOutOfCoverage?: boolean;
   forwardAttempts: number;
   totalAttempts: number;
+  returnAttempts?: number;
   shippingFeesDeducted: number;
   sheetCashoutId?: string;
   matchedOrder: Order | null;
@@ -1189,6 +1220,8 @@ export interface CashoutForensicAuditEntry {
   bankMatchedFileId?: string;
   bankMatchedFileName?: string;
   bankMatchedPageNumber?: number;
+  linkedBrandNames?: string[];
+  expectedFromTxCyclesNet?: number;
   reasonSummary: string;
 }
 
@@ -2226,6 +2259,7 @@ export function computeOrderCodExpectation(
 const isReturnedOrUncollectedStatus = (statusStr: string): boolean => {
   const low = statusStr.trim().toLowerCase();
   if (!low) return false;
+  if (isExchangedStatusText(low)) return false;
   return (
     low.includes('return') ||
     low.includes('cancel') ||
@@ -2275,6 +2309,7 @@ const isSheetInTransitStatus = (statusStr: string): boolean => {
 const isExplicitDeliveredStatus = (statusStr: string): boolean => {
   const low = statusStr.trim().toLowerCase();
   if (!low) return false;
+  if (isExchangedStatusText(low)) return true;
   return (
     low === 'delivered' ||
     low.includes('delivered') ||
@@ -2310,25 +2345,388 @@ const isExplicitPaid = (paymentStatusStr: string): boolean => {
   );
 };
 
+const isMeaningfulCellVal = (v: unknown): boolean => {
+  if (v === undefined || v === null) return false;
+  const s = String(v).trim();
+  if (!s) return false;
+  const low = s.toLowerCase();
+  return low !== 'n/a' && low !== 'na' && low !== '-' && low !== '--' && low !== '<nil>' && low !== 'null' && low !== 'none';
+};
+
 const pickCell = (
   raw: Record<string, unknown>,
   colName?: string,
   fallbackNames: string[] = [],
   excludeSubstrings: string[] = []
 ): unknown => {
-  if (colName && raw[colName] !== undefined && raw[colName] !== '') return raw[colName];
+  if (colName && isMeaningfulCellVal(raw[colName])) return raw[colName];
   const keys = Object.keys(raw);
   for (const pat of fallbackNames) {
     const exact = keys.find(k => k.trim().toLowerCase() === pat);
-    if (exact && raw[exact] !== undefined && raw[exact] !== '') return raw[exact];
+    if (exact && isMeaningfulCellVal(raw[exact])) return raw[exact];
     const found = keys.find(k => {
       const low = k.trim().toLowerCase();
       return low.includes(pat) && !excludeSubstrings.some(ex => low.includes(ex));
     });
-    if (found && raw[found] !== undefined && raw[found] !== '') return raw[found];
+    if (found && isMeaningfulCellVal(raw[found])) return raw[found];
   }
   return '';
 };
+
+const SHIPMENT_TYPE_EXCLUDE_SUBSTRINGS = [
+  'payment',
+  'package',
+  'account',
+  'business',
+  'fee',
+  'size',
+  'pickup city',
+  'pickup date',
+  'pickup hub',
+  'pickup id',
+  'pickup request',
+  'expected pickup',
+  'picked',
+  'pickup address',
+  'pickup fee',
+  'voucher',
+  'transaction',
+  'match',
+  'alert',
+  'fraud',
+  'bank',
+  'card'
+];
+
+export const isExchangeShipmentType = (...values: Array<unknown>): boolean =>
+  values.some(v => isExchangeDeliveryType(v));
+
+export const isPickAndChooseShipmentType = (...values: Array<unknown>): boolean =>
+  values.some(v => isPickAndChooseDeliveryType(v));
+
+export const isCustomerReturnPickupShipmentType = (...values: Array<unknown>): boolean =>
+  !isExchangeShipmentType(...values) && values.some(v => isCustomerReturnPickupType(v));
+
+export const isReplacementOrCrpShipmentType = (...values: Array<unknown>): boolean =>
+  isExchangeShipmentType(...values) ||
+  isCustomerReturnPickupShipmentType(...values) ||
+  values.some(v =>
+    /compensat|return|crp|\brto\b|25|استرجاع|إسترجاع|إرجاع|تعويض|صيانة|سحب من العميل/i.test(
+      unwrapBostaDeliveryType(v)
+    )
+  );
+
+export const isGenericSendShipmentType = (val: unknown): boolean => {
+  const t = unwrapBostaDeliveryType(val).toLowerCase();
+  return (
+    !t ||
+    t === 'send' ||
+    t === '10' ||
+    t === 'deliver' ||
+    t === 'delivery' ||
+    t === 'package delivery' ||
+    t === 'توصيل' ||
+    t === 'توصيل شحنة'
+  );
+};
+
+export const isGenericOrRtoShipmentType = (val: unknown): boolean => {
+  const t = unwrapBostaDeliveryType(val).toLowerCase();
+  return (
+    isGenericSendShipmentType(t) ||
+    t === 'rto' ||
+    t === 'return to origin' ||
+    t === 'returned to origin' ||
+    t === 'returning to origin' ||
+    t === 'return to business' ||
+    t === 'returned to business'
+  );
+};
+
+export const isBostaPickAndChooseReturnFeeFingerprint = (
+  feesAmount: number,
+  preVatShippingFees = 0
+): boolean => {
+  const f = Math.abs(feesAmount);
+  const s = Math.abs(preVatShippingFees);
+  // Bosta Alexandria / Zone 2 PICK_AND_CHOOSE + RTO tariff = 86.32 pre-VAT (98.41 with 14% VAT)
+  if (Math.abs(f - 98.41) <= 0.06 || Math.abs(s - 86.32) <= 0.06) return true;
+  if (s > 0 && Math.abs((s * 100) % 100 - 32) <= 2 && s >= 78 && s <= 115) return true;
+  return false;
+};
+
+export const pickExceptionReasonCell = (raw: Record<string, unknown>): string => {
+  const direct = String(
+    pickCell(
+      raw,
+      undefined,
+      [
+        'latest exception reason',
+        'exception reason',
+        'last exception reason',
+        'return reason',
+        'reason of return',
+        'cancellation reason',
+        'cancel reason',
+        'termination reason',
+        'failure reason',
+        'undelivered reason',
+        'rejection reason',
+        'action required reason',
+        'waiting action reason',
+        'on hold reason',
+        'hold reason',
+        'delivery sub state',
+        'sub state',
+        'sub-state',
+        'state reason',
+        'exception',
+        'reason',
+        'سبب الاستثناء',
+        'سبب الإرجاع',
+        'سبب الارتجاع',
+        'سبب الرفض',
+        'سبب الإلغاء',
+        'سبب التأخير',
+        'سبب عدم التسليم'
+      ],
+      ['code', 'count', 'date', 'time', 'number', 'id']
+    ) || ''
+  ).trim();
+  const genericStates = [
+    'delivered',
+    'returned to origin',
+    'returned to business',
+    'returned',
+    'returning to origin',
+    'in transit',
+    'picked up',
+    'created',
+    'package received',
+    'out for delivery'
+  ];
+  if (direct && !genericStates.includes(direct.toLowerCase())) {
+    return direct;
+  }
+  const notesCell = String(
+    pickCell(raw, undefined, ['notes', 'delivery notes', 'courier notes', 'ملاحظات']) || ''
+  ).trim();
+  if (
+    notesCell &&
+    /خارج[\s_-]*نطاق|تغطي|out\s*of[\s\w-]*coverage|uncovered|out\s*of[\s\w-]*zone|لا يرد|مغلق|رفض|تأجيل|عنوان غير|wrong address|no answer|switched off|refused|postponed/i.test(
+      notesCell
+    )
+  ) {
+    return notesCell;
+  }
+  return '';
+};
+
+export const isOutOfCoverageExceptionText = (...values: Array<unknown>): boolean =>
+  values.some(v =>
+    /out\s*of[\s\w-]*coverage|out\s*of[\s\w-]*zone|out\s*of[\s\w-]*service\s*area|uncovered\s*(?:area|zone|city|region)|(?:area|zone|address|location)\s*(?:is\s*)?not\s*covered|coverage\s*area|خارج[\s_-]*نطاق[\s_-]*التغطي|خارج[\s_-]*التغطي|منطقة[\s_-]*غير[\s_-]*مغطاة/i.test(
+      String(v || '')
+    )
+  );
+
+export const pickShipmentTypeCells = (
+  raw: Record<string, unknown>,
+  colName?: string
+): { primaryType: string; oldType: string; effectiveType: string } => {
+  const primaryType = unwrapBostaDeliveryType(
+    pickCell(
+      raw,
+      colName,
+      [
+        'order type',
+        'service type',
+        'delivery type',
+        'shipment type',
+        'pickup type',
+        'return type',
+        'type',
+        'نوع الشحنة',
+        'نوع الطلب',
+        'نوع الأوردر',
+        'النوع'
+      ],
+      SHIPMENT_TYPE_EXCLUDE_SUBSTRINGS
+    )
+  );
+  const oldType = unwrapBostaDeliveryType(
+    pickCell(
+      raw,
+      undefined,
+      [
+        'old type',
+        'previous type',
+        'original type',
+        'النوع السابق',
+        'نوع سابق',
+        'نوع الشحنة السابق'
+      ],
+      SHIPMENT_TYPE_EXCLUDE_SUBSTRINGS
+    )
+  );
+  const effectiveType =
+    (isPickAndChooseShipmentType(oldType) ||
+      isExchangeShipmentType(oldType) ||
+      isCustomerReturnPickupShipmentType(oldType)) &&
+    isGenericOrRtoShipmentType(primaryType)
+      ? oldType
+      : isGenericOrRtoShipmentType(primaryType) && oldType
+      ? oldType
+      : primaryType || oldType;
+  return { primaryType, oldType, effectiveType };
+};
+
+export const resolveEffectiveShipmentType = (
+  primaryType?: unknown,
+  oldType?: unknown,
+  fallbackOpType?: unknown,
+  fallbackOldOpType?: unknown,
+  matchedOrder?: Order | null,
+  extraType?: unknown
+): string => {
+  const p = unwrapBostaDeliveryType(primaryType);
+  const o = unwrapBostaDeliveryType(oldType);
+  const f = unwrapBostaDeliveryType(fallbackOpType);
+  const fo = unwrapBostaDeliveryType(fallbackOldOpType);
+  const ex = unwrapBostaDeliveryType(extraType);
+  const ordBosta = unwrapBostaDeliveryType(matchedOrder?.bostaDeliveryType);
+  const ordPartial = matchedOrder?.shipmentType === 'partial_delivery' ? 'PICK_AND_CHOOSE' : '';
+  const ordExchange =
+    matchedOrder?.shipmentType === 'exchange' || matchedOrder?.orderType === 'exchange'
+      ? 'EXCHANGE'
+      : '';
+  const ordCrp =
+    matchedOrder?.shipmentType === 'return' ||
+    matchedOrder?.shipmentType === 'maintenance_pickup' ||
+    matchedOrder?.orderType === 'maintenance'
+      ? 'CRP'
+      : '';
+
+  const candidates = [p, o, f, fo, ordBosta, ordPartial, ordExchange, ordCrp, ex].filter(Boolean);
+  if (isGenericOrRtoShipmentType(p)) {
+    const pickHit = candidates.find(c => isPickAndChooseShipmentType(c));
+    if (pickHit) return pickHit;
+    const exchangeHit = candidates.find(c => isExchangeShipmentType(c));
+    if (exchangeHit) return exchangeHit;
+    const crpHit = candidates.find(c => isCustomerReturnPickupShipmentType(c));
+    if (crpHit) return crpHit;
+    const nonGeneric = candidates.find(c => !isGenericOrRtoShipmentType(c));
+    if (nonGeneric) return nonGeneric;
+  }
+  return p || candidates[0] || '';
+};
+
+const pickOnlinePaymentCell = (raw: Record<string, unknown>): number =>
+  Math.max(
+    0,
+    parseNumericCell(
+      pickCell(
+        raw,
+        undefined,
+        [
+          'online payment amount',
+          'online payment',
+          'online amount',
+          'paid online',
+          'card payment amount',
+          'card amount',
+          'pos amount',
+          'electronic payment',
+          'مبلغ الدفع الأونلاين',
+          'مبلغ الدفع الاونلاين',
+          'دفع أونلاين',
+          'دفع اونلاين',
+          'تحصيل أونلاين',
+          'تحصيل اونلاين',
+          'دفع إلكتروني',
+          'دفع الكتروني',
+          'تحصيل بالفيزا'
+        ],
+        ['fee', 'رسوم', 'عمولة', 'status', 'حالة']
+      )
+    )
+  );
+
+const pickDepositAmountCell = (raw: Record<string, unknown>): number =>
+  Math.max(
+    0,
+    parseNumericCell(
+      pickCell(
+        raw,
+        undefined,
+        ['deposit amount', 'prepaid amount', 'عربون', 'مبلغ العربون', 'دفعة مقدمة'],
+        ['fee', 'رسوم']
+      )
+    )
+  );
+
+const pickOnlinePaymentFeesCell = (raw: Record<string, unknown>): number =>
+  Math.abs(
+    parseNumericCell(
+      pickCell(raw, undefined, [
+        'online payment fees',
+        'online fees',
+        'card fees',
+        'electronic payment fees',
+        'رسوم الدفع الأونلاين',
+        'رسوم الدفع الاونلاين',
+        'رسوم الفيزا'
+      ])
+    )
+  );
+
+const pickCarrierPaymentMethodCell = (raw: Record<string, unknown>): string =>
+  String(
+    pickCell(
+      raw,
+      undefined,
+      [
+        'payment method',
+        'payment type',
+        'collection method',
+        'collection type',
+        'طريقة الدفع',
+        'طريقة التحصيل',
+        'نوع الدفع',
+        'وسيلة الدفع'
+      ],
+      ['status', 'flex', 'حالة']
+    ) || ''
+  ).trim();
+
+const pickBostaCreditsCell = (raw: Record<string, unknown>): number =>
+  Math.abs(
+    parseNumericCell(
+      pickCell(
+        raw,
+        undefined,
+        [
+          'bosta credits',
+          'bosta credit',
+          'bosta points',
+          'credits used',
+          'points used',
+          'used points',
+          'used credits',
+          'points discount',
+          'credits discount',
+          'wallet credits',
+          'points deduction',
+          'خصم النقاط',
+          'خصم من النقاط',
+          'نقاط بوسطة',
+          'رصيد النقاط المخصوم',
+          'المخصوم من النقاط',
+          'النقاط'
+        ],
+        ['balance', 'current', 'remaining', 'رصيد حالي', 'الرصيد المتبقي']
+      )
+    )
+  );
 
 export function runTwoWayCodAudit(params: {
   orders: Order[];
@@ -2425,15 +2823,65 @@ export function runTwoWayCodAudit(params: {
     });
   }
 
-  // Separate uploaded files by role
-  const cashCycleFiles = uploadedFiles.filter(f => f.role === 'cash_cycles');
-  const bostaOrderFiles = uploadedFiles.filter(f => f.role === 'bosta_orders');
-  const warehouseFiles = uploadedFiles.filter(f => f.role === 'warehouse_orders');
-  const transactionFiles = uploadedFiles.filter(f => f.role === 'transactions');
-  const compensationFiles = uploadedFiles.filter(f => f.role === 'compensations');
-  const pickupFiles = uploadedFiles.filter(f => f.role === 'pickup_requests');
-  const creditsFiles = uploadedFiles.filter(f => f.role === 'bosta_credits');
-  const bankStatementFiles = uploadedFiles.filter(f => f.role === 'bank_statement');
+  // Separate uploaded files by role (newest-uploaded first so updated snapshots override older files)
+  const sortNewestFilesFirst = (files: UploadedSheetFile[]): UploadedSheetFile[] =>
+    files
+      .map((f, idx) => ({ f, idx, ts: Date.parse(f.uploadedAt || '') || 0 }))
+      .sort((a, b) => (b.ts !== a.ts ? b.ts - a.ts : b.idx - a.idx))
+      .map(x => x.f);
+
+  const cashCycleFiles = sortNewestFilesFirst(uploadedFiles.filter(f => f.role === 'cash_cycles'));
+  const bostaOrderFiles = sortNewestFilesFirst(uploadedFiles.filter(f => f.role === 'bosta_orders'));
+  const warehouseFiles = sortNewestFilesFirst(uploadedFiles.filter(f => f.role === 'warehouse_orders'));
+  const transactionFiles = sortNewestFilesFirst(uploadedFiles.filter(f => f.role === 'transactions'));
+  const compensationFiles = sortNewestFilesFirst(uploadedFiles.filter(f => f.role === 'compensations'));
+  const pickupFiles = sortNewestFilesFirst(uploadedFiles.filter(f => f.role === 'pickup_requests'));
+  const creditsFiles = sortNewestFilesFirst(uploadedFiles.filter(f => f.role === 'bosta_credits'));
+  const bankStatementFiles = sortNewestFilesFirst(uploadedFiles.filter(f => f.role === 'bank_statement'));
+
+  // Pre-index Bosta Credits shipping/order deductions by tracking number so sheetRows & feeAnomalies recognize Points usage
+  const pointsDeductedInCreditsByTracking = new Map<string, number>();
+  const seenPreCreditDedupe = new Set<string>();
+  creditsFiles.forEach(file => {
+    file.rows.forEach(entry => {
+      const raw = entry.raw;
+      const txId = normalizeTrackingCode(
+        pickCell(raw, undefined, ['transaction_id', 'transactions id', 'transaction id'])
+      );
+      const trackingFromSheet = normalizeTrackingCode(
+        pickCell(raw, undefined, ['tracking_number', 'tracking number', 'order id', 'waybill'])
+      );
+      const manualTrk = txId ? normalizeTrackingCode(manualCreditTrackingMap[txId]) : '';
+      const trk = trackingFromSheet || manualTrk;
+      const amt = parseNumericCell(pickCell(raw, undefined, ['amount', 'credit amount']));
+      const dateStr = formatSheetDateCell(
+        pickCell(raw, undefined, ['created_at', 'created at', 'date'])
+      );
+      const catLow = String(pickCell(raw, undefined, ['category']) || '')
+        .trim()
+        .toLowerCase();
+      const subCatLow = String(pickCell(raw, undefined, ['sub_category', 'sub category']) || '')
+        .trim()
+        .toLowerCase();
+      if (!trk || !(amt < 0)) return;
+      const isPackaging =
+        catLow.includes('packaging') ||
+        catLow.includes('packing') ||
+        subCatLow.includes('packaging') ||
+        subCatLow.includes('packing') ||
+        catLow.includes('تغليف') ||
+        subCatLow.includes('تغليف');
+      if (isPackaging) return;
+      const dedupeKey = txId ? `${txId}|${amt}|${dateStr}` : `${file.fileName}_${entry.rowIndex}`;
+      if (seenPreCreditDedupe.has(dedupeKey)) return;
+      seenPreCreditDedupe.add(dedupeKey);
+      const prevAmt = pointsDeductedInCreditsByTracking.get(trk) || 0;
+      pointsDeductedInCreditsByTracking.set(
+        trk,
+        Math.round((prevAmt + Math.abs(amt)) * 100) / 100
+      );
+    });
+  });
 
   // Index Cash Cycles by Tracking / Order Id so we know which Bosta Orders entered Cash Cycles
   const cashCyclesByKey = new Map<
@@ -2442,11 +2890,18 @@ export function runTwoWayCodAudit(params: {
       fileName: string;
       rowIndex: number;
       cod: number;
+      onlinePaymentAmount: number;
+      depositAmount: number;
+      isCarrierOnlinePayment?: boolean;
+      pointsCreditsUsed: number;
       fees: number;
+      shippingFees: number;
       net: number;
       paymentStatus: string;
       cashoutId: string;
       orderStatus: string;
+      orderType: string;
+      oldType: string;
     }
   >();
 
@@ -2485,6 +2940,11 @@ export function runTwoWayCodAudit(params: {
       returnAttemptsCount: number;
       onHoldTrials: number;
       codAmount: number;
+      onlinePaymentAmount?: number;
+      depositAmount?: number;
+      carrierPaymentMethod?: string;
+      isCarrierOnlinePayment?: boolean;
+      pointsCreditsUsed?: number;
       sheetType: string;
       oldType: string;
       brandName: string;
@@ -2521,6 +2981,14 @@ export function runTwoWayCodAudit(params: {
         pickCell(raw, mapping.statusCol, ['delivery state', 'order status', 'status']) || ''
       ).trim();
       const cod = parseNumericCell(pickCell(raw, mapping.grossAmountCol, ['cod amount', 'cod']));
+      const opOnlineAmt = pickOnlinePaymentCell(raw);
+      const opDepositAmt = pickDepositAmountCell(raw);
+      const opPayMethod = pickCarrierPaymentMethodCell(raw);
+      const opIsOnline =
+        opOnlineAmt > 0 || opDepositAmt > 0 || isCarrierOnlinePaymentMethod(opPayMethod);
+      const opPointsUsed =
+        pickBostaCreditsCell(raw) ||
+        (tKey ? pointsDeductedInCreditsByTracking.get(tKey) || 0 : 0);
       const delAt = formatSheetDateCell(
         pickCell(raw, mapping.deliveredAtCol, ['delivered at', 'confirmed delivery at'])
       );
@@ -2535,17 +3003,19 @@ export function runTwoWayCodAudit(params: {
       const pickedUpEpochSec = parseSheetTimestampEpochSec(pickedUpRawCell);
       const updatedAt = formatSheetDateCell(pickCell(raw, undefined, ['updated at']));
       const currentHub = String(pickCell(raw, undefined, ['current hub', 'المحطة']) || '').trim();
-      const exceptionReason = String(
-        pickCell(raw, undefined, ['latest exception reason', 'exception reason']) || ''
-      ).trim();
+      const exceptionReason = pickExceptionReasonCell(raw);
       const fwdRaw = pickCell(raw, undefined, ['forward attempts count']);
       const totAttRaw = pickCell(raw, undefined, ['number of attempts']);
       const forwardAttemptsCount = fwdRaw !== '' && fwdRaw !== undefined ? parseNumericCell(fwdRaw) : -1;
       const totalAttemptsCount = totAttRaw !== '' && totAttRaw !== undefined ? parseNumericCell(totAttRaw) : -1;
       const returnAttemptsCount = parseNumericCell(pickCell(raw, undefined, ['return attempts count']));
       const onHoldTrials = parseNumericCell(pickCell(raw, undefined, ['on hold trials number']));
-      const sheetType = String(pickCell(raw, undefined, ['type', 'order type']) || '').trim();
-      const oldType = String(pickCell(raw, undefined, ['old type']) || '').trim();
+      const { primaryType: rawBostaPrimaryType, oldType, effectiveType: resolvedBostaType } =
+        pickShipmentTypeCells(raw);
+      const sheetType =
+        isExchangedStatusText(dState) && !isExchangeShipmentType(resolvedBostaType || rawBostaPrimaryType, oldType)
+          ? 'EXCHANGE'
+          : resolvedBostaType || rawBostaPrimaryType;
       const brandName = String(pickCell(raw, undefined, ['brand name', 'business name']) || '').trim();
       const customerName = String(pickCell(raw, undefined, ['consignee name', 'customer name']) || '').trim();
       const dropoffAddress = String(pickCell(raw, undefined, ['dropoff first line', 'address']) || '').trim();
@@ -2580,6 +3050,11 @@ export function runTwoWayCodAudit(params: {
         returnAttemptsCount,
         onHoldTrials,
         codAmount: cod,
+        onlinePaymentAmount: opOnlineAmt > 0 ? opOnlineAmt : undefined,
+        depositAmount: opDepositAmt > 0 ? opDepositAmt : undefined,
+        carrierPaymentMethod: opPayMethod || undefined,
+        isCarrierOnlinePayment: opIsOnline || undefined,
+        pointsCreditsUsed: opPointsUsed > 0 ? opPointsUsed : undefined,
         sheetType: sheetType || oldType,
         oldType,
         brandName,
@@ -2596,17 +3071,123 @@ export function runTwoWayCodAudit(params: {
         flexShipValue: flexValue
       };
 
+      const mergeBostaOpType = (
+        existing: typeof bostaOpMetaByKey extends Map<string, infer V> ? V : never
+      ) => {
+        if (!existing.oldType && oldType) existing.oldType = oldType;
+        if (
+          !isPickAndChooseShipmentType(existing.sheetType, existing.oldType) &&
+          isPickAndChooseShipmentType(opMetaObj.sheetType, opMetaObj.oldType)
+        ) {
+          existing.sheetType = opMetaObj.sheetType || opMetaObj.oldType;
+          if (opMetaObj.oldType) existing.oldType = opMetaObj.oldType;
+        } else if (
+          !isExchangeShipmentType(existing.sheetType, existing.oldType) &&
+          isExchangeShipmentType(opMetaObj.sheetType, opMetaObj.oldType)
+        ) {
+          existing.sheetType = opMetaObj.sheetType || opMetaObj.oldType;
+          if (opMetaObj.oldType) existing.oldType = opMetaObj.oldType;
+        } else if (
+          !isCustomerReturnPickupShipmentType(existing.sheetType, existing.oldType) &&
+          isCustomerReturnPickupShipmentType(opMetaObj.sheetType, opMetaObj.oldType)
+        ) {
+          existing.sheetType = opMetaObj.sheetType || opMetaObj.oldType;
+          if (opMetaObj.oldType) existing.oldType = opMetaObj.oldType;
+        } else if (isGenericOrRtoShipmentType(existing.sheetType) && !isGenericOrRtoShipmentType(opMetaObj.sheetType)) {
+          existing.sheetType = opMetaObj.sheetType;
+        } else if (!existing.sheetType && opMetaObj.sheetType) {
+          existing.sheetType = opMetaObj.sheetType;
+        }
+        if (!existing.exceptionReason && opMetaObj.exceptionReason) {
+          existing.exceptionReason = opMetaObj.exceptionReason;
+        }
+        if (!existing.notes && opMetaObj.notes) {
+          existing.notes = opMetaObj.notes;
+        }
+        if (!existing.currentHub && opMetaObj.currentHub) {
+          existing.currentHub = opMetaObj.currentHub;
+        }
+        if (!existing.expectedReturnDate && opMetaObj.expectedReturnDate) {
+          existing.expectedReturnDate = opMetaObj.expectedReturnDate;
+        }
+        if (!existing.expectedDeliveryDate && opMetaObj.expectedDeliveryDate) {
+          existing.expectedDeliveryDate = opMetaObj.expectedDeliveryDate;
+        }
+        if (!existing.expectedPickupDate && opMetaObj.expectedPickupDate) {
+          existing.expectedPickupDate = opMetaObj.expectedPickupDate;
+        }
+        if (!existing.pickedUpDate && opMetaObj.pickedUpDate) {
+          existing.pickedUpDate = opMetaObj.pickedUpDate;
+          if (!existing.pickedUpEpochSec && opMetaObj.pickedUpEpochSec) {
+            existing.pickedUpEpochSec = opMetaObj.pickedUpEpochSec;
+          }
+        }
+        if (!existing.deliveredAt && opMetaObj.deliveredAt) {
+          existing.deliveredAt = opMetaObj.deliveredAt;
+        }
+        if (!existing.packageDescription && opMetaObj.packageDescription) {
+          existing.packageDescription = opMetaObj.packageDescription;
+        }
+        if (!existing.brandName && opMetaObj.brandName) {
+          existing.brandName = opMetaObj.brandName;
+        }
+        if (!existing.customerName && opMetaObj.customerName) {
+          existing.customerName = opMetaObj.customerName;
+        }
+        if (!existing.phoneRaw && opMetaObj.phoneRaw) {
+          existing.phoneRaw = opMetaObj.phoneRaw;
+        }
+        if (!existing.dropoffCity && opMetaObj.dropoffCity) {
+          existing.dropoffCity = opMetaObj.dropoffCity;
+        }
+        if (!existing.dropoffAddress && opMetaObj.dropoffAddress) {
+          existing.dropoffAddress = opMetaObj.dropoffAddress;
+        }
+        if (existing.forwardAttemptsCount < 0 && opMetaObj.forwardAttemptsCount >= 0) {
+          existing.forwardAttemptsCount = opMetaObj.forwardAttemptsCount;
+        }
+        if (opMetaObj.totalAttemptsCount > existing.totalAttemptsCount) {
+          existing.totalAttemptsCount = opMetaObj.totalAttemptsCount;
+        }
+        if (opMetaObj.returnAttemptsCount > existing.returnAttemptsCount) {
+          existing.returnAttemptsCount = opMetaObj.returnAttemptsCount;
+        }
+        if (opMetaObj.onHoldTrials > existing.onHoldTrials) {
+          existing.onHoldTrials = opMetaObj.onHoldTrials;
+        }
+        if (!existing.onlinePaymentAmount && opMetaObj.onlinePaymentAmount) {
+          existing.onlinePaymentAmount = opMetaObj.onlinePaymentAmount;
+        }
+        if (!existing.depositAmount && opMetaObj.depositAmount) {
+          existing.depositAmount = opMetaObj.depositAmount;
+        }
+        if (!existing.carrierPaymentMethod && opMetaObj.carrierPaymentMethod) {
+          existing.carrierPaymentMethod = opMetaObj.carrierPaymentMethod;
+        }
+        if (!existing.isCarrierOnlinePayment && opMetaObj.isCarrierOnlinePayment) {
+          existing.isCarrierOnlinePayment = opMetaObj.isCarrierOnlinePayment;
+        }
+        if (!existing.pointsCreditsUsed && opMetaObj.pointsCreditsUsed) {
+          existing.pointsCreditsUsed = opMetaObj.pointsCreditsUsed;
+        }
+      };
+
       if (tKey) {
-        bostaOrdersByKey.set(tKey, {
-          trackingKey: tKey,
-          businessRefKey: refKey,
-          deliveryState: dState,
-          codAmount: cod,
-          deliveredAt: delAt,
-          phoneRaw: ph
-        });
-        if (!bostaOpMetaByKey.has(tKey)) {
+        if (!bostaOrdersByKey.has(tKey)) {
+          bostaOrdersByKey.set(tKey, {
+            trackingKey: tKey,
+            businessRefKey: refKey,
+            deliveryState: dState,
+            codAmount: cod,
+            deliveredAt: delAt,
+            phoneRaw: ph
+          });
+        }
+        const existingOp = bostaOpMetaByKey.get(tKey);
+        if (!existingOp) {
           bostaOpMetaByKey.set(tKey, opMetaObj);
+        } else {
+          mergeBostaOpType(existingOp);
         }
       }
       if (refKey && !bostaOrdersByKey.has(refKey)) {
@@ -2619,13 +3200,24 @@ export function runTwoWayCodAudit(params: {
           phoneRaw: ph
         });
       }
-      if (refKey && !bostaOpMetaByRef.has(refKey)) {
-        bostaOpMetaByRef.set(refKey, opMetaObj);
+      if (refKey) {
+        const existingRefOp = bostaOpMetaByRef.get(refKey);
+        if (!existingRefOp) {
+          bostaOpMetaByRef.set(refKey, opMetaObj);
+        } else {
+          mergeBostaOpType(existingRefOp);
+        }
       }
     });
   });
 
-  cashCycleFiles.forEach(file => {
+  const bestCashCycleMetaByKey = new Map<
+    string,
+    { sig: string; score: number; dateStr: string; fileOrder: number }
+  >();
+
+  cashCycleFiles.forEach((file, fileIdx) => {
+    const fileOrder = cashCycleFiles.length - fileIdx;
     file.rows.forEach(entry => {
       const raw = entry.raw;
       const tKey = normalizeTrackingCode(
@@ -2633,9 +3225,23 @@ export function runTwoWayCodAudit(params: {
       );
       if (!tKey) return;
       const cod = parseNumericCell(pickCell(raw, mapping.grossAmountCol, ['cod', 'cod amount']));
+      const onlinePaymentAmount = pickOnlinePaymentCell(raw);
+      const depositAmount = pickDepositAmountCell(raw);
+      const carrierPayMethod = pickCarrierPaymentMethodCell(raw);
+      const isCarrierOnlinePayment =
+        onlinePaymentAmount > 0 ||
+        depositAmount > 0 ||
+        isCarrierOnlinePaymentMethod(carrierPayMethod);
+      const pointsCreditsUsed =
+        pickBostaCreditsCell(raw) || (pointsDeductedInCreditsByTracking.get(tKey) || 0);
       const fees = Math.abs(
         parseNumericCell(pickCell(raw, mapping.feesAmountCol, ['total fees', 'fees']))
       );
+      const shippingFees = Math.abs(
+        parseNumericCell(pickCell(raw, undefined, ['shipping fees', 'shipping fee']))
+      );
+      const { primaryType: ccPrimaryType, oldType: ccOldType, effectiveType: ccEffectiveType } =
+        pickShipmentTypeCells(raw);
       const net = parseNumericCell(pickCell(raw, mapping.netAmountCol, ['net value', 'net payout', 'net']));
       const paymentStatus = String(
         pickCell(raw, mapping.paymentStatusCol, ['payment status']) || ''
@@ -2646,16 +3252,45 @@ export function runTwoWayCodAudit(params: {
       const orderStatus = String(
         pickCell(raw, mapping.statusCol, ['order status', 'delivery state', 'status']) || ''
       ).trim();
-      cashCyclesByKey.set(tKey, {
-        fileName: file.fileName,
-        rowIndex: entry.rowIndex,
-        cod,
-        fees,
-        net: net || Math.round((cod - fees) * 100) / 100,
-        paymentStatus,
-        cashoutId,
-        orderStatus
-      });
+      const rowDateStr = formatSheetDateCell(
+        pickCell(raw, mapping.dateCol, ['paid at', 'completed at', 'delivered at', 'date', 'التاريخ'])
+      );
+      const isFinalState =
+        isExplicitDeliveredStatus(orderStatus) || isReturnedOrUncollectedStatus(orderStatus);
+      const score =
+        (cashoutId ? 1000 : 0) +
+        (isExplicitPaid(paymentStatus) ? 500 : 0) +
+        (isFinalState ? 100 : 0) +
+        (cod > 0 || onlinePaymentAmount > 0 || depositAmount > 0 || net !== 0 ? 10 : 0);
+      const sig = `${file.id}::${entry.sheetName}::${entry.rowIndex}`;
+
+      const prevBest = bestCashCycleMetaByKey.get(tKey);
+      const isBetter =
+        !prevBest ||
+        score > prevBest.score ||
+        (score === prevBest.score && rowDateStr > prevBest.dateStr) ||
+        (score === prevBest.score && rowDateStr === prevBest.dateStr && fileOrder > prevBest.fileOrder);
+
+      if (isBetter) {
+        bestCashCycleMetaByKey.set(tKey, { sig, score, dateStr: rowDateStr, fileOrder });
+        cashCyclesByKey.set(tKey, {
+          fileName: file.fileName,
+          rowIndex: entry.rowIndex,
+          cod,
+          onlinePaymentAmount,
+          depositAmount,
+          isCarrierOnlinePayment: isCarrierOnlinePayment || undefined,
+          pointsCreditsUsed,
+          fees,
+          shippingFees,
+          net: net || Math.round((cod + onlinePaymentAmount + depositAmount - fees + pointsCreditsUsed) * 100) / 100,
+          paymentStatus,
+          cashoutId,
+          orderStatus,
+          orderType: ccEffectiveType || ccPrimaryType,
+          oldType: ccOldType
+        });
+      }
     });
   });
 
@@ -3023,38 +3658,85 @@ export function runTwoWayCodAudit(params: {
   totalCashouts = Math.round(transactionsEntries.reduce((s, e) => s + e.cashoutAmount, 0) * 100) / 100;
   const hasGeneralTransactionsCashout = transactionsEntries.some(e => e.cashoutAmount > 0);
 
-  // Order of processing: Cash Cycles first (authoritative financial sheet), then Bosta Orders (catches orders missing from Cash Cycles), then Warehouse Orders
-  const auditFilesOrder: UploadedSheetFile[] = [
-    ...cashCycleFiles,
-    ...bostaOrderFiles,
-    ...warehouseFiles
+  // Order of processing: Cash Cycles winners first (Paid/Newest wins), then superseded Cash Cycles, then Bosta Orders (newest-first), then Warehouse Orders
+  interface AuditPassItem {
+    file: UploadedSheetFile;
+    rows: UploadedSheetFile['rows'];
+    isSupersededPass: boolean;
+  }
+
+  const cashCycleWinnerPasses: AuditPassItem[] = [];
+  const cashCycleSupersededPasses: AuditPassItem[] = [];
+
+  cashCycleFiles.forEach(file => {
+    const winnerRows: UploadedSheetFile['rows'] = [];
+    const supersededRows: UploadedSheetFile['rows'] = [];
+    file.rows.forEach(entry => {
+      const tKey = normalizeTrackingCode(
+        pickCell(entry.raw, mapping.trackingCol, ['order id', 'tracking number', 'tracking', 'waybill'])
+      );
+      if (!tKey) {
+        winnerRows.push(entry);
+        return;
+      }
+      const sig = `${file.id}::${entry.sheetName}::${entry.rowIndex}`;
+      const best = bestCashCycleMetaByKey.get(tKey);
+      if (!best || best.sig === sig) {
+        winnerRows.push(entry);
+      } else {
+        supersededRows.push(entry);
+      }
+    });
+    if (winnerRows.length > 0) {
+      cashCycleWinnerPasses.push({ file, rows: winnerRows, isSupersededPass: false });
+    }
+    if (supersededRows.length > 0) {
+      cashCycleSupersededPasses.push({ file, rows: supersededRows, isSupersededPass: true });
+    }
+  });
+
+  const auditPassesOrder: AuditPassItem[] = [
+    ...cashCycleWinnerPasses,
+    ...cashCycleSupersededPasses,
+    ...bostaOrderFiles.map(file => ({ file, rows: file.rows, isSupersededPass: false })),
+    ...warehouseFiles.map(file => ({ file, rows: file.rows, isSupersededPass: false }))
   ];
 
-  // Cross-sheet baseline when matchWithStoreOrders === false
+  // Cross-sheet baseline when matchWithStoreOrders === false (and fallback type metadata from warehouse_orders)
   const crossSheetWarehouseMap = new Map<
     string,
-    { gross: number; tracking: string; phone: string }
+    { gross: number; tracking: string; phone: string; sheetType?: string; oldType?: string }
   >();
-  if (!matchWithStoreOrders) {
-    warehouseFiles.forEach(wf => {
-      wf.rows.forEach(entry => {
-        const t = normalizeTrackingCode(
-          pickCell(entry.raw, mapping.trackingCol, ['tracking', 'waybill', 'رقم الشحنة', 'رقم الأوردر'])
-        );
-        const g = parseNumericCell(
-          pickCell(entry.raw, mapping.grossAmountCol, ['cod', 'المبلغ', 'التحصيل', 'قيمة الأوردر'])
-        );
-        const ph = normalizePhoneKey(pickCell(entry.raw, mapping.phoneCol, ['phone', 'الهاتف']));
-        if (t) crossSheetWarehouseMap.set(t, { gross: g, tracking: t, phone: ph });
-      });
+  warehouseFiles.forEach(wf => {
+    wf.rows.forEach(entry => {
+      const t = normalizeTrackingCode(
+        pickCell(entry.raw, mapping.trackingCol, ['tracking', 'waybill', 'رقم الشحنة', 'رقم الأوردر'])
+      );
+      const refT = normalizeTrackingCode(
+        pickCell(entry.raw, mapping.businessRefCol, ['business reference number', 'business reference', 'order reference'])
+      );
+      const g = parseNumericCell(
+        pickCell(entry.raw, mapping.grossAmountCol, ['cod', 'المبلغ', 'التحصيل', 'قيمة الأوردر'])
+      );
+      const ph = normalizePhoneKey(pickCell(entry.raw, mapping.phoneCol, ['phone', 'الهاتف']));
+      const whTypes = pickShipmentTypeCells(entry.raw);
+      const info = {
+        gross: g,
+        tracking: t || refT,
+        phone: ph,
+        sheetType: whTypes.effectiveType || whTypes.primaryType || undefined,
+        oldType: whTypes.oldType || undefined
+      };
+      if (t && !crossSheetWarehouseMap.has(t)) crossSheetWarehouseMap.set(t, info);
+      if (refT && !crossSheetWarehouseMap.has(refT)) crossSheetWarehouseMap.set(refT, info);
     });
-  }
+  });
 
   // Prevent identical rows from overlapping uploaded files (e.g. CSV + XLSX exports) from creating false duplicates or 2x cashout sums
   const seenCrossFileRows = new Map<string, string>();
 
-  auditFilesOrder.forEach(file => {
-    file.rows.forEach(entry => {
+  auditPassesOrder.forEach(({ file, rows: passRows, isSupersededPass }) => {
+    passRows.forEach(entry => {
       const raw = entry.raw;
       const trackingRaw = pickCell(raw, mapping.trackingCol, [
         'tracking number',
@@ -3115,14 +3797,14 @@ export function runTwoWayCodAudit(params: {
       const packageDescription = String(
         pickCell(raw, undefined, ['package description', 'description', 'المنتجات', 'الوصف']) || ''
       ).trim();
-      const sheetType = String(
-        pickCell(raw, undefined, ['order type', 'type', 'old type', 'نوع الشحنة']) || ''
-      ).trim();
+      const { primaryType: rawRowType, oldType: rawRowOldType, effectiveType: directSheetType } =
+        pickShipmentTypeCells(raw);
+      const sheetType = directSheetType;
       const currentHub = String(
         pickCell(raw, undefined, ['current hub', 'الفرع الحالي', 'المحطة']) || opRowMeta?.currentHub || ''
       ).trim();
       const exceptionReason = String(
-        pickCell(raw, undefined, ['latest exception reason', 'exception reason', 'سبب التأخير', 'سبب الرفض']) || opRowMeta?.exceptionReason || ''
+        pickExceptionReasonCell(raw) || opRowMeta?.exceptionReason || ''
       ).trim();
       const attemptsCount = parseNumericCell(
         pickCell(raw, undefined, ['number of attempts', 'forward attempts count', 'عدد المحاولات'])
@@ -3165,6 +3847,16 @@ export function runTwoWayCodAudit(params: {
         parseNumericCell(pickCell(raw, undefined, ['flex ship fees', 'flexship fees']))
       );
       const depositFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['deposit fees'])));
+      const onlinePaymentFees = pickOnlinePaymentFeesCell(raw);
+      const rawOnlineAmt = pickOnlinePaymentCell(raw);
+      const rawDepositAmt = pickDepositAmountCell(raw);
+      const carrierPaymentMethodRaw =
+        pickCarrierPaymentMethodCell(raw) || opRowMeta?.carrierPaymentMethod || '';
+      const rawRowPointsCredits = pickBostaCreditsCell(raw);
+      const ledgerPointsCredits =
+        (trackingKey ? pointsDeductedInCreditsByTracking.get(trackingKey) || 0 : 0) ||
+        (businessRefKey ? pointsDeductedInCreditsByTracking.get(businessRefKey) || 0 : 0) ||
+        (opRowMeta?.pointsCreditsUsed || 0);
       const flexShipAmount = parseNumericCell(
         pickCell(raw, undefined, ['flex ship amount', 'flexship amount'])
       );
@@ -3195,11 +3887,12 @@ export function runTwoWayCodAudit(params: {
           : hasFlexShipDirect === false || opRowMeta?.hasFlexShip === false
           ? false
           : undefined;
-      const discountsAndCredits =
-        parseNumericCell(pickCell(raw, undefined, ['0 cod discount'])) +
-        parseNumericCell(pickCell(raw, undefined, ['promotion discount'])) +
-        parseNumericCell(pickCell(raw, undefined, ['bosta credits'])) +
-        parseNumericCell(pickCell(raw, undefined, ['bundle discount']));
+      const nonPointsDiscounts =
+        Math.abs(parseNumericCell(pickCell(raw, undefined, ['0 cod discount']))) +
+        Math.abs(parseNumericCell(pickCell(raw, undefined, ['promotion discount']))) +
+        Math.abs(parseNumericCell(pickCell(raw, undefined, ['bundle discount'])));
+      const explicitSheetPointsCredits =
+        rawRowPointsCredits > 0 ? rawRowPointsCredits : ledgerPointsCredits;
       const otherFees =
         Math.round(
           (collectionFees +
@@ -3209,7 +3902,8 @@ export function runTwoWayCodAudit(params: {
             fulfillmentFees +
             testingFees +
             flexShipFees +
-            depositFees) *
+            depositFees +
+            onlinePaymentFees) *
             100
         ) / 100;
 
@@ -3247,6 +3941,9 @@ export function runTwoWayCodAudit(params: {
       let sheetFeesAmount = 0;
       let sheetNetPayout = 0;
 
+      const baseOnlineAmt = Math.max(0, rawOnlineAmt, opRowMeta?.onlinePaymentAmount || 0);
+      const baseDepositAmt = Math.max(0, rawDepositAmt, opRowMeta?.depositAmount || 0);
+
       if (mapping.amountMode === 'net_payout') {
         sheetNetPayout = parseNumericCell(
           pickCell(raw, mapping.netAmountCol, ['net value', 'net payout', 'net', 'صافي'])
@@ -3280,17 +3977,67 @@ export function runTwoWayCodAudit(params: {
           mapping.netAmountCol !== mapping.grossAmountCol &&
           (explicitNet !== 0 || file.role === 'cash_cycles')
             ? explicitNet
-            : Math.round((sheetGrossAmount - sheetFeesAmount) * 100) / 100;
+            : Math.round(
+                (sheetGrossAmount +
+                  baseOnlineAmt +
+                  baseDepositAmt -
+                  sheetFeesAmount +
+                  explicitSheetPointsCredits) *
+                  100
+              ) / 100;
       } else {
         sheetGrossAmount = parseNumericCell(
           pickCell(raw, mapping.grossAmountCol, ['cod amount', 'cod', 'المبلغ'])
         );
-        sheetNetPayout = sheetGrossAmount;
+        sheetNetPayout = sheetGrossAmount || baseOnlineAmt;
       }
 
-      if (!trackingKey && !businessRefKey && sheetNetPayout === 0 && sheetGrossAmount === 0) return;
+      if (
+        !trackingKey &&
+        !businessRefKey &&
+        sheetNetPayout === 0 &&
+        sheetGrossAmount === 0 &&
+        baseOnlineAmt === 0 &&
+        baseDepositAmt === 0
+      ) {
+        return;
+      }
 
-      const crossFileKey = `${file.role}|${trackingKey || businessRefKey || phoneRaw}|${sheetCashoutId}|${sheetNetPayout}|${sheetGrossAmount}|${sheetStatus.toLowerCase()}`;
+      // Resolve Online Payment amount & flag (handles explicit Online Payment column, Payment Method = Online/Card/POS, or Cash Cycles Delivered with COD=0 and positive Net Payout)
+      const isOnlineByMethod =
+        isCarrierOnlinePaymentMethod(carrierPaymentMethodRaw) ||
+        Boolean(opRowMeta?.isCarrierOnlinePayment);
+      const isDeliveredStatusPrelim =
+        isExplicitDeliveredStatus(sheetStatus) && !isReturnedOrUncollectedStatus(sheetStatus);
+      const prelimDiscountsTotal = nonPointsDiscounts + explicitSheetPointsCredits;
+      const inferredOnlineFromPositiveNet =
+        baseOnlineAmt === 0 &&
+        baseDepositAmt === 0 &&
+        sheetGrossAmount === 0 &&
+        isDeliveredStatusPrelim &&
+        sheetNetPayout > 20 &&
+        Math.round((sheetNetPayout + sheetFeesAmount - flexShipAmount - prelimDiscountsTotal) * 100) / 100 > 20
+          ? Math.round((sheetNetPayout + sheetFeesAmount - flexShipAmount - prelimDiscountsTotal) * 100) / 100
+          : 0;
+      const onlinePaymentAmount =
+        baseOnlineAmt > 0
+          ? baseOnlineAmt
+          : inferredOnlineFromPositiveNet > 0
+          ? inferredOnlineFromPositiveNet
+          : isOnlineByMethod && sheetGrossAmount > 0
+          ? sheetGrossAmount
+          : 0;
+      const depositAmount = baseDepositAmt;
+      const isCarrierOnlinePayment =
+        onlinePaymentAmount > 0 || depositAmount > 0 || isOnlineByMethod;
+      const extraOnlineOverCod =
+        baseOnlineAmt > 0 || inferredOnlineFromPositiveNet > 0
+          ? onlinePaymentAmount
+          : 0;
+      const totalCustomerCollected =
+        Math.round((sheetGrossAmount + extraOnlineOverCod + depositAmount) * 100) / 100;
+
+      const crossFileKey = `${file.role}|${trackingKey || businessRefKey || phoneRaw}|${sheetCashoutId}|${sheetNetPayout}|${totalCustomerCollected}|${sheetStatus.toLowerCase()}`;
       const prevFileId = seenCrossFileRows.get(crossFileKey);
       if (prevFileId && prevFileId !== file.id) {
         return;
@@ -3340,7 +4087,7 @@ export function runTwoWayCodAudit(params: {
             c => !matchedOrderIdsInSheets.has(c.id)
           );
           const allPhoneCandidates = candidates.length > 0 ? candidates : phoneOrdersMap.get(phoneRaw) || [];
-          const targetAmt = sheetGrossAmount || sheetNetPayout;
+          const targetAmt = totalCustomerCollected || sheetNetPayout;
 
           if (allPhoneCandidates.length === 1) {
             const single = allPhoneCandidates[0];
@@ -3411,7 +4158,7 @@ export function runTwoWayCodAudit(params: {
         }
 
         // Level 3C Suggestion: Exact COD Amount + Name overlap + Date ±7d (when phone missing or different)
-        if (!matchedOrder && !suggestedOrderMatch && sheetGrossAmount > 0 && customerName && rowRefDateMs !== null) {
+        if (!matchedOrder && !suggestedOrderMatch && totalCustomerCollected > 0 && customerName && rowRefDateMs !== null) {
           const normRowName = customerName.toLowerCase().replace(/[^\u0600-\u06FFa-z0-9\s]/g, '').trim();
           const rowTokens = normRowName.split(/\s+/).filter(t => t.length >= 2);
           if (rowTokens.length > 0) {
@@ -3419,7 +4166,7 @@ export function runTwoWayCodAudit(params: {
             for (const o of orders) {
               if (matchedOrderIdsInSheets.has(o.id)) continue;
               const exp = expectationsByOrderId.get(o.id);
-              if (!exp || Math.abs(exp.expectedGrossCod - sheetGrossAmount) > Math.max(toleranceEgp, 2)) {
+              if (!exp || Math.abs(exp.expectedGrossCod - totalCustomerCollected) > Math.max(toleranceEgp, 2)) {
                 continue;
               }
               const oMs = parseOrderDateMs(o.date || o.createdAt);
@@ -3450,8 +4197,139 @@ export function runTwoWayCodAudit(params: {
         expectation = matchedOrder ? expectationsByOrderId.get(matchedOrder.id) || null : null;
       }
 
+      const whTypeMeta =
+        (trackingKey ? crossSheetWarehouseMap.get(trackingKey) : undefined) ||
+        (businessRefKey ? crossSheetWarehouseMap.get(businessRefKey) : undefined);
+      const ccMetaForRow = trackingKey ? cashCyclesByKey.get(trackingKey) : undefined;
+      const resolvedOldType =
+        rawRowOldType || opRowMeta?.oldType || ccMetaForRow?.oldType || whTypeMeta?.oldType || '';
+      const baseResolvedRowType = resolveEffectiveShipmentType(
+        rawRowType || sheetType,
+        resolvedOldType,
+        opRowMeta?.sheetType,
+        opRowMeta?.oldType,
+        matchedOrder,
+        ccMetaForRow?.orderType || whTypeMeta?.sheetType || whTypeMeta?.oldType
+      );
+      const isPickAndChooseByFeeOnReturn =
+        isReturnedOrUncollectedStatus(sheetStatus || opRowMeta?.deliveryState) &&
+        isGenericOrRtoShipmentType(baseResolvedRowType) &&
+        isBostaPickAndChooseReturnFeeFingerprint(
+          sheetFeesAmount,
+          shippingFees || ccMetaForRow?.shippingFees || 0
+        );
+      const resolvedRowType = isPickAndChooseByFeeOnReturn
+        ? 'PICK_AND_CHOOSE'
+        : baseResolvedRowType;
+      const isRowPickAndChoose =
+        isPickAndChooseByFeeOnReturn ||
+        isPickAndChooseShipmentType(
+          resolvedRowType,
+          rawRowType,
+          resolvedOldType,
+          opRowMeta?.sheetType,
+          opRowMeta?.oldType,
+          ccMetaForRow?.orderType,
+          ccMetaForRow?.oldType,
+          matchedOrder?.shipmentType,
+          matchedOrder?.bostaDeliveryType,
+          whTypeMeta?.sheetType,
+          whTypeMeta?.oldType,
+          rowNotes
+        );
+      if (isRowPickAndChoose && opRowMeta && !isPickAndChooseShipmentType(opRowMeta.sheetType, opRowMeta.oldType)) {
+        opRowMeta.sheetType = 'PICK_AND_CHOOSE';
+        if (!opRowMeta.oldType) opRowMeta.oldType = 'PICK_AND_CHOOSE';
+      }
+      const isRowExchangeShipment =
+        isRowPickAndChoose ||
+        isExchangeShipmentType(
+          resolvedRowType,
+          rawRowType,
+          resolvedOldType,
+          opRowMeta?.sheetType,
+          opRowMeta?.oldType,
+          ccMetaForRow?.orderType,
+          ccMetaForRow?.oldType,
+          matchedOrder?.shipmentType,
+          matchedOrder?.orderType,
+          matchedOrder?.bostaDeliveryType,
+          whTypeMeta?.sheetType,
+          whTypeMeta?.oldType
+        ) ||
+        isExchangedStatusText(sheetStatus) ||
+        isExchangedStatusText(opRowMeta?.deliveryState);
+      const hasCrpNoteSignal =
+        totalCustomerCollected === 0 &&
+        /استرجاع[\s_-]*من[\s_-]*العميل|سحب[\s_-]*من[\s_-]*العميل|سحب[\s_-]*للصيانة|سحب[\s_-]*صيانة|منتج[\s_-]*صيانة|customer[\s_-]*return[\s_-]*pickup|\bcrp\b/i.test(
+          `${rowNotes} ${packageDescription}`
+        );
+      const isRowCustomerReturnPickup =
+        !isRowExchangeShipment &&
+        (isCustomerReturnPickupShipmentType(
+          resolvedRowType,
+          rawRowType,
+          resolvedOldType,
+          opRowMeta?.sheetType,
+          opRowMeta?.oldType,
+          matchedOrder?.shipmentType,
+          matchedOrder?.orderType,
+          matchedOrder?.bostaDeliveryType,
+          whTypeMeta?.sheetType,
+          whTypeMeta?.oldType
+        ) ||
+          hasCrpNoteSignal);
+
+      // Resolve Points / Credits usage and whether remaining fee difference was deducted from collected COD
+      const pointsCreditsUsed =
+        explicitSheetPointsCredits > 0
+          ? explicitSheetPointsCredits
+          : expectation && expectation.prepaidShippingPointsUsed > 0
+          ? expectation.prepaidShippingPointsUsed
+          : 0;
+      const netCandidateWithPointsOffset =
+        Math.round(
+          (totalCustomerCollected -
+            sheetFeesAmount +
+            flexShipAmount +
+            nonPointsDiscounts +
+            pointsCreditsUsed) *
+            100
+        ) / 100;
+      const netCandidateWithoutPointsOffset =
+        Math.round(
+          (totalCustomerCollected - sheetFeesAmount + flexShipAmount + nonPointsDiscounts) * 100
+        ) / 100;
+      const pointsOffsetAppliesToSheetFees =
+        pointsCreditsUsed > 0 &&
+        (rawRowPointsCredits > 0 ||
+          Math.abs(sheetNetPayout - netCandidateWithPointsOffset) <=
+            Math.abs(sheetNetPayout - netCandidateWithoutPointsOffset));
+      const effectivePointsOffsetInMath = pointsOffsetAppliesToSheetFees ? pointsCreditsUsed : 0;
+      const discountsAndCredits =
+        Math.round((nonPointsDiscounts + effectivePointsOffsetInMath) * 100) / 100;
+
+      let codFeeDifferenceDeducted = 0;
+      let pointsUsageMode: SheetAuditRow['pointsUsageMode'];
+      if (pointsCreditsUsed > 0) {
+        if (totalCustomerCollected > 0) {
+          codFeeDifferenceDeducted = Math.max(
+            0,
+            Math.round((totalCustomerCollected + flexShipAmount - sheetNetPayout) * 100) / 100
+          );
+        } else {
+          codFeeDifferenceDeducted = Math.max(
+            0,
+            Math.round((sheetFeesAmount - effectivePointsOffsetInMath - nonPointsDiscounts) * 100) /
+              100
+          );
+        }
+        pointsUsageMode =
+          codFeeDifferenceDeducted > 0.5 ? 'partial_points_cod_diff' : 'full_points';
+      }
+
       const primaryKey = trackingKey || businessRefKey || phoneRaw;
-      const dedupeKey = matchedOrder ? matchedOrder.id : primaryKey;
+      const dedupeKey = trackingKey || businessRefKey || (matchedOrder ? matchedOrder.id : primaryKey);
       const isDuplicateInUpload = Boolean(dedupeKey && seenKeysInAudit.has(dedupeKey));
       if (dedupeKey) seenKeysInAudit.add(dedupeKey);
       if (matchedOrder) matchedOrderIdsInSheets.add(matchedOrder.id);
@@ -3466,13 +4344,16 @@ export function runTwoWayCodAudit(params: {
         const tx = cashoutMap.get(sheetCashoutId);
         if (tx) {
           tx.linkedOrderCount += 1;
-          if (returnedOrFailed) tx.linkedReturnedCount += 1;
-          else tx.linkedDeliveredCount += 1;
+          if (returnedOrFailed || (isRowCustomerReturnPickup && totalCustomerCollected === 0)) {
+            tx.linkedReturnedCount += 1;
+          } else {
+            tx.linkedDeliveredCount += 1;
+          }
           const rowEffectiveFees =
             sheetFeesAmount > 0
               ? sheetFeesAmount
-              : Math.max(0, Math.round((sheetGrossAmount - sheetNetPayout) * 100) / 100);
-          tx.linkedGrossTotal = Math.round((tx.linkedGrossTotal + sheetGrossAmount) * 100) / 100;
+              : Math.max(0, Math.round((totalCustomerCollected - sheetNetPayout) * 100) / 100);
+          tx.linkedGrossTotal = Math.round((tx.linkedGrossTotal + totalCustomerCollected) * 100) / 100;
           tx.linkedNetTotal = Math.round((tx.linkedNetTotal + sheetNetPayout) * 100) / 100;
           tx.linkedFeesTotal =
             Math.round((tx.linkedFeesTotal + rowEffectiveFees) * 100) / 100;
@@ -3496,12 +4377,73 @@ export function runTwoWayCodAudit(params: {
 
       if (isDuplicateInUpload || expectation?.isAlreadySettled) {
         category = 'duplicate';
-        moneyStatusLabel = 'مكرر / محصّل مسبقاً';
-        reasonSummary = isDuplicateInUpload
-          ? 'تم تكرار هذه البوليصة أكثر من مرة في الشيتات المرفوعة'
+        moneyStatusLabel = isSupersededPass ? 'نسخة أقدم مستبدلة' : 'مكرر / محصّل مسبقاً';
+        reasonSummary = isSupersededPass
+          ? 'نسخة أقدم لنفس البوليصة — تم اعتماد الحالة/التحصيل الأحدث تلقائياً في الدفعة'
+          : isDuplicateInUpload
+          ? 'تم تكرار هذه البوليصة أكثر من مرة في الشيتات المرفوعة (تم اعتماد النسخة الأحدث تلقائياً)'
           : `تم تحصيل هذا الأوردر مسبقاً${
               expectation?.settledBatchNumber ? ` (دفعة ${expectation.settledBatchNumber})` : ' بالنظام'
             }`;
+      } else if (isRowCustomerReturnPickup && totalCustomerCollected === 0 && !inTransitInSheet) {
+        category = 'not_collected_customer';
+        const sheetLow = sheetStatus.toLowerCase();
+        const isDeletedState =
+          sheetLow.includes('deleted') || sheetLow.includes('canceled') || sheetLow.includes('cancelled');
+        const opDeliveryStr = opRowMeta?.deliveryState || sheetStatus;
+        const opDeliveryLow = opDeliveryStr.toLowerCase();
+        const isCrpDeliveredBackToMerchant =
+          deliveredInSheet ||
+          opDeliveryLow.includes('delivered') ||
+          opDeliveryLow.includes('returned to origin') ||
+          opDeliveryLow.includes('returned to business') ||
+          returnAttemptsCount > 0 ||
+          Boolean(opRowMeta?.deliveredAt || sheetDeliveredAt);
+        const isStillAtBostaHubOrTransit =
+          !isCrpDeliveredBackToMerchant &&
+          (opDeliveryLow.includes('received at warehouse') ||
+            opDeliveryLow.includes('returning') ||
+            opDeliveryLow.includes('exception') ||
+            opDeliveryLow.includes('hold') ||
+            opDeliveryLow.includes('terminat'));
+
+        if (isDeletedState && !opRowMeta?.pickedUpDate) {
+          warehouseReturnStatus = 'canceled_before_pickup';
+          warehouseReturnNote = 'بوليصة استرجاع من العميل (CRP) ملغاة قبل سحب المنتج من العميل';
+        } else if (isCrpDeliveredBackToMerchant) {
+          const retDateDisplay = opRowMeta?.deliveredAt || sheetDeliveredAt || sheetDate;
+          warehouseReturnStatus = 'returned_to_merchant_confirmed';
+          warehouseReturnNote = `استرجاع من عند العميل (CRP / صيانة) — تم سحب المنتج من العميل وتسليمه لمخزنك بتأكيد بوسطة (${retDateDisplay || opDeliveryStr || 'Delivered'})${currentHub ? ` — عبر ${currentHub}` : ''}`;
+        } else if (isStillAtBostaHubOrTransit) {
+          warehouseReturnStatus = 'still_at_bosta_hub';
+          warehouseReturnNote = `شحنة استرجاع من العميل (CRP) حالياً في (${opDeliveryStr}) بفرع ${currentHub || 'بوسطة'} ولم تُسلّم لمخزنك بعد`;
+        } else {
+          warehouseReturnStatus = 'no_return_proof';
+          warehouseReturnNote = `بوليصة استرجاع من العميل (CRP) بحالة (${opDeliveryStr}) — راجع استلام المنتج بالمخزن`;
+        }
+
+        const crpPointsNote =
+          pointsCreditsUsed > 0
+            ? codFeeDifferenceDeducted > 0
+              ? ` (خُصم ${pointsCreditsUsed.toLocaleString()} ج.م من النقاط و${codFeeDifferenceDeducted.toLocaleString()} ج.م فرق مصاريف)`
+              : ` (خُصم الشحن ${pointsCreditsUsed.toLocaleString()} ج.م من النقاط)`
+            : '';
+        moneyStatusLabel = isDeletedState
+          ? 'استرجاع ملغي (CRP)'
+          : pointsCreditsUsed > 0 && sheetNetPayout === 0
+          ? `استرجاع من العميل — خُصم من النقاط (${pointsCreditsUsed.toLocaleString()} ج.م)`
+          : file.role === 'cash_cycles' && sheetNetPayout < 0
+          ? `استرجاع من العميل — شحن ${Math.abs(sheetNetPayout).toLocaleString()} ج.م`
+          : 'استرجاع من العميل (CRP / صيانة)';
+        reasonSummary = isDeletedState
+          ? 'بوليصة استرجاع من العميل ملغاة (Deleted) — لا تأثير مالي'
+          : `شحنة استرجاع من عند العميل (CRP / سحب صيانة)${
+              sheetCashoutId ? ` — دفعة (${sheetCashoutId})` : ''
+            }${
+              sheetFeesAmount > 0
+                ? ` — رسوم شحن الاسترجاع ${sheetFeesAmount.toLocaleString()} ج.م`
+                : ' — سحب منتج من العميل بدون تحصيل COD'
+            }${crpPointsNote}`;
       } else if (returnedOrFailed) {
         category = 'not_collected_customer';
         const sheetLow = sheetStatus.toLowerCase();
@@ -3547,27 +4489,59 @@ export function runTwoWayCodAudit(params: {
               : `مسجل (${opDeliveryStr}) بدون إثبات تسليم للراسل (Return Attempts = ${returnAttemptsCount}) — راجع جرد مخزنك الفعلي`;
         }
 
+        const returnPointsNote =
+          pointsCreditsUsed > 0
+            ? codFeeDifferenceDeducted > 0
+              ? ` (خُصم ${pointsCreditsUsed.toLocaleString()} ج.م من النقاط وفرق المصاريف ${codFeeDifferenceDeducted.toLocaleString()} ج.م من الرصيد)`
+              : ` (خُصمت مصاريف الشحن ${pointsCreditsUsed.toLocaleString()} ج.م بالكامل من النقاط)`
+            : '';
+        const isZeroFwdAttemptReturn =
+          opRowMeta?.forwardAttemptsCount === 0 &&
+          (opRowMeta.returnAttemptsCount > 0 || opRowMeta.totalAttemptsCount >= 1);
+        const rawOrOrderExc = exceptionReason || matchedOrder?.bostaReason || '';
+        const translatedRowExc = rawOrOrderExc
+          ? translateBostaExceptionReason(rawOrOrderExc) || rawOrOrderExc
+          : isZeroFwdAttemptReturn
+          ? 'خارج نطاق التغطية (0 محاولة تسليم للعميل)'
+          : '';
+        if (!opRowMeta?.exceptionReason && translatedRowExc && opRowMeta) {
+          opRowMeta.exceptionReason = rawOrOrderExc || translatedRowExc;
+        }
+        const rowTypeLabelPrefix = isRowPickAndChoose
+          ? 'مرتجع توصيل جزئي (PICK_AND_CHOOSE)'
+          : isRowExchangeShipment
+          ? 'مرتجع استبدال (EXCHANGE)'
+          : 'مرتجع';
         moneyStatusLabel = isDeletedState
           ? 'بوليصة ملغاة / محذوفة'
+          : pointsCreditsUsed > 0 && sheetNetPayout === 0
+          ? `${rowTypeLabelPrefix} — خُصم من النقاط (${pointsCreditsUsed.toLocaleString()} ج.م)`
           : file.role === 'cash_cycles' && sheetNetPayout < 0
-          ? `مرتجع — خُصم ${Math.abs(sheetNetPayout).toLocaleString()} ج.م`
+          ? `${rowTypeLabelPrefix} — خُصم ${Math.abs(sheetNetPayout).toLocaleString()} ج.م`
           : 'لم يتم التحصيل من العميل';
         reasonSummary = isDeletedState
           ? 'بوليصة محذوفة (Deleted) — لا تأثير مالي'
           : file.role === 'cash_cycles'
-          ? `مرتجع (Cash-out: ${sheetCashoutId || '-'}) — خصم شحن ${sheetFeesAmount.toLocaleString()} ج.م${
+          ? `${rowTypeLabelPrefix} (Cash-out: ${sheetCashoutId || '-'})${
+              translatedRowExc ? ` · ${translatedRowExc}` : ''
+            }${isZeroFwdAttemptReturn ? ' · 0 محاولة تسليم' : ''} — خصم شحن ${sheetFeesAmount.toLocaleString()} ج.م${returnPointsNote}${
               flexShipAmount > 0 ? ` (منه Flex Ship ${flexShipAmount.toLocaleString()} ج.م)` : ''
             }`
-          : `حالة الشحنة بالشيت (${sheetStatus})${exceptionReason ? ` — ${exceptionReason}` : ' — لم يُحصّل لها كاش'}`;
+          : `${rowTypeLabelPrefix} بحالة (${sheetStatus})${
+              translatedRowExc ? ` — ${translatedRowExc}` : ' — لم يُحصّل لها كاش'
+            }${isZeroFwdAttemptReturn ? ' (0 محاولة تسليم)' : ''}${returnPointsNote}`;
       } else if (inTransitInSheet && file.role === 'bosta_orders') {
         category = 'in_transit_sheet';
         const isAtBostaHubWarehouse = sheetStatus.toLowerCase().includes('received at warehouse');
-        const isRtoSittingAtHub = isAtBostaHubWarehouse && (sheetType.toLowerCase() === 'rto' || (opRowMeta?.exceptionReason || '').toLowerCase().includes('cancel'));
+        const isRtoSittingAtHub = isAtBostaHubWarehouse && (resolvedRowType.toLowerCase() === 'rto' || (opRowMeta?.exceptionReason || '').toLowerCase().includes('cancel'));
         if (isRtoSittingAtHub) {
           warehouseReturnStatus = 'still_at_bosta_hub';
           warehouseReturnNote = `عبارة Received at warehouse تعني مخزن بوسطة (${currentHub || 'Hub'}) — مرتجع لم يرجع لمخزنك بعد!`;
           moneyStatusLabel = `بمخزن بوسطة (${currentHub || 'RTO'})`;
           reasonSummary = `مرتجع (RTO) وصل مخزن/فرع بوسطة (${currentHub || 'بوسطة'}) ولم يرجع لمخزنك بعد${exceptionReason ? ` — ${exceptionReason}` : ''}`;
+        } else if (isRowCustomerReturnPickup) {
+          moneyStatusLabel = `قيد سحب استرجاع من العميل (${sheetStatus})`;
+          reasonSummary = `شحنة استرجاع من العميل (CRP / صيانة) جاري سحبها أو نقلها ببوسطة (${sheetStatus}${currentHub ? ` — ${currentHub}` : ''})`;
         } else {
           moneyStatusLabel = `قيد التشغيل (${sheetStatus})`;
           reasonSummary = `الشحنة حالياً في بوسطة (${sheetStatus}${currentHub ? ` — ${currentHub}` : ''}) ولم تُسلّم بعد`;
@@ -3581,35 +4555,48 @@ export function runTwoWayCodAudit(params: {
         moneyStatusLabel = 'مفقود من شيتات بوسطة';
         reasonSummary = 'الأوردر موجود بشيت المستودع المرفوع ولم يظهر في شيت أوردرات بوسطة أو Cash Cycles';
       } else if (
-        // Case B: Bosta Orders row is DELIVERED with COD > 0, and has no Cash-out ID / Cash Cycles entry
+        // Case B: Bosta Orders row is DELIVERED with COD or Online Payment > 0, and has no Cash-out ID / Cash Cycles entry
         file.role === 'bosta_orders' &&
         deliveredInSheet &&
-        sheetGrossAmount > 0 &&
+        totalCustomerCollected > 0 &&
         !sheetCashoutId
       ) {
         category = 'collected_untransferred';
         moneyStatusLabel =
           cashCycleFiles.length > 0
-            ? 'تم التسليم ولم يدخل Cash Cycles'
+            ? isCarrierOnlinePayment
+              ? 'مسلّم (دفع أونلاين) ولم يدخل Cash Cycles'
+              : 'تم التسليم ولم يدخل Cash Cycles'
+            : isCarrierOnlinePayment
+            ? 'دفع أونلاين لشركة الشحن — لم يثبت تحويله'
             : 'متحصل من العميل — لم يثبت تحويله';
         reasonSummary =
           cashCycleFiles.length > 0
-            ? 'أوردر مسلّم ببوسطة (COD > 0) ولم يظهر في شيت Cash Cycles المرفوع'
-            : 'أوردر مسلّم بشيت بوسطة وحُصّل الكاش من العميل، لكن لا يوجد إثبات تحويل أو Cash-out ID';
+            ? `أوردر مسلّم ببوسطة (${
+                isCarrierOnlinePayment
+                  ? `العميل دفع لشركة الشحن أونلاين ${totalCustomerCollected.toLocaleString()} ج.م`
+                  : 'COD > 0'
+              }) ولم يظهر في شيت Cash Cycles المرفوع`
+            : `أوردر مسلّم بشيت بوسطة وحُصّل المبلغ من العميل (${
+                isCarrierOnlinePayment ? 'دفع أونلاين لشركة الشحن' : 'كاش COD'
+              })، لكن لا يوجد إثبات تحويل أو Cash-out ID`;
       } else if (
-        // Case C: Cash Cycles row where Delivered & COD > 0, but Payment Status = Not Paid & no Cash-out ID!
+        // Case C: Cash Cycles row where Delivered & COD/Online > 0, but Payment Status = Not Paid & no Cash-out ID!
         hasCashCyclesSchema &&
-        (deliveredInSheet || sheetGrossAmount > 0) &&
+        (deliveredInSheet || totalCustomerCollected > 0) &&
         (notPaidFlag || missingCashoutId) &&
         !paidProofFlag
       ) {
         category = 'collected_untransferred';
+        const colTypeAr = isCarrierOnlinePayment ? 'أونلاين من العميل' : 'من العميل';
         moneyStatusLabel = hasGeneralTransactionsCashout
           ? 'محتجز / يوجد تحويل عام غير مربوط'
+          : isCarrierOnlinePayment
+          ? 'محصل أونلاين بشركة الشحن — لم يُحوّل'
           : 'متحصل وموجود بدورة الحساب — لم يُحوّل';
         reasonSummary = hasGeneralTransactionsCashout
-          ? `بوسطة حصلت ${sheetGrossAmount.toLocaleString()} ج.م (Payment Status: ${sheetPaymentStatus || 'Not Paid'}, Cash-out ID: N/A) — يوجد تحويل إجمالي في Transactions لكن هذا الأوردر غير مربوط به`
-          : `بوسطة حصلت ${sheetGrossAmount.toLocaleString()} ج.م من العميل، لكن الحالة (${sheetPaymentStatus || 'Not Paid'}) ولا يوجد رقم تحويل Cash-out ID`;
+          ? `بوسطة حصلت ${totalCustomerCollected.toLocaleString()} ج.م ${colTypeAr} (Payment Status: ${sheetPaymentStatus || 'Not Paid'}, Cash-out ID: N/A) — يوجد تحويل إجمالي في Transactions لكن هذا الأوردر غير مربوط به`
+          : `بوسطة حصلت ${totalCustomerCollected.toLocaleString()} ج.م ${colTypeAr}، لكن الحالة (${sheetPaymentStatus || 'Not Paid'}) ولا يوجد رقم تحويل Cash-out ID`;
       } else if (matchWithStoreOrders && !matchedOrder) {
         category = 'not_found';
         moneyStatusLabel = 'غير مسجل بالطلبات';
@@ -3620,29 +4607,87 @@ export function runTwoWayCodAudit(params: {
         reasonSummary = 'الشحنة موجودة بشيت بوسطة ولكنها غير مسجلة بشيت أوردرات المستودع المرفوع';
       } else {
         // Financial Comparison (against Store Order if ON, or against Sheet internal/Warehouse math if OFF)
+        const onlineNoteSuffix =
+          isCarrierOnlinePayment && onlinePaymentAmount > 0
+            ? ` · العميل دفع لشركة الشحن أونلاين (${onlinePaymentAmount.toLocaleString()} ج.م)`
+            : '';
+        const pointsExplainSuffix =
+          pointsCreditsUsed > 0
+            ? pointsUsageMode === 'partial_points_cod_diff'
+              ? ` · شركة الشحن خصمت ${pointsCreditsUsed.toLocaleString()} ج.م من النقاط وفرق المصاريف (${codFeeDifferenceDeducted.toLocaleString()} ج.م) خُصم من المبلغ المحصل`
+              : ` · شركة الشحن خصمت مصاريف الشحنة (${pointsCreditsUsed.toLocaleString()} ج.م) من رصيد النقاط`
+            : '';
+
         if (matchWithStoreOrders && expectation) {
+          // If the store order was marked prepaid/online so expectedGrossCod became 0, but the customer actually paid the CARRIER online (onlinePaymentAmount > 0), use the order's actual total value for carrier comparison
+          const rawOrderTotalValue =
+            expectation.expectedGrossCod > 0
+              ? expectation.expectedGrossCod
+              : isCarrierOnlinePayment && totalCustomerCollected > 0
+              ? Math.round(
+                  (Number(matchedOrder?.totalAmountOverride ?? matchedOrder?.totalPrice) ||
+                    totalCustomerCollected) *
+                    100
+                ) / 100
+              : 0;
+          const baseExpectedFees =
+            expectation.expectedCarrierFees > 0
+              ? expectation.expectedCarrierFees
+              : isCarrierOnlinePayment && sheetFeesAmount > 0
+              ? sheetFeesAmount
+              : 0;
+
+          // Account for carrier Points/Credits deduction (full points 6872300143 or partial points + COD fee difference 4477489825)
+          const effectiveExpectedNetAfterPoints =
+            pointsCreditsUsed > 0
+              ? Math.max(
+                  0,
+                  Math.round(
+                    (rawOrderTotalValue -
+                      (pointsUsageMode === 'partial_points_cod_diff' &&
+                      Math.abs(
+                        sheetNetPayout -
+                          (totalCustomerCollected - codFeeDifferenceDeducted)
+                      ) <= toleranceEgp
+                        ? codFeeDifferenceDeducted
+                        : Math.max(0, baseExpectedFees - pointsCreditsUsed - nonPointsDiscounts)) +
+                      flexShipAmount) *
+                      100
+                  ) / 100
+                )
+              : Math.max(0, Math.round((rawOrderTotalValue - baseExpectedFees) * 100) / 100);
+
           const targetExpected =
             mapping.amountMode === 'gross_only'
-              ? expectation.expectedGrossCod
-              : expectation.expectedCarrierBankNet;
+              ? rawOrderTotalValue
+              : effectiveExpectedNetAfterPoints;
           const actualCompared =
-            mapping.amountMode === 'gross_only' ? sheetGrossAmount : sheetNetPayout;
+            mapping.amountMode === 'gross_only' ? totalCustomerCollected : sheetNetPayout;
 
           netVariance = Math.round((actualCompared - targetExpected) * 100) / 100;
-          grossVariance = Math.round((sheetGrossAmount - expectation.expectedGrossCod) * 100) / 100;
-          feesVariance = Math.round((sheetFeesAmount - expectation.expectedCarrierFees) * 100) / 100;
+          grossVariance = Math.round((totalCustomerCollected - rawOrderTotalValue) * 100) / 100;
+          feesVariance = Math.round((sheetFeesAmount - baseExpectedFees) * 100) / 100;
 
           if (Math.abs(netVariance) <= toleranceEgp) {
             category = 'matched_ready';
-            moneyStatusLabel = sheetCashoutId ? `تم التحويل (${sheetCashoutId})` : 'مطابق وجاهز للاعتماد';
-            const pointsSuffix =
-              expectation.prepaidShippingPointsUsed > 0
+            moneyStatusLabel =
+              pointsCreditsUsed > 0
+                ? pointsUsageMode === 'partial_points_cod_diff'
+                  ? `مطابق (نقاط + فرق من التحصيل${sheetCashoutId ? ` · ${sheetCashoutId}` : ''})`
+                  : `مطابق (شحن مخصوم من النقاط${sheetCashoutId ? ` · ${sheetCashoutId}` : ''})`
+                : isCarrierOnlinePayment && onlinePaymentAmount > 0
+                ? `مطابق (دفع أونلاين للشحن${sheetCashoutId ? ` · ${sheetCashoutId}` : ''})`
+                : sheetCashoutId
+                ? `تم التحويل (${sheetCashoutId})`
+                : 'مطابق وجاهز للاعتماد';
+            const storePointsSuffix =
+              expectation.prepaidShippingPointsUsed > 0 && pointsCreditsUsed === 0
                 ? ` · شحن مسدد مقدماً (${expectation.prepaidShippingPointsUsed.toLocaleString()} ج.م) — صافي المحفظة المركزية ${expectation.expectedNetPayout.toLocaleString()} ج.م`
                 : '';
             reasonSummary =
               matchedOrder && isOrderDeliveredStatus(matchedOrder)
-                ? `مطابقة مالية تامة — جاهز للاعتماد كـ تم التحصيل${pointsSuffix}`
-                : `مطابق مالياً — سيتم ترقية حالته من (${matchedOrder?.status}) إلى (تم التحصيل)${pointsSuffix}`;
+                ? `مطابقة مالية تامة — جاهز للاعتماد كـ تم التحصيل${onlineNoteSuffix}${pointsExplainSuffix}${storePointsSuffix}`
+                : `مطابق مالياً — سيتم ترقية حالته من (${matchedOrder?.status}) إلى (تم التحصيل)${onlineNoteSuffix}${pointsExplainSuffix}${storePointsSuffix}`;
           } else if (netVariance < -toleranceEgp) {
             category = 'short_paid';
             moneyStatusLabel = 'يوجد عجز في المبلغ';
@@ -3653,22 +4698,26 @@ export function runTwoWayCodAudit(params: {
                   : 0;
               reasonSummary =
                 prepaidOverageDiff > toleranceEgp
-                  ? `عجز ${Math.abs(netVariance).toLocaleString()} ج.م — شركة الشحن خصمت مصاريف إضافية (اختلاف وزن/حجم بمقدار ${prepaidOverageDiff.toLocaleString()} ج.م عن الشحن المقدم) وسيُخصم الفرق من التحصيل`
-                  : `عجز ${Math.abs(netVariance).toLocaleString()} ج.م (شركة الشحن خصمت مصاريف إضافية بقيمة ${feesVariance.toLocaleString()} ج.م)`;
+                  ? `عجز ${Math.abs(netVariance).toLocaleString()} ج.م — شركة الشحن خصمت مصاريف إضافية (اختلاف وزن/حجم بمقدار ${prepaidOverageDiff.toLocaleString()} ج.م عن الشحن المقدم) وسيُخصم الفرق من التحصيل${onlineNoteSuffix}${pointsExplainSuffix}`
+                  : `عجز ${Math.abs(netVariance).toLocaleString()} ج.م (شركة الشحن خصمت مصاريف إضافية بقيمة ${feesVariance.toLocaleString()} ج.م)${onlineNoteSuffix}${pointsExplainSuffix}`;
             } else {
-              reasonSummary = `عجز في التحويل: ناقص ${Math.abs(netVariance).toLocaleString()} ج.م عن المستحق بالطلب`;
+              reasonSummary = `عجز في التحويل: ناقص ${Math.abs(netVariance).toLocaleString()} ج.م عن المستحق بالطلب${onlineNoteSuffix}${pointsExplainSuffix}`;
             }
           } else {
             category = 'over_paid';
             moneyStatusLabel = 'زيادة عن حساب الطلب';
-            reasonSummary = `زيادة في المبلغ المحول قدرها +${netVariance.toLocaleString()} ج.م عن حساب المتجر`;
+            reasonSummary = `زيادة في المبلغ المحول قدرها +${netVariance.toLocaleString()} ج.م عن حساب المتجر${onlineNoteSuffix}${pointsExplainSuffix}`;
           }
         } else {
           // Cross-sheet ONLY mode (matchWithStoreOrders === false)
           const wh = crossSheetWarehouseMap.get(trackingKey) || crossSheetWarehouseMap.get(businessRefKey);
-          const expectedGrossFromWh = wh ? wh.gross : sheetGrossAmount;
-          const computedNet = Math.round((sheetGrossAmount - sheetFeesAmount + flexShipAmount + discountsAndCredits) * 100) / 100;
-          grossVariance = Math.round((sheetGrossAmount - expectedGrossFromWh) * 100) / 100;
+          const expectedGrossFromWh = wh ? wh.gross : totalCustomerCollected;
+          const computedNet =
+            Math.round(
+              (totalCustomerCollected - sheetFeesAmount + flexShipAmount + discountsAndCredits) *
+                100
+            ) / 100;
+          grossVariance = Math.round((totalCustomerCollected - expectedGrossFromWh) * 100) / 100;
           netVariance =
             wh && Math.abs(grossVariance) > toleranceEgp
               ? grossVariance
@@ -3676,22 +4725,52 @@ export function runTwoWayCodAudit(params: {
 
           if (Math.abs(netVariance) <= toleranceEgp) {
             category = 'matched_ready';
-            moneyStatusLabel = sheetCashoutId ? `تم التحويل (${sheetCashoutId})` : 'مطابق بالشيتات';
-            reasonSummary = wh
-              ? 'مطابق بين شيت المستودع وشيت شركة الشحن'
-              : 'حسابات الشيت (التحصيل − المصاريف = الصافي) متزنة ومطابقة';
+            moneyStatusLabel =
+              pointsCreditsUsed > 0
+                ? pointsUsageMode === 'partial_points_cod_diff'
+                  ? `مطابق (نقاط + فرق من التحصيل${sheetCashoutId ? ` · ${sheetCashoutId}` : ''})`
+                  : `مطابق (شحن مخصوم من النقاط${sheetCashoutId ? ` · ${sheetCashoutId}` : ''})`
+                : isCarrierOnlinePayment && onlinePaymentAmount > 0
+                ? `مطابق (دفع أونلاين للشحن${sheetCashoutId ? ` · ${sheetCashoutId}` : ''})`
+                : sheetCashoutId
+                ? `تم التحويل (${sheetCashoutId})`
+                : 'مطابق بالشيتات';
+            reasonSummary =
+              pointsCreditsUsed > 0
+                ? pointsUsageMode === 'partial_points_cod_diff'
+                  ? `شركة الشحن خصمت ${pointsCreditsUsed.toLocaleString()} ج.م من النقاط وخصمت فرق المصاريف (${codFeeDifferenceDeducted.toLocaleString()} ج.م) من المبلغ المحصل — الصافي مطابق${onlineNoteSuffix}`
+                  : `شركة الشحن خصمت مصاريف الشحنة (${pointsCreditsUsed.toLocaleString()} ج.م) من رصيد النقاط — الصافي مطابق${onlineNoteSuffix}`
+                : isCarrierOnlinePayment && onlinePaymentAmount > 0
+                ? `العميل دفع لشركة الشحن أونلاين (${onlinePaymentAmount.toLocaleString()} ج.م) وخصمت مصاريف الشحن (${sheetFeesAmount.toLocaleString()} ج.م) — الصافي مطابق`
+                : wh
+                ? 'مطابق بين شيت المستودع وشيت شركة الشحن'
+                : 'حسابات الشيت (التحصيل − المصاريف = الصافي) متزنة ومطابقة';
           } else if (netVariance < -toleranceEgp) {
             category = 'short_paid';
             moneyStatusLabel = 'عجز بالشيتات';
             reasonSummary = wh
-              ? `تحصيل الشيت أقل من قيمة شيت المستودع بـ ${Math.abs(netVariance).toLocaleString()} ج.م`
-              : `صافي الشيت أقل من المعادلة الحسابية بـ ${Math.abs(netVariance).toLocaleString()} ج.م`;
+              ? `تحصيل الشيت أقل من قيمة شيت المستودع بـ ${Math.abs(netVariance).toLocaleString()} ج.م${onlineNoteSuffix}${pointsExplainSuffix}`
+              : `صافي الشيت أقل من المعادلة الحسابية بـ ${Math.abs(netVariance).toLocaleString()} ج.م${onlineNoteSuffix}${pointsExplainSuffix}`;
           } else {
             category = 'over_paid';
             moneyStatusLabel = 'فرق زيادة بالشيتات';
-            reasonSummary = `زيادة قدرها +${netVariance.toLocaleString()} ج.م`;
+            reasonSummary = `زيادة قدرها +${netVariance.toLocaleString()} ج.م${onlineNoteSuffix}${pointsExplainSuffix}`;
           }
         }
+      }
+
+      if (
+        isRowExchangeShipment &&
+        !warehouseReturnStatus &&
+        isExchangedAndReturnedStatusText(opRowMeta?.deliveryState || sheetStatus)
+      ) {
+        const retDateDisplay = opRowMeta?.deliveredAt || sheetDeliveredAt || sheetDate;
+        warehouseReturnStatus = 'returned_to_merchant_confirmed';
+        warehouseReturnNote = `تم الاستبدال مع العميل واستلام الطرد القديم المرتجع لمخزنك بتأكيد بوسطة (${
+          opRowMeta?.deliveryState || sheetStatus
+        }${retDateDisplay ? ` · ${retDateDisplay}` : ''}${
+          returnAttemptsCount > 0 ? ` · محاولات إرجاع: ${returnAttemptsCount}` : ''
+        })${currentHub ? ` — عبر ${currentHub}` : ''} ✅`;
       }
 
       sheetRows.push({
@@ -3713,7 +4792,18 @@ export function runTwoWayCodAudit(params: {
         dropoffCity: dropoffCity || undefined,
         dropoffAddress: dropoffAddress || undefined,
         packageDescription: packageDescription || undefined,
-        sheetType: sheetType || undefined,
+        sheetType: resolvedRowType || undefined,
+        oldType: resolvedOldType || undefined,
+        isExchangeShipment: isRowExchangeShipment || undefined,
+        isCustomerReturnPickup: isRowCustomerReturnPickup || undefined,
+        onlinePaymentAmount: onlinePaymentAmount > 0 ? onlinePaymentAmount : undefined,
+        depositAmount: depositAmount > 0 ? depositAmount : undefined,
+        carrierPaymentMethod: carrierPaymentMethodRaw || undefined,
+        isCarrierOnlinePayment: isCarrierOnlinePayment || undefined,
+        pointsCreditsUsed: pointsCreditsUsed > 0 ? pointsCreditsUsed : undefined,
+        codFeeDifferenceDeducted:
+          pointsCreditsUsed > 0 ? codFeeDifferenceDeducted : undefined,
+        pointsUsageMode,
         currentHub: currentHub || undefined,
         exceptionReason: exceptionReason || undefined,
         attemptsCount: attemptsCount > 0 ? attemptsCount : undefined,
@@ -3751,7 +4841,7 @@ export function runTwoWayCodAudit(params: {
         sheetPaidAt: sheetPaidAt || undefined,
         payoutLagDays,
         sheetDate: sheetDate || undefined,
-        sheetGrossAmount,
+        sheetGrossAmount: totalCustomerCollected > 0 ? totalCustomerCollected : sheetGrossAmount,
         sheetFeesAmount,
         sheetNetPayout,
         feeBreakdown:
@@ -3761,7 +4851,10 @@ export function runTwoWayCodAudit(params: {
           insuranceFees > 0 ||
           otherFees > 0 ||
           flexShipAmount > 0 ||
-          flexShipFees > 0
+          flexShipFees > 0 ||
+          pointsCreditsUsed > 0 ||
+          onlinePaymentAmount > 0 ||
+          depositAmount > 0
             ? {
                 shippingFees,
                 insuranceFees,
@@ -3770,7 +4863,11 @@ export function runTwoWayCodAudit(params: {
                 otherFees,
                 discountsAndCredits: Math.round(discountsAndCredits * 100) / 100,
                 flexShipAmount,
-                ...(flexShipFees > 0 ? { flexShipFees } : {})
+                ...(flexShipFees > 0 ? { flexShipFees } : {}),
+                ...(pointsCreditsUsed > 0 ? { pointsCreditsUsed } : {}),
+                ...(onlinePaymentAmount > 0 ? { onlinePaymentAmount } : {}),
+                ...(depositAmount > 0 ? { depositAmount } : {}),
+                ...(onlinePaymentFees > 0 ? { onlinePaymentFees } : {})
               }
             : undefined,
         matchedOrder,
@@ -6022,7 +7119,7 @@ export function runTwoWayCodAudit(params: {
     entries: filteredPickups
   };
 
-  // Bosta Credits Sheet (Customer Care Vouchers, Packaging Material Payments, Credit Balance)
+  // Bosta Credits Sheet (Customer Care Vouchers, Packaging Material Payments, Shipping Fee Points Deductions, Credit Balance)
   const translateCreditCategory = (cat: string): string => {
     const low = cat.trim().toLowerCase();
     if (low.includes('customer care voucher') || low.includes('voucher')) {
@@ -6033,6 +7130,16 @@ export function runTwoWayCodAudit(params: {
     }
     if (low.includes('packaging material refund') || low.includes('packing material refund')) {
       return 'استرداد خامات تغليف للرصيد';
+    }
+    if (
+      low.includes('shipping') ||
+      low.includes('delivery') ||
+      low.includes('order') ||
+      low.includes('fee') ||
+      low.includes('شحن') ||
+      low.includes('بوليصة')
+    ) {
+      return 'خصم مصاريف شحن من رصيد النقاط';
     }
     if (low.includes('promo') || low.includes('bonus')) {
       return 'رصيد ترويجي / هدية';
@@ -6083,9 +7190,17 @@ export function runTwoWayCodAudit(params: {
       else if (amt < 0) totalSpentCredits += Math.abs(amt);
 
       const catLow = cat.toLowerCase();
+      const subCatLow = subCat.toLowerCase();
+      const isPackagingSpend =
+        catLow.includes('packaging') ||
+        catLow.includes('packing') ||
+        subCatLow.includes('packaging') ||
+        subCatLow.includes('packing') ||
+        catLow.includes('تغليف') ||
+        subCatLow.includes('تغليف');
       if (catLow.includes('voucher')) {
         voucherCreditsAmount += amt;
-      } else if (catLow.includes('packaging') || catLow.includes('packing')) {
+      } else if (isPackagingSpend) {
         packagingPaymentsAmount += Math.abs(amt);
       }
 
@@ -6113,9 +7228,15 @@ export function runTwoWayCodAudit(params: {
           inferredReasonAr = `تعويض دعم فني (${preVatEq} ج.م قبل الضريبة + 14% ض.ق.م)`;
         }
       } else if (amt < 0) {
-        inferredReasonAr = trackingNumber
-          ? `خصم سداد خامات تغليف (بوليصة #${trackingNumber})`
-          : 'خصم من رصيد محفظة النقاط';
+        if (isPackagingSpend) {
+          inferredReasonAr = trackingNumber
+            ? `خصم سداد خامات تغليف (بوليصة #${trackingNumber})`
+            : 'خصم سداد خامات تغليف من رصيد النقاط';
+        } else {
+          inferredReasonAr = trackingNumber
+            ? `خصم مصاريف شحن من رصيد النقاط (بوليصة #${trackingNumber})`
+            : 'خصم مصاريف شحن من رصيد محفظة النقاط';
+        }
       }
 
       const opForCredit = trackingNumber ? bostaOpMetaByKey.get(trackingNumber) : undefined;
@@ -6368,13 +7489,13 @@ export function runTwoWayCodAudit(params: {
 
 
   const resolveBostaServiceTypeId = (orderTypeRaw: string, statusRaw: string): BostaServiceTypeId => {
-    const t = orderTypeRaw.trim().toLowerCase();
+    const t = unwrapBostaDeliveryType(orderTypeRaw).trim().toLowerCase();
     const isRet = isReturnedOrUncollectedStatus(statusRaw);
-    if (t.includes('cash') || t.includes('تحصيل')) return 'cash_collection';
-    if (t.includes('return') || t.includes('crp') || t.includes('إرجاع')) return 'customer_return_pickup';
-    if (t.includes('exchange') || t.includes('pick_and_choose') || t.includes('تبديل')) {
+    if (t.includes('cash') || t.includes('تحصيل') || t === '15') return 'cash_collection';
+    if (isExchangeShipmentType(orderTypeRaw) || isExchangedStatusText(statusRaw)) {
       return isRet ? 'rto' : 'exchange';
     }
+    if (isCustomerReturnPickupShipmentType(orderTypeRaw)) return 'customer_return_pickup';
     if (t === 'rto') return 'rto';
     return isRet ? 'rto' : 'send';
   };
@@ -6429,12 +7550,13 @@ export function runTwoWayCodAudit(params: {
       if (!tKey) return;
       const pkgSize = String(pickCell(raw, undefined, ['package size']) || '').trim();
       const pkgDesc = String(pickCell(raw, undefined, ['package description', 'description']) || '').trim();
-      const orderTypeRaw = String(pickCell(raw, undefined, ['order type', 'type']) || 'SEND').trim();
+      const { primaryType: feePrimaryType, oldType: feeOldType } = pickShipmentTypeCells(raw);
+      const orderTypeRaw = feePrimaryType || 'SEND';
       const dropoffCity = String(pickCell(raw, undefined, ['dropoff city', 'drop off city']) || '').trim();
       const st = String(pickCell(raw, mapping.statusCol, ['order status', 'status']) || '').trim();
       const cod = parseNumericCell(pickCell(raw, mapping.grossAmountCol, ['cod', 'cod amount']));
-      const onlineAmt = parseNumericCell(pickCell(raw, undefined, ['online payment amount']));
-      const depositAmt = parseNumericCell(pickCell(raw, undefined, ['deposit amount']));
+      const onlineAmt = pickOnlinePaymentCell(raw);
+      const depositAmt = pickDepositAmountCell(raw);
       const shippingFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['shipping fees'])));
       const insuranceFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['insurance fees'])));
       const openingFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['opening package fees'])));
@@ -6448,11 +7570,12 @@ export function runTwoWayCodAudit(params: {
       const flexAmt = parseNumericCell(pickCell(raw, undefined, ['flex ship amount']));
       const flexFees = Math.abs(parseNumericCell(pickCell(raw, undefined, ['flex ship fees'])));
       const zeroCodDiscountVal = Math.abs(parseNumericCell(pickCell(raw, undefined, ['0 cod discount'])));
+      const bostaCreditsAmt = pickBostaCreditsCell(raw) || (pointsDeductedInCreditsByTracking.get(tKey) || 0);
       const discountsCredits =
-        parseNumericCell(pickCell(raw, undefined, ['0 cod discount'])) +
-        parseNumericCell(pickCell(raw, undefined, ['promotion discount'])) +
-        parseNumericCell(pickCell(raw, undefined, ['bosta credits'])) +
-        parseNumericCell(pickCell(raw, undefined, ['bundle discount']));
+        Math.abs(parseNumericCell(pickCell(raw, undefined, ['0 cod discount']))) +
+        Math.abs(parseNumericCell(pickCell(raw, undefined, ['promotion discount']))) +
+        bostaCreditsAmt +
+        Math.abs(parseNumericCell(pickCell(raw, undefined, ['bundle discount'])));
       const totalFees = Math.abs(parseNumericCell(pickCell(raw, mapping.feesAmountCol, ['total fees', 'fees'])));
       const netVal = parseNumericCell(pickCell(raw, mapping.netAmountCol, ['net value', 'net payout', 'net']));
       const payStatus = String(pickCell(raw, mapping.paymentStatusCol, ['payment status'], ['flex']) || '').trim();
@@ -6460,23 +7583,37 @@ export function runTwoWayCodAudit(params: {
       const brandName = String(pickCell(raw, undefined, ['business name', 'brand name']) || '').trim();
       const customerName = String(pickCell(raw, undefined, ['customer name', 'consignee name']) || '').trim();
       const phoneRaw = normalizePhoneKey(pickCell(raw, mapping.phoneCol, ['customer phone', 'consignee phone', 'phone']));
-      const op = bostaOpMetaByKey.get(tKey);
-      const matchedOrder =
-        (matchWithStoreOrders && (waybillMap.get(tKey) || orderNumberMap.get(tKey))) || null;
-      const exp = matchedOrder ? expectationsByOrderId.get(matchedOrder.id) : undefined;
+        const op = bostaOpMetaByKey.get(tKey);
+        const matchedOrder =
+          (matchWithStoreOrders && (waybillMap.get(tKey) || orderNumberMap.get(tKey))) || null;
+        const exp = matchedOrder ? expectationsByOrderId.get(matchedOrder.id) : undefined;
 
-      if (!seenFeeKeys.has(tKey)) {
-        seenFeeKeys.add(tKey);
-        const tags: string[] = [];
-        const isRet = isReturnedOrUncollectedStatus(st);
-        const isDeliveredRow = isExplicitDeliveredStatus(st);
-        const typeLow = (orderTypeRaw || op?.sheetType || 'SEND').toLowerCase();
-        const isReplacementOrCrpType =
-          typeLow.includes('exchange') || typeLow.includes('compensat') || typeLow.includes('return') || typeLow.includes('crp');
-        const effectiveCity = dropoffCity || op?.dropoffCity || '';
-        const zoneId = resolveBostaZoneId(effectiveCity);
-        const sizeId = resolveBostaPackageSizeId(pkgSize);
-        const serviceId = resolveBostaServiceTypeId(orderTypeRaw || op?.sheetType || 'SEND', st);
+        if (!seenFeeKeys.has(tKey)) {
+          seenFeeKeys.add(tKey);
+          const tags: string[] = [];
+          const isRet = isReturnedOrUncollectedStatus(st);
+          const isDeliveredRow = isExplicitDeliveredStatus(st);
+          const effectiveFeeOrderType = resolveEffectiveShipmentType(
+            feePrimaryType || orderTypeRaw,
+            feeOldType,
+            op?.sheetType,
+            op?.oldType,
+            matchedOrder
+          );
+          const isReplacementOrCrpType = isReplacementOrCrpShipmentType(
+            effectiveFeeOrderType,
+            feePrimaryType,
+            feeOldType,
+            op?.sheetType,
+            op?.oldType,
+            matchedOrder?.shipmentType,
+            matchedOrder?.orderType,
+            matchedOrder?.bostaDeliveryType
+          );
+          const effectiveCity = dropoffCity || op?.dropoffCity || '';
+          const zoneId = resolveBostaZoneId(effectiveCity);
+          const sizeId = resolveBostaPackageSizeId(pkgSize);
+          const serviceId = resolveBostaServiceTypeId(effectiveFeeOrderType || 'SEND', st);
 
         const zoneMeta = BOSTA_ZONE_META.find(z => z.id === zoneId);
         const serviceMeta = BOSTA_SERVICE_TYPE_META.find(s => s.id === serviceId);
@@ -6666,7 +7803,7 @@ export function runTwoWayCodAudit(params: {
             packageDescription: pkgDesc || op?.packageDescription || undefined,
             packageSize: pkgSize || '-',
             dominantProductSize: dominantStandardSize,
-            orderType: orderTypeRaw || op?.sheetType || 'SEND',
+            orderType: effectiveFeeOrderType || orderTypeRaw || op?.sheetType || 'SEND',
             serviceLabelAr: serviceMeta?.labelAr,
             sheetStatus: st,
             sheetCashoutId: cashoutId || undefined,
@@ -6748,13 +7885,22 @@ export function runTwoWayCodAudit(params: {
     });
   });
 
-  // Catch FlexShip orders in Deliveries Export ONLY when customer actually paid FlexShip (flexShipPaid === true) & it's not yet in Cash Cycles
+  // Catch FlexShip & Online Payment orders in Deliveries Export when not yet in Cash Cycles
   bostaOpMetaByKey.forEach(op => {
     if (seenOnlineFlexKeys.has(op.trackingKey)) return;
-    if (op.flexShipPaid !== true) return;
+    const opOnlineAmt = op.onlinePaymentAmount || 0;
+    const opDepositAmt = op.depositAmount || 0;
+    const hasOpOnline = opOnlineAmt > 0 || opDepositAmt > 0 || Boolean(op.isCarrierOnlinePayment);
+    if (op.flexShipPaid !== true && !hasOpOnline) return;
     seenOnlineFlexKeys.add(op.trackingKey);
     const matchedOrder =
       (matchWithStoreOrders && (waybillMap.get(op.trackingKey) || orderNumberMap.get(op.trackingKey))) || null;
+    const effectiveOnlineVal =
+      opOnlineAmt > 0
+        ? opOnlineAmt
+        : op.isCarrierOnlinePayment && op.codAmount > 0
+        ? op.codAmount
+        : 0;
     onlineFlexRaw.push({
       id: `oflex_op_${op.trackingKey}`,
       trackingKey: op.trackingKey,
@@ -6762,17 +7908,21 @@ export function runTwoWayCodAudit(params: {
       customerPhone: op.phoneRaw,
       brandName: op.brandName,
       sheetStatus: op.deliveryState,
-      onlinePaymentAmount: 0,
-      depositAmount: 0,
-      hasFlexShip: true,
+      onlinePaymentAmount: effectiveOnlineVal,
+      depositAmount: opDepositAmt,
+      hasFlexShip: Boolean(op.flexShipPaid),
       flexShipPaid: op.flexShipPaid,
       flexShipValue: op.flexShipValue,
       flexShipAmount: 0,
       flexShipFees: 0,
       sheetNetPayout: 0,
-      statusFlag: isReturnedOrUncollectedStatus(op.deliveryState) ? 'returned_with_flex' : 'untransferred_online',
+      statusFlag: isReturnedOrUncollectedStatus(op.deliveryState) && op.flexShipPaid ? 'returned_with_flex' : 'untransferred_online',
       matchedOrder,
-      reasonSummary: `دفع العميل رسوم FlexShip (${op.flexShipValue} ج.م) ولم يظهر تسويتها في Cash Cycles بعد`
+      reasonSummary: hasOpOnline
+        ? `دفع العميل لشركة الشحن أونلاين (${(effectiveOnlineVal + opDepositAmt).toLocaleString()} ج.م${
+            op.carrierPaymentMethod ? ` · ${op.carrierPaymentMethod}` : ''
+          }) ولم يظهر تسويتها في Cash Cycles بعد`
+        : `دفع العميل رسوم FlexShip (${op.flexShipValue} ج.م) ولم يظهر تسويتها في Cash Cycles بعد`
     });
   });
 
@@ -6782,6 +7932,7 @@ export function runTwoWayCodAudit(params: {
     const low = op.deliveryState.toLowerCase();
     const excLow = (op.exceptionReason || '').toLowerCase();
     const isCompletedFinal =
+      isExchangedAndReturnedStatusText(low) ||
       low.includes('returned to business') ||
       low.includes('returned to origin') ||
       low === 'returned' ||
@@ -6880,8 +8031,84 @@ export function runTwoWayCodAudit(params: {
 
     const cc = cashCyclesByKey.get(op.trackingKey);
     const feesDeducted = cc ? Math.abs(cc.fees) : 0;
+    const preVatShippingFees = cc ? Math.abs(cc.shippingFees) : 0;
     const matchedOrder =
       (matchWithStoreOrders && (waybillMap.get(op.trackingKey) || orderNumberMap.get(op.trackingKey))) || null;
+    const isPickByFee = isBostaPickAndChooseReturnFeeFingerprint(feesDeducted, preVatShippingFees);
+    const isPickAndChoose =
+      isPickByFee ||
+      isPickAndChooseShipmentType(
+        op.sheetType,
+        op.oldType,
+        cc?.orderType,
+        cc?.oldType,
+        matchedOrder?.shipmentType,
+        matchedOrder?.bostaDeliveryType,
+        op.notes
+      );
+    if (isPickAndChoose && !isPickAndChooseShipmentType(op.sheetType, op.oldType)) {
+      op.sheetType = 'PICK_AND_CHOOSE';
+      if (!op.oldType) op.oldType = 'PICK_AND_CHOOSE';
+    }
+    const isExchange =
+      !isPickAndChoose &&
+      isExchangeShipmentType(
+        op.sheetType,
+        op.oldType,
+        cc?.orderType,
+        cc?.oldType,
+        matchedOrder?.shipmentType,
+        matchedOrder?.orderType,
+        matchedOrder?.bostaDeliveryType
+      );
+    if (
+      !isPickAndChoose &&
+      !isExchange &&
+      isCustomerReturnPickupShipmentType(
+        op.sheetType,
+        op.oldType,
+        cc?.orderType,
+        cc?.oldType,
+        matchedOrder?.shipmentType,
+        matchedOrder?.orderType,
+        matchedOrder?.bostaDeliveryType
+      )
+    ) {
+      return;
+    }
+
+    const rawExc = (op.exceptionReason || matchedOrder?.bostaReason || '').trim();
+    const translatedExc = rawExc ? translateBostaExceptionReason(rawExc) || rawExc : '';
+    const isOutOfCoverage =
+      isOutOfCoverageExceptionText(rawExc, translatedExc, op.notes, matchedOrder?.notes) ||
+      (!rawExc && op.forwardAttemptsCount === 0 && (op.returnAttemptsCount > 0 || op.totalAttemptsCount >= 1));
+    const displayExceptionReason = translatedExc
+      ? rawExc && translatedExc !== rawExc && !translatedExc.toLowerCase().includes(rawExc.toLowerCase())
+        ? `${translatedExc} (${rawExc})`
+        : translatedExc
+      : isOutOfCoverage
+      ? 'خارج نطاق التغطية (Out of coverage — عادت مرتجع بـ 0 محاولة تسليم)'
+      : undefined;
+    if (!op.exceptionReason && displayExceptionReason) {
+      op.exceptionReason = displayExceptionReason;
+    }
+
+    const resolvedShipmentType = isPickAndChoose
+      ? 'PICK_AND_CHOOSE'
+      : isExchange
+      ? 'EXCHANGE'
+      : resolveEffectiveShipmentType(op.sheetType, op.oldType, cc?.orderType, cc?.oldType, matchedOrder) || 'SEND';
+    const typeLabelAr = isPickAndChoose
+      ? 'شحنة توصيل جزئي (PICK_AND_CHOOSE)'
+      : isExchange
+      ? 'شحنة استبدال (EXCHANGE)'
+      : 'شحنة';
+    const excDiagAr = isOutOfCoverage
+      ? 'بسبب خارج نطاق التغطية'
+      : displayExceptionReason
+      ? `(${displayExceptionReason})`
+      : '';
+
     zeroAttemptRaw.push({
       id: `zatt_${op.trackingKey}`,
       trackingKey: op.trackingKey,
@@ -6890,14 +8117,27 @@ export function runTwoWayCodAudit(params: {
       brandName: op.brandName,
       dropoffCity: op.dropoffCity,
       sheetStatus: op.deliveryState,
-      exceptionReason: op.exceptionReason || undefined,
+      shipmentType: resolvedShipmentType,
+      oldType: op.oldType || cc?.oldType || undefined,
+      isPickAndChoose: isPickAndChoose || undefined,
+      isExchangeShipment: isExchange || undefined,
+      exceptionReason: displayExceptionReason,
+      translatedExceptionReason: translatedExc || (isOutOfCoverage ? 'خارج نطاق التغطية' : undefined),
+      isOutOfCoverage: isOutOfCoverage || undefined,
       forwardAttempts: op.forwardAttemptsCount,
       totalAttempts: Math.max(0, op.totalAttemptsCount),
+      returnAttempts: op.returnAttemptsCount > 0 ? op.returnAttemptsCount : undefined,
       shippingFeesDeducted: feesDeducted,
       sheetCashoutId: cc?.cashoutId || undefined,
       matchedOrder,
-      reasonSummary: `شحنة مرتجعة (${op.deliveryState}) بعدد 0 محاولة توصيل للعميل${
-        feesDeducted > 0 ? ` — تم خصم ${feesDeducted.toLocaleString()} ج.م رسوم شحن` : ''
+      reasonSummary: `${typeLabelAr} مرتجعة (${op.deliveryState})${
+        excDiagAr ? ` ${excDiagAr}` : ''
+      } بعدد 0 محاولة توصيل للعميل${
+        feesDeducted > 0
+          ? ` — تم خصم ${feesDeducted.toLocaleString()} ج.م رسوم شحن${
+              isPickAndChoose ? ' (تعريفة توصيل جزئي + مرتجع)' : ''
+            } دون أي محاولة تسليم!`
+          : ''
       }`
     });
   });
@@ -6991,9 +8231,25 @@ export function runTwoWayCodAudit(params: {
         }
       }
 
-      const isReplacementType = (row.sheetType || '').toLowerCase().includes('exchange') || (row.sheetType || '').toLowerCase().includes('compensat');
+      const isReplacementType =
+        Boolean(row.isExchangeShipment) ||
+        Boolean(row.isCustomerReturnPickup) ||
+        isReplacementOrCrpShipmentType(
+          row.sheetType,
+          row.oldType,
+          op?.sheetType,
+          op?.oldType,
+          order.shipmentType,
+          order.orderType,
+          order.bostaDeliveryType
+        );
+      const hasRowOnlineCover =
+        Boolean(row.isCarrierOnlinePayment) ||
+        (row.onlinePaymentAmount || 0) > 0 ||
+        (row.depositAmount || 0) > 0;
       if (
         !exp.isPrepaidOrPos &&
+        !hasRowOnlineCover &&
         (Number(order.advancePayment) || 0) === 0 &&
         !isCancelledOrDel &&
         !isReplacementType &&
@@ -7061,12 +8317,18 @@ export function runTwoWayCodAudit(params: {
 
     // 2b. Sheet-Intrinsic Fraud & Typo Traps (Works in BOTH ON & OFF modes!)
     const rowDelivered = isExplicitDeliveredStatus(row.sheetStatus);
-    const rowTypeLow = (row.sheetType || op?.sheetType || '').toLowerCase();
     const isRowReplacementOrCrp =
-      rowTypeLow.includes('exchange') ||
-      rowTypeLow.includes('compensat') ||
-      rowTypeLow.includes('return') ||
-      rowTypeLow.includes('crp');
+      Boolean(row.isExchangeShipment) ||
+      Boolean(row.isCustomerReturnPickup) ||
+      isReplacementOrCrpShipmentType(
+        row.sheetType,
+        row.oldType,
+        op?.sheetType,
+        op?.oldType,
+        row.matchedOrder?.shipmentType,
+        row.matchedOrder?.orderType,
+        row.matchedOrder?.bostaDeliveryType
+      );
     const prodDescForCod = row.packageDescription || op?.packageDescription || '';
     const prodCodBaseline = prodDescForCod
       ? productMedianCodMap.get(normalizeProdDescKey(prodDescForCod))
@@ -7075,6 +8337,9 @@ export function runTwoWayCodAudit(params: {
 
     // Case I: Delivered with 0 EGP COD & 0 Online/Deposit (e.g. typo or unauthorized 0-COD dispatch while deducting shipping fees)
     const hasOnlineOrFlexCover =
+      Boolean(row.isCarrierOnlinePayment) ||
+      (row.onlinePaymentAmount || 0) > 0 ||
+      (row.depositAmount || 0) > 0 ||
       Boolean(row.hasFlexShip) ||
       (row.feeBreakdown?.flexShipAmount || 0) > 0 ||
       Boolean(onlineFlexRaw.find(o => o.trackingKey === row.trackingKey && (o.onlinePaymentAmount > 0 || o.depositAmount > 0)));
@@ -7435,9 +8700,7 @@ export function runTwoWayCodAudit(params: {
       idPrefix
     } = params;
 
-    const isPickAndChoose =
-      /pick_and_choose|pick.*choose|جزئي|partial/i.test(effectiveType) ||
-      /pick_and_choose|pick.*choose/i.test(op?.oldType || '');
+    const isPickAndChoose = isPickAndChooseShipmentType(effectiveType, op?.oldType, op?.sheetType);
 
     const zoneId = resolveBostaZoneId(dropoffCity);
     const sizeId = resolveBostaPackageSizeId(pkgSize);
@@ -7452,7 +8715,9 @@ export function runTwoWayCodAudit(params: {
 
     const effectiveStatusText = (op?.deliveryState || st || '').trim();
     const opStateLow = effectiveStatusText.toLowerCase();
+    const isExchangedAndReturned = isExchangedAndReturnedStatusText(effectiveStatusText);
     const isReturnedToOrigin =
+      isExchangedAndReturned ||
       opStateLow.includes('returned to business') ||
       opStateLow.includes('returned to origin') ||
       opStateLow === 'returned';
@@ -7498,6 +8763,13 @@ export function runTwoWayCodAudit(params: {
               expectedExch && feeOver === 0 ? ` (تعريفة ${expectedExch} ج.م مطابقة)` : ''
             }`
           );
+        } else if (hasPartialReturnSignal && isReturnedToOrigin && op?.forwardAttemptsCount === 0 && collectedCod === 0) {
+          const excAr = op.exceptionReason
+            ? translateBostaExceptionReason(op.exceptionReason) || op.exceptionReason
+            : 'خارج نطاق التغطية';
+          reasons.push(
+            `شحنة توصيل جزئي (PICK_AND_CHOOSE) عادت مرتجع كامل (${effectiveStatusText}) بـ 0 محاولة تسليم للعميل (${excAr}) — استلمت المرتجع بمخزنك وخُصم ${shippingFees} ج.م شحن دون أي محاولة توصيل!`
+          );
         } else if (hasPartialReturnSignal && isReturnedToOrigin) {
           reasons.push(
             `شحنة جزئي (PICK_AND_CHOOSE): رجع الصنف المرفوض لمخزنك (${effectiveStatusText} · محاولات الإرجاع: ${Math.max(1, returnAttempts)}${
@@ -7541,9 +8813,17 @@ export function runTwoWayCodAudit(params: {
         );
       }
       if (reasons.length === 0) {
-        reasons.push(
-          `تبديل مطابق لتعريفة الخطة${expectedExch ? ` (${expectedExch} ج.م)` : ''} وحالته: ${effectiveStatusText || '-'}`
-        );
+        if (isExchangedAndReturned) {
+          reasons.push(
+            `تم الاستبدال مع العميل واستلام الطرد القديم المرتجع لمخزنك بتأكيد بوسطة (${effectiveStatusText}${
+              returnAttempts > 0 ? ` · محاولات الإرجاع: ${returnAttempts}` : ''
+            })${expectedExch && feeOver === 0 ? ` · تعريفة ${expectedExch} ج.م مطابقة` : ''} ✅`
+          );
+        } else {
+          reasons.push(
+            `تبديل مطابق لتعريفة الخطة${expectedExch ? ` (${expectedExch} ج.م)` : ''} وحالته: ${effectiveStatusText || '-'}`
+          );
+        }
       }
     }
 
@@ -7576,10 +8856,32 @@ export function runTwoWayCodAudit(params: {
       const raw = entry.raw;
       const tKey = normalizeTrackingCode(pickCell(raw, mapping.trackingCol, ['order id', 'tracking number', 'tracking']));
       if (!tKey || seenExchangeKeys.has(tKey)) return;
-      const orderTypeRaw = String(pickCell(raw, undefined, ['order type', 'type']) || '').trim();
+      const { primaryType: ccType, oldType: ccOldType } = pickShipmentTypeCells(raw);
       const op = bostaOpMetaByKey.get(tKey);
-      const effectiveType = orderTypeRaw || op?.sheetType || '';
-      if (!/exchange|pick_and_choose|pick.*choose|تبديل/i.test(effectiveType)) return;
+      const matchedSheet = sheetRowByKeyForExch.get(tKey);
+      const effectiveType = resolveEffectiveShipmentType(
+        ccType,
+        ccOldType,
+        op?.sheetType,
+        op?.oldType,
+        matchedSheet?.matchedOrder,
+        matchedSheet?.sheetType
+      );
+      if (
+        !isExchangeShipmentType(
+          effectiveType,
+          ccType,
+          ccOldType,
+          op?.sheetType,
+          op?.oldType,
+          matchedSheet?.isExchangeShipment ? 'EXCHANGE' : '',
+          matchedSheet?.matchedOrder?.shipmentType,
+          matchedSheet?.matchedOrder?.orderType,
+          matchedSheet?.matchedOrder?.bostaDeliveryType
+        )
+      ) {
+        return;
+      }
       seenExchangeKeys.add(tKey);
 
       const st = String(pickCell(raw, mapping.statusCol, ['order status', 'status']) || op?.deliveryState || '').trim();
@@ -7597,7 +8899,7 @@ export function runTwoWayCodAudit(params: {
       exchangeAuditsRaw.push(
         evaluateExchangeOrPickOrder({
           tKey,
-          effectiveType,
+          effectiveType: effectiveType || 'EXCHANGE',
           st,
           pkgSize,
           pkgDesc,
@@ -7618,13 +8920,21 @@ export function runTwoWayCodAudit(params: {
 
   bostaOpMetaByKey.forEach(op => {
     if (seenExchangeKeys.has(op.trackingKey)) return;
-    if (!/exchange|pick_and_choose|pick.*choose|تبديل/i.test(op.sheetType || '')) return;
+    const matchedSheet = sheetRowByKeyForExch.get(op.trackingKey);
+    const effectiveOpType = resolveEffectiveShipmentType(
+      op.sheetType,
+      op.oldType,
+      matchedSheet?.sheetType,
+      matchedSheet?.oldType,
+      matchedSheet?.matchedOrder
+    );
+    if (!isExchangeShipmentType(effectiveOpType, op.sheetType, op.oldType)) return;
     seenExchangeKeys.add(op.trackingKey);
 
     exchangeAuditsRaw.push(
       evaluateExchangeOrPickOrder({
         tKey: op.trackingKey,
-        effectiveType: op.sheetType || 'EXCHANGE',
+        effectiveType: effectiveOpType || 'EXCHANGE',
         st: op.deliveryState,
         pkgSize: '',
         pkgDesc: op.packageDescription,
@@ -7632,11 +8942,60 @@ export function runTwoWayCodAudit(params: {
         brandName: op.brandName,
         customerName: op.customerName,
         phoneRaw: op.phoneRaw,
-        shippingFees: 0,
-        cashCyclesCod: 0,
+        shippingFees: matchedSheet?.sheetFeesAmount || 0,
+        cashCyclesCod: matchedSheet?.sheetGrossAmount || 0,
         sheetDate: op.deliveredAt || op.updatedAt || op.pickedUpDate,
         op,
         idPrefix: 'exch_op'
+      })
+    );
+  });
+
+  // Also capture any Exchange rows resolved via warehouse_orders, refKey, or linked store Order (even when Bosta Cash Cycles labeled Type = SEND)
+  sheetRows.forEach(row => {
+    if (row.category === 'duplicate') return;
+    if (!row.trackingKey || seenExchangeKeys.has(row.trackingKey)) return;
+    if (
+      !row.isExchangeShipment &&
+      !isExchangeShipmentType(
+        row.sheetType,
+        row.oldType,
+        row.matchedOrder?.shipmentType,
+        row.matchedOrder?.orderType,
+        row.matchedOrder?.bostaDeliveryType
+      )
+    ) {
+      return;
+    }
+    seenExchangeKeys.add(row.trackingKey);
+    const op =
+      bostaOpMetaByKey.get(row.trackingKey) ||
+      (row.businessRefKey ? bostaOpMetaByRef.get(row.businessRefKey) : undefined);
+    const effectiveType = resolveEffectiveShipmentType(
+      row.sheetType,
+      row.oldType,
+      op?.sheetType,
+      op?.oldType,
+      row.matchedOrder,
+      'EXCHANGE'
+    );
+    exchangeAuditsRaw.push(
+      evaluateExchangeOrPickOrder({
+        tKey: row.trackingKey,
+        effectiveType: effectiveType || 'EXCHANGE',
+        st: row.sheetStatus,
+        pkgSize: '',
+        pkgDesc: row.packageDescription || op?.packageDescription || '',
+        dropoffCity: row.dropoffCity || op?.dropoffCity || '',
+        brandName: row.brandName || op?.brandName || '',
+        customerName: row.customerName || row.matchedOrder?.customerName || op?.customerName || '',
+        phoneRaw: row.phoneRaw || row.matchedOrder?.customerPhone || op?.phoneRaw || '',
+        cashoutId: row.sheetCashoutId,
+        shippingFees: row.feeBreakdown?.shippingFees || row.sheetFeesAmount || 0,
+        cashCyclesCod: row.sheetGrossAmount || 0,
+        sheetDate: row.sheetDate || row.sheetDeliveredAt || op?.deliveredAt || op?.updatedAt,
+        op,
+        idPrefix: 'exch_row'
       })
     );
   });
@@ -7650,8 +9009,16 @@ export function runTwoWayCodAudit(params: {
     crpAndSendByPhone.set(r.phoneRaw, arr);
   });
   crpAndSendByPhone.forEach((rows, ph) => {
-    const sends = rows.filter(r => /send|توصيل/i.test(r.sheetType || 'SEND') && !/crp|return/i.test(r.sheetType || ''));
-    const crps = rows.filter(r => /crp|customer.*return|إرجاع من العميل/i.test(r.sheetType || ''));
+    const sends = rows.filter(
+      r =>
+        !r.isCustomerReturnPickup &&
+        !r.isExchangeShipment &&
+        /send|توصيل|deliver/i.test(r.sheetType || 'SEND') &&
+        !isCustomerReturnPickupShipmentType(r.sheetType, r.oldType)
+    );
+    const crps = rows.filter(
+      r => r.isCustomerReturnPickup || isCustomerReturnPickupShipmentType(r.sheetType, r.oldType)
+    );
     if (sends.length === 0 || crps.length === 0) return;
     const s = sends[0];
     const c = crps[0];
@@ -7873,7 +9240,7 @@ export function runTwoWayCodAudit(params: {
   let creditsUsedInCashCycles = 0;
   cashCycleFiles.forEach(file => {
     file.rows.forEach(entry => {
-      const bCr = parseNumericCell(pickCell(entry.raw, undefined, ['bosta credits']));
+      const bCr = pickBostaCreditsCell(entry.raw);
       if (bCr > 0) creditsUsedInCashCycles += bCr;
     });
   });
@@ -8773,13 +10140,28 @@ export function runTwoWayCodAudit(params: {
         reasonSummary = `عجز حقيقي في دفعة التحويل بقيمة ${Math.abs(unexplainedVariance).toLocaleString()} ج.م — المحوّل (${tx.cashoutAmount.toLocaleString()} ج.م) أقل من صافي بوالص الدفعة المستحق (${expectedFromOrdersNet.toLocaleString()} ج.م)${suspectHint}`;
       } else if (unexplainedVariance > toleranceEgp) {
         verdict = 'surplus_or_partial_cycles';
-        reasonSummary = `المبلغ المحوّل أعلى من بوالص الدفعة المربوطة بـ +${unexplainedVariance.toLocaleString()} ج.م — غالباً توجد بوالص أخرى بنفس الدفعة في شيت Cash Cycles لبراند أو فترة لم تُرفع بعد، أو رصيد مرحّل موجب.`;
+        const linkedOrders = ordersByCashoutId.get(tx.cashoutId) || [];
+        const brandsInCashout = Array.from(
+          new Set(linkedOrders.map(o => (o.brandName || '').trim()).filter(Boolean))
+        );
+        const brandHint =
+          brandsInCashout.length > 0 ? ` (براند: ${brandsInCashout.join('، ')} فقط)` : '';
+        reasonSummary = `تم قراءة ${tx.linkedOrderCount} بوليصة${brandHint} بصافي ${tx.linkedNetTotal.toLocaleString()} ج.م، بينما المحوّل أعلى بـ +${unexplainedVariance.toLocaleString()} ج.م — ارفع شيت Cash Cycles لباقي البراندات أو الأيام الأقدم المشمولة بهذه الدفعة.`;
       } else {
         verdict = 'verified_exact';
         unexplainedVariance = 0;
         reasonSummary = 'مطابقة مالية ضمن هامش السماحية المحدد.';
       }
     }
+
+    const cashoutLinkedRows = ordersByCashoutId.get(tx.cashoutId) || [];
+    const linkedBrandNames = Array.from(
+      new Set(cashoutLinkedRows.map(o => (o.brandName || '').trim()).filter(Boolean))
+    );
+    const expectedFromTxCyclesNet =
+      tx.collectionCycleAmount > 0 || tx.bostaFeesCycleAmount > 0
+        ? round2(tx.collectionCycleAmount - tx.bostaFeesCycleAmount)
+        : undefined;
 
     cashoutAudits.push({
       id: `forensic_${tx.cashoutId}_${idx}`,
@@ -8807,6 +10189,8 @@ export function runTwoWayCodAudit(params: {
       verdict,
       suspectedOmittedOrders,
       bankMatchStatus: 'no_bank_sheet',
+      linkedBrandNames: linkedBrandNames.length > 0 ? linkedBrandNames : undefined,
+      expectedFromTxCyclesNet,
       reasonSummary
     });
   });
@@ -9203,8 +10587,9 @@ export function runTwoWayCodAudit(params: {
       if (cc) {
         if (!isDeliv) return;
         const ccReturned = isReturnedOrUncollectedStatus(cc.orderStatus);
-        const codDiff = round2(op.codAmount - cc.cod);
-        if (op.codAmount > toleranceEgp && cc.cod <= 0 && !ccReturned) {
+        const ccCollected = round2(cc.cod + (cc.onlinePaymentAmount || 0) + (cc.depositAmount || 0));
+        const codDiff = round2(op.codAmount - ccCollected);
+        if (op.codAmount > toleranceEgp && ccCollected <= 0 && !cc.isCarrierOnlinePayment && !ccReturned) {
           deliveriesVsCyclesMismatches.push({
             id: `dvc_${op.trackingKey}`,
             trackingKey: op.trackingKey,
@@ -9215,14 +10600,14 @@ export function runTwoWayCodAudit(params: {
             deliveriesDate: op.deliveredAt || undefined,
             cyclesStatus: cc.orderStatus || '-',
             deliveriesCod: op.codAmount,
-            cyclesCod: cc.cod,
+            cyclesCod: ccCollected,
             codDifference: codDiff,
             cyclesNet: cc.net,
             cyclesCashoutId: cc.cashoutId || undefined,
             mismatchKind: 'cod_zero_in_cycles',
             reasonSummary: `تضارب خطير: الشحنة مسلّمة في Deliveries بقيمة COD (${op.codAmount.toLocaleString()} ج.م) لكنها نزلت في Cash Cycles بـ 0 ج.م!`
           });
-        } else if (op.codAmount > toleranceEgp && codDiff > toleranceEgp && !ccReturned) {
+        } else if (op.codAmount > toleranceEgp && codDiff > toleranceEgp && !cc.isCarrierOnlinePayment && !ccReturned) {
           deliveriesVsCyclesMismatches.push({
             id: `dvc_${op.trackingKey}`,
             trackingKey: op.trackingKey,
@@ -9233,14 +10618,14 @@ export function runTwoWayCodAudit(params: {
             deliveriesDate: op.deliveredAt || undefined,
             cyclesStatus: cc.orderStatus || '-',
             deliveriesCod: op.codAmount,
-            cyclesCod: cc.cod,
+            cyclesCod: ccCollected,
             codDifference: codDiff,
             cyclesNet: cc.net,
             cyclesCashoutId: cc.cashoutId || undefined,
             mismatchKind: 'cod_short_in_cycles',
-            reasonSummary: `تضارب قيمة التحصيل: Deliveries مسجّل ${op.codAmount.toLocaleString()} ج.م بينما Cash Cycles سجّل ${cc.cod.toLocaleString()} ج.م فقط (عجز ${codDiff.toLocaleString()} ج.م)!`
+            reasonSummary: `تضارب قيمة التحصيل: Deliveries مسجّل ${op.codAmount.toLocaleString()} ج.م بينما Cash Cycles سجّل ${ccCollected.toLocaleString()} ج.م فقط (عجز ${codDiff.toLocaleString()} ج.م)!`
           });
-        } else if (op.codAmount > 0 && codDiff < -toleranceEgp) {
+        } else if (op.codAmount > 0 && codDiff < -toleranceEgp && !cc.isCarrierOnlinePayment) {
           deliveriesVsCyclesMismatches.push({
             id: `dvc_${op.trackingKey}`,
             trackingKey: op.trackingKey,
@@ -9251,12 +10636,12 @@ export function runTwoWayCodAudit(params: {
             deliveriesDate: op.deliveredAt || undefined,
             cyclesStatus: cc.orderStatus || '-',
             deliveriesCod: op.codAmount,
-            cyclesCod: cc.cod,
+            cyclesCod: ccCollected,
             codDifference: codDiff,
             cyclesNet: cc.net,
             cyclesCashoutId: cc.cashoutId || undefined,
             mismatchKind: 'cod_higher_in_cycles',
-            reasonSummary: `Cash Cycles سجّل COD (${cc.cod.toLocaleString()} ج.م) أعلى من Deliveries (${op.codAmount.toLocaleString()} ج.م) بفارق +${Math.abs(codDiff).toLocaleString()} ج.م.`
+            reasonSummary: `Cash Cycles سجّل تحصيل (${ccCollected.toLocaleString()} ج.م) أعلى من Deliveries (${op.codAmount.toLocaleString()} ج.م) بفارق +${Math.abs(codDiff).toLocaleString()} ج.م.`
           });
         }
       } else if (isDeliv && op.codAmount > toleranceEgp) {

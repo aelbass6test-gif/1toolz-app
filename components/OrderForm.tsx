@@ -107,7 +107,12 @@ import {
 } from "../utils/financials";
 import {
   findBostaOutOfCoverageMatches,
+  findLiveBostaUnavailableDistrictMatches,
+  normalizeArabicGeoText,
+  resolveCanonicalGovernorate,
+  extractCanonicalGovernorateFromText,
   BostaCoverageMatchResult,
+  LiveBostaUnavailableMatch,
 } from "../utils/bostaOutOfCoverage";
 import { inAppToast } from "../utils/inAppAlert";
 import {
@@ -116,6 +121,18 @@ import {
   getShippingPointsBalance,
   isShippingPointsPaidOrder
 } from "../utils/shippingPointsWallet";
+import {
+  buildBostaSyncMerge,
+  getBostaLocationId,
+  getBostaLocationName,
+  getUnifiedBrands,
+  getWarehouseBostaLocation,
+  isBostaConnected,
+  normalizeEntityName,
+  resolveUnifiedBostaRoutingForOrder,
+  resolveWarehouseForBrand,
+  UnifiedBrandOption
+} from "../utils/fulfillmentMapping";
 
 export interface NewOrderState extends Partial<Omit<Order, "id">> {
   items: OrderItem[];
@@ -509,7 +526,15 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   const [showMerchantCustomOverrides, setShowMerchantCustomOverrides] = useState(
     Boolean(orderData.merchantItemCost) || Boolean(orderData.marketingFeePerOrder) || (orderData.merchantSettlementMode === 'profit_share')
   );
-  const [showInvoiceDetails, setShowInvoiceDetails] = useState(false);
+  const [showInvoiceDetails, setShowInvoiceDetails] = useState(true);
+  const [showExtraOperationalOptions, setShowExtraOperationalOptions] = useState(
+    Boolean(
+      (orderData.subSenderName && orderData.merchantBrandName && orderData.subSenderName !== orderData.merchantBrandName) ||
+      orderData.storeBranchId ||
+      (orderData.preparationStatus && orderData.preparationStatus !== "بانتظار التجهيز")
+    )
+  );
+  const [isWarehouseOverridden, setIsWarehouseOverridden] = useState(false);
 
   // Bosta Estimator states
   const [isEstimatingBostaFee, setIsEstimatingBostaFee] = useState(false);
@@ -799,11 +824,337 @@ export const OrderForm: React.FC<OrderFormProps> = ({
     settings?.bostaConfig,
   ]);
 
+  const [selectedBostaDropOffUnavailable, setSelectedBostaDropOffUnavailable] = useState(false);
+  const [allLiveBostaDistricts, setAllLiveBostaDistricts] = useState<any[]>([]);
+  const [aiCoverageStatus, setAiCoverageStatus] = useState<'idle' | 'checking' | 'done' | 'error'>('idle');
+  const [aiCoverageResult, setAiCoverageResult] = useState<{
+    riskLevel: 'blocked' | 'caution' | 'safe';
+    detectedGovernorate?: string;
+    detectedCenter?: string;
+    detectedVillage?: string;
+    matchedRestrictedArea?: string;
+    reasonAr?: string;
+    recommendedActionAr?: string;
+  } | null>(null);
+  const [allowBostaOutOfCoverageOverride, setAllowBostaOutOfCoverageOverride] = useState<boolean>(
+    Boolean((orderData as any)?.allowBostaOutOfCoverageOverride)
+  );
+  const aiCoverageRequestSeqRef = useRef(0);
+
   const selectedCarrierStr = String(orderData.shippingCompany || "").trim();
   const isSelectedCarrierBosta = isBostaCarrier(selectedCarrierStr);
   const isCarrierNotSelectedYet = !selectedCarrierStr;
+
+  useEffect(() => {
+    if (!isSelectedCarrierBosta && !isCarrierNotSelectedYet) return;
+    if (allLiveBostaDistricts.length > 0) return;
+    let isMounted = true;
+    bostaService
+      .getDistricts()
+      .then((res) => {
+        if (!isMounted || !res?.success || !Array.isArray(res.data)) return;
+        if (res.data.length > 0) setAllLiveBostaDistricts(res.data);
+      })
+      .catch(() => {});
+    return () => {
+      isMounted = false;
+    };
+  }, [isSelectedCarrierBosta, isCarrierNotSelectedYet, allLiveBostaDistricts.length]);
+
+  const liveUnavailableBostaDistricts = useMemo(
+    () => allLiveBostaDistricts.filter((d: any) => d && d.dropOffAvailability === false),
+    [allLiveBostaDistricts]
+  );
+
+  const liveBostaUnavailableMatches = useMemo<LiveBostaUnavailableMatch[]>(() => {
+    if (liveUnavailableBostaDistricts.length === 0) return [];
+    return findLiveBostaUnavailableDistrictMatches(
+      {
+        governorate: orderData.governorate,
+        city: orderData.city,
+        shippingArea: orderData.shippingArea,
+        customerAddress: orderData.customerAddress,
+      },
+      liveUnavailableBostaDistricts
+    );
+  }, [
+    orderData.governorate,
+    orderData.city,
+    orderData.shippingArea,
+    orderData.customerAddress,
+    liveUnavailableBostaDistricts,
+  ]);
+
+  // Instant Bosta area suggestions extracted directly from the Detailed Address text
+  const addressSuggestedBostaAreas = useMemo(() => {
+    if ((!isSelectedCarrierBosta && !isCarrierNotSelectedYet) || allLiveBostaDistricts.length === 0) {
+      return [];
+    }
+    const rawAddr = String(orderData.customerAddress || "").trim();
+    const normAddr = normalizeArabicGeoText(rawAddr);
+    if (normAddr.length < 4) return [];
+
+    const detectedGov =
+      extractCanonicalGovernorateFromText(rawAddr) ||
+      resolveCanonicalGovernorate(orderData.governorate || orderData.shippingArea || "") ||
+      resolveCanonicalGovernorate(aiCoverageResult?.detectedGovernorate || "");
+    const aiCenterNorm = normalizeArabicGeoText(aiCoverageResult?.detectedCenter || "");
+    const aiVillageNorm = normalizeArabicGeoText(aiCoverageResult?.detectedVillage || "");
+
+    const stopWords = new Set([
+      "شارع", "ش", "عماره", "عمارة", "برج", "الدور", "دور", "شقه", "شقة", "بجوار", "جوار",
+      "امام", "أمام", "خلف", "ميدان", "مسجد", "جامع", "كنيسه", "مدرسه", "صيدليه", "نادي",
+      "النادي", "الشباب", "مركز", "قريه", "قريت", "نجع", "عزبه", "منطقه", "مدينه", "محافظه",
+      "المتفرع", "تقاطع", "بوابه", "فله", "فيلا", "بيت", "منزل", "محل", "سوبر", "ماركت",
+    ]);
+    const addrTokens = normAddr
+      .split(/\s+/)
+      .filter((t) => t.length >= 3 && !stopWords.has(t));
+
+    const scored: Array<{
+      id: string;
+      cityId: string;
+      zoneId: string;
+      cityNameAr: string;
+      cityNameEn: string;
+      zoneNameAr: string;
+      zoneNameEn: string;
+      districtNameAr: string;
+      districtNameEn: string;
+      rowLabel: string;
+      dropOffAvailability?: boolean;
+      isOutOfCoverage: boolean;
+      score: number;
+    }> = [];
+
+    for (const d of allLiveBostaDistricts) {
+      const distAr = String(d.districtNameAr || d.districtOtherName || d.nameAr || d.districtName || "").trim();
+      const zoneAr = String(d.zoneNameAr || d.zoneOtherName || d.zoneName || "").trim();
+      const cityAr = String(d.cityNameAr || d.cityOtherName || d.cityName || "").trim();
+      const normDist = normalizeArabicGeoText(distAr);
+      const normZone = normalizeArabicGeoText(zoneAr);
+      const distGov = resolveCanonicalGovernorate(cityAr);
+      if (!normDist || normDist.length < 3) continue;
+
+      let score = 0;
+      const govMatch = Boolean(detectedGov && distGov && detectedGov === distGov);
+      // If governorate is explicitly known and differs, skip unless exact long district match
+      if (detectedGov && distGov && !govMatch) continue;
+
+      if (normAddr.includes(normDist) && normDist.length >= 4) {
+        score += 120 + Math.min(normDist.length, 20);
+      } else if (aiVillageNorm && aiVillageNorm.length >= 4 && (normDist.includes(aiVillageNorm) || aiVillageNorm.includes(normDist))) {
+        score += 105;
+      }
+
+      if (normZone && normZone.length >= 4 && normAddr.includes(normZone)) {
+        score += 60;
+      } else if (aiCenterNorm && aiCenterNorm.length >= 4 && (normZone.includes(aiCenterNorm) || aiCenterNorm.includes(normZone))) {
+        score += 55;
+      }
+
+      if (score === 0 && addrTokens.length > 0) {
+        const distWords = normDist.split(/\s+/).filter((w) => w.length >= 3 && !stopWords.has(w));
+        let matchedWords = 0;
+        for (const dw of distWords) {
+          if (addrTokens.includes(dw)) matchedWords += 1;
+        }
+        if (matchedWords >= 2) score += 85;
+        else if (matchedWords === 1 && distWords.length === 1 && distWords[0].length >= 5) score += 58;
+        else if (matchedWords === 1 && govMatch && distWords[0].length >= 4) score += 42;
+      }
+
+      if (score <= 0) continue;
+      if (govMatch) score += 30;
+      if (d.dropOffAvailability !== false) score += 3;
+
+      const rowLabel =
+        zoneAr && normalizeArabicGeoText(zoneAr) !== normDist ? `${zoneAr} - ${distAr}` : distAr;
+
+      scored.push({
+        id: String(d.districtId || d._id || ""),
+        cityId: String(d.cityId || ""),
+        zoneId: String(d.zoneId || ""),
+        cityNameAr: cityAr,
+        cityNameEn: String(d.cityName || ""),
+        zoneNameAr: zoneAr || cityAr,
+        zoneNameEn: String(d.zoneName || ""),
+        districtNameAr: distAr,
+        districtNameEn: String(d.districtName || d.name || distAr),
+        rowLabel,
+        dropOffAvailability: d.dropOffAvailability,
+        isOutOfCoverage: d.dropOffAvailability === false,
+        score,
+      });
+    }
+
+    scored.sort((a, b) => b.score - a.score);
+    const deduped: typeof scored = [];
+    const seenIds = new Set<string>();
+    for (const item of scored) {
+      if (item.score < 55) break;
+      const k = item.id || `${item.cityNameAr}::${item.rowLabel}`;
+      if (seenIds.has(k)) continue;
+      seenIds.add(k);
+      if (!item.isOutOfCoverage) {
+        item.isOutOfCoverage =
+          findBostaOutOfCoverageMatches(
+            { governorate: item.cityNameAr, city: item.districtNameAr, shippingArea: item.zoneNameAr || item.cityNameAr },
+            settings?.bostaConfig
+          ).length > 0;
+      }
+      deduped.push(item);
+      if (deduped.length >= 4) break;
+    }
+    return deduped;
+  }, [
+    isSelectedCarrierBosta,
+    isCarrierNotSelectedYet,
+    allLiveBostaDistricts,
+    orderData.customerAddress,
+    orderData.governorate,
+    orderData.shippingArea,
+    aiCoverageResult?.detectedGovernorate,
+    aiCoverageResult?.detectedCenter,
+    aiCoverageResult?.detectedVillage,
+    settings?.bostaConfig,
+  ]);
+
+  // Reset override lock whenever address or carrier changes
+  useEffect(() => {
+    setAllowBostaOutOfCoverageOverride(false);
+    setOrderData((prev: any) =>
+      prev?.allowBostaOutOfCoverageOverride
+        ? { ...prev, allowBostaOutOfCoverageOverride: false }
+        : prev
+    );
+  }, [
+    orderData.governorate,
+    orderData.city,
+    orderData.shippingArea,
+    orderData.customerAddress,
+    orderData.shippingCompany,
+  ]);
+
+  const runDeepAiCoverageCheck = async (force = false) => {
+    const addr = String(orderData.customerAddress || "").trim();
+    const gov = String(orderData.governorate || orderData.shippingArea || "").trim();
+    const cityVal = String(orderData.city || "").trim();
+    const combinedLen = [gov, cityVal, addr].filter(Boolean).join(" ").trim().length;
+    if (!force && addr.length < 8) {
+      setAiCoverageStatus('idle');
+      setAiCoverageResult(null);
+      return;
+    }
+    if (combinedLen < 6) return;
+
+    const seq = ++aiCoverageRequestSeqRef.current;
+    setAiCoverageStatus('checking');
+    try {
+      const resp = await fetch("/api/bosta/check-coverage-ai", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          governorate: gov,
+          city: cityVal,
+          shippingArea: orderData.shippingArea,
+          customerAddress: addr,
+          bostaConfig: settings?.bostaConfig,
+        }),
+      });
+      const data = await resp.json().catch(() => null);
+      if (seq !== aiCoverageRequestSeqRef.current) return;
+      if (resp.ok && data?.success && data?.result) {
+        setAiCoverageResult(data.result);
+        setAiCoverageStatus('done');
+      } else {
+        setAiCoverageStatus('error');
+      }
+    } catch {
+      if (seq !== aiCoverageRequestSeqRef.current) return;
+      setAiCoverageStatus('error');
+    }
+  };
+
+  // Automatic debounced deep geographic AI check for villages/hamlets in detailed address
+  useEffect(() => {
+    if (!isSelectedCarrierBosta && !isCarrierNotSelectedYet) {
+      setAiCoverageStatus('idle');
+      setAiCoverageResult(null);
+      return;
+    }
+    const addr = String(orderData.customerAddress || "").trim();
+    if (addr.length < 8) {
+      setAiCoverageStatus('idle');
+      setAiCoverageResult(null);
+      return;
+    }
+    const timer = window.setTimeout(() => {
+      runDeepAiCoverageCheck(false);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [
+    orderData.governorate,
+    orderData.city,
+    orderData.shippingArea,
+    orderData.customerAddress,
+    isSelectedCarrierBosta,
+    isCarrierNotSelectedYet,
+  ]);
+
+  const handleAddVillageToCustomBlacklist = (gov: string, center: string, village: string) => {
+    if (!setSettings) return;
+    const cleanGov = (gov || orderData.governorate || orderData.shippingArea || "غير محدد").trim();
+    const cleanCenter = (center || orderData.city || village || "غير محدد").trim();
+    const cleanArea = (village || "—").trim();
+    const fullName = cleanArea && cleanArea !== "—" && cleanArea !== cleanCenter
+      ? `${cleanCenter} - ${cleanArea}`
+      : cleanCenter;
+
+    setSettings((prev: Settings) => {
+      const existing = Array.isArray(prev?.bostaConfig?.customOutOfCoverageAreas)
+        ? prev.bostaConfig!.customOutOfCoverageAreas!
+        : [];
+      const alreadyExists = existing.some(
+        (x) => x.governorate === cleanGov && x.fullName === fullName
+      );
+      if (alreadyExists) return prev;
+      return {
+        ...prev,
+        bostaConfig: {
+          ...(prev.bostaConfig || { apiKey: '', isActive: false }),
+          customOutOfCoverageAreas: [
+            {
+              id: `bosta_custom_${Date.now()}`,
+              governorate: cleanGov,
+              center: cleanCenter,
+              area: cleanArea,
+              fullName,
+              category: 'مراكز وقرى ومناطق إدارية',
+              source: 'custom',
+            },
+            ...existing,
+          ],
+        },
+      };
+    });
+    inAppToast(`تم حفظ «${cleanGov} - ${fullName}» في قائمة المناطق المحظورة لبوسطة دائماً`, 'success');
+  };
+
+  const isBostaStrictlyBlocked =
+    isSelectedCarrierBosta &&
+    (bostaCoverageMatches.length > 0 ||
+      liveBostaUnavailableMatches.length > 0 ||
+      selectedBostaDropOffUnavailable ||
+      aiCoverageResult?.riskLevel === 'blocked');
+
   const shouldShowBostaCoverageWarning =
-    bostaCoverageMatches.length > 0 && (isSelectedCarrierBosta || isCarrierNotSelectedYet);
+    ((bostaCoverageMatches.length > 0 ||
+      liveBostaUnavailableMatches.length > 0 ||
+      aiCoverageResult?.riskLevel === 'blocked' ||
+      aiCoverageResult?.riskLevel === 'caution') &&
+      (isSelectedCarrierBosta || isCarrierNotSelectedYet)) ||
+    (selectedBostaDropOffUnavailable && isSelectedCarrierBosta);
 
   const handleMarkMatchCoveredInBosta = (match: BostaCoverageMatchResult) => {
     if (!setSettings) return;
@@ -864,69 +1215,294 @@ export const OrderForm: React.FC<OrderFormProps> = ({
     return Array.isArray(result) ? result as any[] : [];
   }, [settings.shippingOptions, orderData.shippingCompany]);
 
+  const resolveCanonicalGovernorateLabel = useCallback(
+    (candidates: Array<string | undefined>): string => {
+      const norm = (s: string) =>
+        String(s || "")
+          .toLowerCase()
+          .replace(/[أإآ]/g, "ا")
+          .replace(/ة/g, "ه")
+          .replace(/ى/g, "ي")
+          .replace(/[\u064B-\u0652]/g, "")
+          .replace(/^محافظه\s+/i, "")
+          .replace(/\s+/g, " ")
+          .trim();
+
+      const aliasToArabic: Record<string, string> = {
+        cairo: "القاهرة",
+        "new cairo": "القاهرة",
+        giza: "الجيزة",
+        alexandria: "الإسكندرية",
+        alex: "الإسكندرية",
+        "kafr alsheikh": "كفر الشيخ",
+        "kafr el sheikh": "كفر الشيخ",
+        "kafr el-sheikh": "كفر الشيخ",
+        "kafr sheikh": "كفر الشيخ",
+        dakahlia: "الدقهلية",
+        dakhlia: "الدقهلية",
+        gharbia: "الغربية",
+        gharbeya: "الغربية",
+        sharqia: "الشرقية",
+        "al sharqia": "الشرقية",
+        sharkia: "الشرقية",
+        qalyubia: "القليوبية",
+        qaliubiya: "القليوبية",
+        kaliobeya: "القليوبية",
+        monufia: "المنوفية",
+        menoufia: "المنوفية",
+        menofia: "المنوفية",
+        beheira: "البحيرة",
+        behira: "البحيرة",
+        damietta: "دمياط",
+        domyat: "دمياط",
+        "port said": "بورسعيد",
+        portsaid: "بورسعيد",
+        ismailia: "الإسماعيلية",
+        suez: "السويس",
+        fayoum: "الفيوم",
+        faiyum: "الفيوم",
+        "beni suef": "بني سويف",
+        benisuef: "بني سويف",
+        minya: "المنيا",
+        menya: "المنيا",
+        asyut: "أسيوط",
+        assiut: "أسيوط",
+        assuit: "أسيوط",
+        sohag: "سوهاج",
+        qena: "قنا",
+        luxor: "الأقصر",
+        aswan: "أسوان",
+        "red sea": "البحر الأحمر",
+        "north sinai": "شمال سيناء",
+        "south sinai": "جنوب سيناء",
+        matrouh: "مطروح",
+        matruh: "مطروح",
+        "new valley": "الوادي الجديد",
+      };
+
+      const cleanedCandidates = candidates
+        .map((c) => String(c || "").trim())
+        .filter(Boolean);
+
+      for (const cand of cleanedCandidates) {
+        const n = norm(cand);
+        const mappedAr = aliasToArabic[n];
+        const targetNorm = mappedAr ? norm(mappedAr) : n;
+
+        const exactOpt = shippingOptions.find((opt) => norm(opt.label) === targetNorm);
+        if (exactOpt) return exactOpt.label;
+
+        const partialOpt = shippingOptions.find((opt) => {
+          const optNorm = norm(opt.label);
+          return optNorm.includes(targetNorm) || targetNorm.includes(optNorm);
+        });
+        if (partialOpt) return partialOpt.label;
+
+        if (mappedAr) return mappedAr;
+      }
+
+      return cleanedCandidates[0] || "";
+    },
+    [shippingOptions]
+  );
+
+  const bostaIsConnected = useMemo(() => isBostaConnected(settings), [settings]);
+
   const availableBostaLocations = useMemo(() => {
     if (settings?.bostaConfig?.businessLocations && Array.isArray(settings.bostaConfig.businessLocations) && settings.bostaConfig.businessLocations.length > 0) {
       return settings.bostaConfig.businessLocations;
     }
-    return DEFAULT_BOSTA_BUSINESS_LOCATIONS;
-  }, [settings?.bostaConfig?.businessLocations]);
+    return bostaIsConnected ? DEFAULT_BOSTA_BUSINESS_LOCATIONS : [];
+  }, [settings?.bostaConfig?.businessLocations, bostaIsConnected]);
 
   const availableBostaBrands = useMemo(() => {
+    if (!bostaIsConnected) return [];
     const raw = settings?.bostaConfig?.bostaBrands;
     return Array.isArray(raw) ? raw.filter((b: any) => b && !b.isArchived) : [];
-  }, [settings?.bostaConfig?.bostaBrands]);
+  }, [settings?.bostaConfig?.bostaBrands, bostaIsConnected]);
 
-  // List of all store brands available for selection
-  const storeBrandOptions = useMemo(() => {
-    const brandsSet = new Set<string>();
+  const unifiedBrands = useMemo<UnifiedBrandOption[]>(() => {
+    const extras: string[] = [];
+    if (storeId && allStoresData?.[storeId]?.name) extras.push(allStoresData[storeId].name);
+    if (orderData?.merchantBrandName) extras.push(orderData.merchantBrandName);
+    if (orderData?.subSenderName) extras.push(orderData.subSenderName);
+    if (orderData?.merchantName) extras.push(orderData.merchantName);
+    return getUnifiedBrands(settings, extras);
+  }, [
+    settings,
+    storeId,
+    allStoresData,
+    orderData?.merchantBrandName,
+    orderData?.subSenderName,
+    orderData?.merchantName,
+  ]);
 
-    // Official synced Bosta Brands (مدير المتاجر)
-    availableBostaBrands.forEach((b: any) => {
-      if (b?.brandName) brandsSet.add(String(b.brandName).trim());
-    });
-
-    // Standard store brands from workspace
-    ["عبده ميديا برايم", "إبداع اكس باور", "العربي للعدد اليدوية", "اكس باور", "دكتور الصنعة للعدد", "دكتور الصنعة"].forEach(b => brandsSet.add(b));
-
-    if (settings?.storeName) brandsSet.add(settings.storeName);
-
-    if (allStoresData && typeof allStoresData === 'object') {
-      Object.values(allStoresData).forEach((st: any) => {
-        if (st?.name) brandsSet.add(st.name);
-        if (st?.settings?.storeName) brandsSet.add(st.settings.storeName);
-      });
+  const activeUnifiedBrand = useMemo<UnifiedBrandOption | undefined>(() => {
+    if (orderData.brandId) {
+      const byId = unifiedBrands.find((b) => b.id === orderData.brandId);
+      if (byId) return byId;
     }
-
-    (settings?.suppliers || []).forEach((s: any) => {
-      if (s?.name) brandsSet.add(s.name);
-    });
-    (settings?.partners || []).forEach((p: any) => {
-      if (p?.name) brandsSet.add(p.name);
-    });
-
-    availableBostaLocations.forEach((loc: any) => {
-      if (loc.locationName) brandsSet.add(loc.locationName);
-    });
-
-    if (orderData?.merchantBrandName) brandsSet.add(orderData.merchantBrandName);
-    if (orderData?.subSenderName) brandsSet.add(orderData.subSenderName);
-    if (orderData?.merchantName) brandsSet.add(orderData.merchantName);
-
-    return Array.from(brandsSet).filter(Boolean);
-  }, [settings, allStoresData, orderData?.merchantBrandName, orderData?.subSenderName, orderData?.merchantName, availableBostaLocations, availableBostaBrands]);
+    const targetName = orderData.merchantBrandName || orderData.subSenderName || "";
+    if (targetName) {
+      const targetNorm = normalizeEntityName(targetName);
+      const byName = unifiedBrands.find((b) => normalizeEntityName(b.name) === targetNorm);
+      if (byName) return byName;
+    }
+    return undefined;
+  }, [unifiedBrands, orderData.brandId, orderData.merchantBrandName, orderData.subSenderName]);
 
   const defaultOrderBrandName = useMemo(() => {
+    const internalDefault = unifiedBrands.find((b) => b.isDefault);
+    if (internalDefault) return internalDefault.name;
     const activeStoreName =
       settings?.storeName ||
       (storeId && allStoresData?.[storeId]?.name) ||
       (storeId && allStoresData?.[storeId]?.settings?.storeName) ||
       "";
-    return resolveConfiguredDefaultBrandName(
-      settings?.bostaConfig,
-      availableBostaBrands,
-      activeStoreName
+    return (
+      resolveConfiguredDefaultBrandName(
+        bostaIsConnected ? settings?.bostaConfig : undefined,
+        availableBostaBrands,
+        activeStoreName
+      ) ||
+      unifiedBrands[0]?.name ||
+      ""
     );
-  }, [settings?.bostaConfig, settings?.storeName, availableBostaBrands, storeId, allStoresData]);
+  }, [unifiedBrands, settings?.bostaConfig, settings?.storeName, bostaIsConnected, availableBostaBrands, storeId, allStoresData]);
+
+  // Unified Brand Selection Handler: sets Brand + auto-resolves default internal Warehouse + syncs Pickup=Return carrier mapping
+  const applyBrandSelection = useCallback(
+    (brandNameOrEmpty: string, preserveManualWarehouse = false) => {
+      const cleanVal = String(brandNameOrEmpty || "").trim();
+      if (!cleanVal) {
+        setOrderData((prev: any) => ({
+          ...prev,
+          brandId: undefined,
+          merchantBrandName: "",
+          subSenderName: "",
+          bostaBrandId: undefined,
+        }));
+        return;
+      }
+
+      const normVal = normalizeEntityName(cleanVal);
+      const matchedUnified = unifiedBrands.find((b) => normalizeEntityName(b.name) === normVal);
+      const matchedBostaBrand = bostaIsConnected
+        ? resolveBostaBrandMatch(cleanVal, availableBostaBrands, matchedUnified?.bostaBrandId)
+        : undefined;
+
+      const brandDefaultWarehouse = resolveWarehouseForBrand(matchedUnified, settings);
+      const nextWarehouse = preserveManualWarehouse
+        ? (getArray(settings.warehouses).find((w: any) => w.id === orderData.warehouseId) || brandDefaultWarehouse)
+        : brandDefaultWarehouse;
+
+      const warehouseBostaLoc = bostaIsConnected
+        ? getWarehouseBostaLocation(nextWarehouse, settings)
+        : null;
+
+      // Single Pickup=Return location (Warehouse carrier mapping takes priority over brand fallback)
+      const unifiedPickupAndReturnLocId = bostaIsConnected
+        ? warehouseBostaLoc?.locationId ||
+          matchedBostaBrand?.returnLocationId ||
+          matchedUnified?.bostaReturnLocationId ||
+          resolveBostaLocationIdForBrand(cleanVal, availableBostaLocations) ||
+          undefined
+        : undefined;
+
+      if (!preserveManualWarehouse) {
+        setIsWarehouseOverridden(false);
+      }
+
+      setOrderData((prev: any) => ({
+        ...prev,
+        brandId: matchedUnified?.id,
+        merchantBrandName: cleanVal,
+        subSenderName: matchedUnified?.displayName || cleanVal,
+        bostaBrandId: matchedBostaBrand?._id || matchedUnified?.bostaBrandId || undefined,
+        ...(nextWarehouse ? { warehouseId: nextWarehouse.id } : {}),
+        ...(unifiedPickupAndReturnLocId
+          ? {
+              bostaBusinessLocationId: unifiedPickupAndReturnLocId,
+              bostaReturnLocationId: unifiedPickupAndReturnLocId,
+            }
+          : {}),
+      }));
+    },
+    [
+      unifiedBrands,
+      bostaIsConnected,
+      availableBostaBrands,
+      availableBostaLocations,
+      settings,
+      orderData.warehouseId,
+      setOrderData,
+    ]
+  );
+
+  // Unified Warehouse Selection Handler: updates inventory warehouse + syncs Pickup=Return Bosta location (without changing Brand!)
+  const applyWarehouseSelection = useCallback(
+    (warehouseId: string, markOverridden = true) => {
+      const warehouses = getArray(settings.warehouses);
+      const chosenWh = warehouses.find((w: any) => w.id === warehouseId);
+      const whBostaLoc = bostaIsConnected ? getWarehouseBostaLocation(chosenWh, settings) : null;
+
+      setIsWarehouseOverridden(markOverridden);
+      setOrderData((prev: any) => ({
+        ...prev,
+        warehouseId: warehouseId || undefined,
+        ...(bostaIsConnected
+          ? {
+              bostaBusinessLocationId: whBostaLoc?.locationId || undefined,
+              bostaReturnLocationId: whBostaLoc?.locationId || undefined,
+            }
+          : {}),
+      }));
+    },
+    [settings, bostaIsConnected, setOrderData]
+  );
+
+  // Quick 1-click inline Bosta -> Internal Warehouses/Brands sync when user hasn't synced yet
+  const handleQuickSyncBostaToInternal = useCallback(() => {
+    if (!setSettings) return;
+    const merged = buildBostaSyncMerge(settings);
+    setSettings((prev) => ({
+      ...prev,
+      warehouses: merged.warehouses,
+      brands: merged.brands,
+    }));
+
+    // Re-resolve active brand against newly synced warehouses
+    const activeBrandName = orderData.merchantBrandName || defaultOrderBrandName;
+    if (activeBrandName) {
+      const nextSettings: Settings = {
+        ...settings,
+        warehouses: merged.warehouses,
+        brands: merged.brands,
+      };
+      const nextBrands = getUnifiedBrands(nextSettings, [activeBrandName]);
+      const matched = nextBrands.find(
+        (b) => normalizeEntityName(b.name) === normalizeEntityName(activeBrandName)
+      );
+      const matchedWh = resolveWarehouseForBrand(matched, nextSettings);
+      const whBosta = getWarehouseBostaLocation(matchedWh, nextSettings);
+      if (matchedWh) {
+        setIsWarehouseOverridden(false);
+        setOrderData((prev: any) => ({
+          ...prev,
+          brandId: matched?.id || prev.brandId,
+          warehouseId: matchedWh.id,
+          ...(whBosta?.locationId
+            ? {
+                bostaBusinessLocationId: whBosta.locationId,
+                bostaReturnLocationId: whBosta.locationId,
+              }
+            : {}),
+        }));
+      }
+    }
+
+    inAppToast("تم توحيد وربط مخازن وبراندات بوسطة مع المستودعات الداخلية بنجاح", "success");
+  }, [setSettings, settings, orderData.merchantBrandName, defaultOrderBrandName, setOrderData]);
 
   const hasAutoAppliedDefaultBrandRef = useRef(false);
   useEffect(() => {
@@ -935,29 +1511,17 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       hasAutoAppliedDefaultBrandRef.current = true;
       return;
     }
-    const matchedBrand = resolveBostaBrandMatch(
-      defaultOrderBrandName,
-      availableBostaBrands,
-      settings?.bostaConfig?.defaultBrandId
-    );
-    const matchedLocId =
-      matchedBrand?.returnLocationId ||
-      resolveBostaLocationIdForBrand(defaultOrderBrandName, availableBostaLocations);
     hasAutoAppliedDefaultBrandRef.current = true;
-    setOrderData((prev: any) => {
-      if (prev.merchantBrandName || prev.subSenderName || prev.merchantId) return prev;
-      return {
-        ...prev,
-        merchantBrandName: defaultOrderBrandName,
-        subSenderName: defaultOrderBrandName,
-        ...(matchedBrand?._id ? { bostaBrandId: matchedBrand._id } : {}),
-        ...(matchedLocId ? {
-          bostaBusinessLocationId: prev.bostaBusinessLocationId || matchedLocId,
-          bostaReturnLocationId: prev.bostaReturnLocationId || matchedLocId
-        } : {})
-      };
-    });
-  }, [isEditing, defaultOrderBrandName, availableBostaBrands, availableBostaLocations, settings?.bostaConfig?.defaultBrandId, orderData.merchantBrandName, orderData.subSenderName, orderData.bostaBrandId, orderData.merchantId, setOrderData]);
+    applyBrandSelection(defaultOrderBrandName, false);
+  }, [
+    isEditing,
+    defaultOrderBrandName,
+    orderData.merchantBrandName,
+    orderData.subSenderName,
+    orderData.bostaBrandId,
+    orderData.merchantId,
+    applyBrandSelection,
+  ]);
 
   const handleFieldChange = (field: keyof NewOrderState | string, value: any) => {
     setOrderData((prev: any) => ({ ...prev, [field]: value }));
@@ -1475,7 +2039,6 @@ export const OrderForm: React.FC<OrderFormProps> = ({
   }, [orderData.shippingCompany, settings.companySpecificFees]);
 
   // --- Smart Geographical Routing & Inventory Allocator Hook ---
-  const [isWarehouseOverridden, setIsWarehouseOverridden] = useState(false);
   const isFirstLoad = useRef(true);
 
   const smartWarehouseResult = useMemo(() => {
@@ -1569,12 +2132,51 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       return;
     }
 
-    if (smartWarehouseResult && !isWarehouseOverridden) {
-      if (orderData.warehouseId !== smartWarehouseResult.warehouse.id) {
-        handleFieldChange("warehouseId", smartWarehouseResult.warehouse.id);
-      }
+    // Do NOT override a warehouse explicitly chosen by the user or linked to the active Brand
+    if (isWarehouseOverridden) return;
+    const brandDefaultWh = activeUnifiedBrand
+      ? resolveWarehouseForBrand(activeUnifiedBrand, settings)
+      : undefined;
+    if (brandDefaultWh && orderData.warehouseId === brandDefaultWh.id) return;
+
+    if (!orderData.warehouseId && smartWarehouseResult?.warehouse?.id) {
+      handleFieldChange("warehouseId", smartWarehouseResult.warehouse.id);
     }
-  }, [smartWarehouseResult, isWarehouseOverridden, isEditing, orderData.warehouseId]);
+  }, [smartWarehouseResult, isWarehouseOverridden, isEditing, orderData.warehouseId, activeUnifiedBrand, settings]);
+
+  // Smart alternative warehouse suggestion when cart items are out of stock in the selected warehouse
+  const alternativeStockWarehouse = useMemo(() => {
+    const warehouses = getArray(settings.warehouses);
+    const items = getArray(orderData.items);
+    const currentWhId = orderData.warehouseId;
+    if (warehouses.length < 2 || items.length === 0 || !currentWhId) return null;
+
+    const productsList = getArray(settings.products);
+    const getQtyInWh = (item: any, whId: string) => {
+      const prod = productsList.find((p: any) => p.id === item.productId);
+      if (!prod) return null;
+      if (item.variantId) {
+        const variant = prod.variants?.find((v: any) => v.id === item.variantId);
+        return variant?.warehouseStock?.[whId] ?? 0;
+      }
+      return prod.warehouseStock?.[whId] ?? 0;
+    };
+
+    const missingInCurrent = items.some((it: any) => {
+      const avail = getQtyInWh(it, currentWhId);
+      return avail !== null && avail < (it.quantity || 1);
+    });
+    if (!missingInCurrent) return null;
+
+    const candidate = warehouses.find((w: any) => {
+      if (w.id === currentWhId) return false;
+      return items.every((it: any) => {
+        const avail = getQtyInWh(it, w.id);
+        return avail === null || avail >= (it.quantity || 1);
+      });
+    });
+    return candidate || null;
+  }, [settings.warehouses, settings.products, orderData.items, orderData.warehouseId]);
 
   const inspectionFee = useMemo(() => {
     if (orderData.includeInspectionFee === false || orderData.allowOpenShipment === false) return 0;
@@ -1901,6 +2503,22 @@ export const OrderForm: React.FC<OrderFormProps> = ({
       return;
     }
 
+    // Hard Safety Lock: Prevent accidentally saving/shipping an order to a Bosta out-of-coverage area
+    if (isBostaStrictlyBlocked && !allowBostaOutOfCoverageOverride) {
+      const blockedName =
+        bostaCoverageMatches[0]?.item.fullName ||
+        liveBostaUnavailableMatches[0]?.district ||
+        aiCoverageResult?.matchedRestrictedArea ||
+        aiCoverageResult?.detectedVillage ||
+        orderData.city ||
+        "العنوان المدخل";
+      setValidationError(
+        `تم إيقاف حفظ الأوردر لحمايتك: العنوان (${blockedName}) محظور / خارج تغطية شركة بوسطة. غيّر شركة الشحن، أو فعّل خيار «تخطي الحماية على مسؤوليتي» أسفل العنوان للمتابعة.`
+      );
+      window.scrollTo({ top: 0, behavior: "smooth" });
+      return;
+    }
+
     onSubmit(e);
   };
 
@@ -2206,9 +2824,18 @@ export const OrderForm: React.FC<OrderFormProps> = ({
               value={orderData.governorate || orderData.shippingArea || ""}
               onChange={(e) => {
                 const val = e.target.value;
-                handleFieldChange("governorate", val);
-                handleFieldChange("shippingArea", val);
-                handleFieldChange("city", "");
+                setSelectedBostaDropOffUnavailable(false);
+                setOrderData((prev: any) => ({
+                  ...prev,
+                  governorate: val,
+                  shippingArea: val,
+                  city: "",
+                  bostaDistrictId: "",
+                  bostaDistrictName: "",
+                  bostaZoneId: "",
+                  bostaCityId: "",
+                }));
+                if (validationError) setValidationError(null);
               }}
               className="w-full p-3.5 bg-slate-50/80 dark:bg-slate-800/80 border-2 border-slate-200 dark:border-slate-700/80 rounded-2xl text-sm font-bold text-slate-900 dark:text-white focus:bg-white dark:focus:bg-slate-900 focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all cursor-pointer"
             >
@@ -2233,14 +2860,33 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                 (opt) => opt.label === (orderData.governorate || orderData.shippingArea)
               );
               const citiesList = selectedGov && Array.isArray(selectedGov.cities) ? selectedGov.cities : [];
+              const currentCityVal = String(orderData.city || "").trim();
+              const hasCurrentCityInList = currentCityVal
+                ? citiesList.some((c: any) => c.name === currentCityVal)
+                : true;
               if (citiesList.length > 0) {
                 return (
                   <select
-                    value={orderData.city || ""}
-                    onChange={(e) => handleFieldChange("city", e.target.value)}
+                    value={currentCityVal}
+                    onChange={(e) => {
+                      const val = e.target.value;
+                      setSelectedBostaDropOffUnavailable(false);
+                      setOrderData((prev: any) => ({
+                        ...prev,
+                        city: val,
+                        bostaDistrictId: "",
+                        bostaDistrictName: "",
+                      }));
+                      if (validationError) setValidationError(null);
+                    }}
                     className="w-full p-3.5 bg-slate-50/80 dark:bg-slate-800/80 border-2 border-slate-200 dark:border-slate-700/80 rounded-2xl text-sm font-bold text-slate-900 dark:text-white focus:bg-white dark:focus:bg-slate-900 focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all cursor-pointer"
                   >
                     <option value="">-- اختر المدينة / المنطقة --</option>
+                    {currentCityVal && !hasCurrentCityInList && (
+                      <option value={currentCityVal}>
+                        {currentCityVal} {orderData.bostaDistrictId ? "(معتمد بوسطة ✓)" : ""}
+                      </option>
+                    )}
                     {citiesList.map((city: any, cIdx: number) => (
                       <option key={city.id || cIdx} value={city.name}>
                         {city.name} {!city.useParentFees && city.deliveryPrice ? `(${city.deliveryPrice} ج.م)` : ""}
@@ -2254,12 +2900,68 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                   type="text"
                   placeholder="اسم المدينة، الحي، أو المركز..."
                   value={orderData.city || ""}
-                  onChange={(e) => handleFieldChange("city", e.target.value)}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setSelectedBostaDropOffUnavailable(false);
+                    setOrderData((prev: any) => ({
+                      ...prev,
+                      city: val,
+                      bostaDistrictId: "",
+                      bostaDistrictName: "",
+                    }));
+                    if (validationError) setValidationError(null);
+                  }}
                   className="w-full p-3.5 bg-slate-50/80 dark:bg-slate-800/80 border-2 border-slate-200 dark:border-slate-700/80 rounded-2xl text-sm font-bold text-slate-900 dark:text-white focus:bg-white dark:focus:bg-slate-900 focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all"
                 />
               );
             })()}
           </div>
+
+          {isSelectedCarrierBosta && (
+            <BostaAddressValidator
+              inlineMode
+              bostaConfig={settings?.bostaConfig}
+              selectedCity={orderData.governorate || orderData.shippingArea}
+              selectedDistrictId={orderData.bostaDistrictId}
+              selectedGovernorate={orderData.governorate || orderData.shippingArea}
+              selectedDistrictLabel={orderData.city || (orderData as any).bostaDistrictName}
+              customerAddress={orderData.customerAddress}
+              onSelectAddress={(data) => {
+                setSelectedBostaDropOffUnavailable(data.dropOffAvailability === false);
+                if (data.isAutoMatch) {
+                  // Background auto-match only attaches verified Bosta IDs without overwriting user's chosen labels
+                  setOrderData((prev: any) => ({
+                    ...prev,
+                    ...(data.districtId ? { bostaDistrictId: data.districtId } : {}),
+                    ...(data.districtName ? { bostaDistrictName: data.districtName } : {}),
+                    ...(data.zoneId ? { bostaZoneId: data.zoneId } : {}),
+                    ...(data.cityId ? { bostaCityId: data.cityId } : {}),
+                  }));
+                  return;
+                }
+                const canonicalGov = resolveCanonicalGovernorateLabel([
+                  data.cityNameAr,
+                  data.cityName,
+                  data.zoneNameAr,
+                  data.zoneName,
+                ]);
+                const resolvedDistrictLabel =
+                  data.districtNameAr || data.districtName || data.zoneNameAr || "";
+                setOrderData((prev: any) => ({
+                  ...prev,
+                  ...(data.districtId ? { bostaDistrictId: data.districtId } : {}),
+                  ...(data.districtName ? { bostaDistrictName: data.districtName } : {}),
+                  ...(data.zoneId ? { bostaZoneId: data.zoneId } : {}),
+                  ...(data.cityId ? { bostaCityId: data.cityId } : {}),
+                  ...(canonicalGov
+                    ? { governorate: canonicalGov, shippingArea: canonicalGov }
+                    : {}),
+                  ...(resolvedDistrictLabel ? { city: resolvedDistrictLabel } : {}),
+                }));
+                if (validationError) setValidationError(null);
+              }}
+            />
+          )}
 
           <div className="space-y-2 sm:col-span-2 md:col-span-3">
             <label className="text-xs font-black text-slate-800 dark:text-slate-200 flex items-center gap-2">
@@ -2275,6 +2977,66 @@ export const OrderForm: React.FC<OrderFormProps> = ({
               onChange={(e) => handleFieldChange("customerAddress", e.target.value)}
               className="w-full p-3.5 bg-slate-50/80 dark:bg-slate-800/80 border-2 border-slate-200 dark:border-slate-700/80 rounded-2xl text-sm font-bold text-slate-900 dark:text-white focus:bg-white dark:focus:bg-slate-900 focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all"
             />
+
+            {/* Instant Smart Area Suggestions derived directly from Detailed Address */}
+            {addressSuggestedBostaAreas.length > 0 && (
+              <div className="pt-1.5 flex flex-wrap items-center gap-2">
+                <span className="inline-flex items-center gap-1 text-[11px] font-black text-teal-700 dark:text-teal-300 whitespace-nowrap">
+                  <Sparkles size={12} />
+                  <span>اقتراح المنطقة من العنوان:</span>
+                </span>
+                {addressSuggestedBostaAreas.map((sug) => {
+                  const isApplied = Boolean(orderData.bostaDistrictId && orderData.bostaDistrictId === sug.id);
+                  return (
+                    <button
+                      key={`addr_sug_${sug.id}`}
+                      type="button"
+                      onClick={() => {
+                        setSelectedBostaDropOffUnavailable(sug.dropOffAvailability === false);
+                        const canonicalGov = resolveCanonicalGovernorateLabel([
+                          sug.cityNameAr,
+                          sug.cityNameEn,
+                          sug.zoneNameAr,
+                          sug.zoneNameEn,
+                        ]);
+                        setOrderData((prev: any) => ({
+                          ...prev,
+                          ...(sug.id ? { bostaDistrictId: sug.id } : {}),
+                          ...(sug.districtNameEn ? { bostaDistrictName: sug.districtNameEn } : {}),
+                          ...(sug.zoneId ? { bostaZoneId: sug.zoneId } : {}),
+                          ...(sug.cityId ? { bostaCityId: sug.cityId } : {}),
+                          ...(canonicalGov
+                            ? { governorate: canonicalGov, shippingArea: canonicalGov }
+                            : {}),
+                          city: sug.rowLabel,
+                        }));
+                        if (validationError) setValidationError(null);
+                      }}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full text-xs font-bold border transition-all cursor-pointer whitespace-nowrap ${
+                        isApplied
+                          ? sug.isOutOfCoverage
+                            ? "bg-rose-600 text-white border-rose-600 shadow-xs"
+                            : "bg-teal-600 text-white border-teal-600 shadow-xs"
+                          : sug.isOutOfCoverage
+                            ? "bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 border-rose-300 dark:border-rose-700 border-dashed hover:bg-rose-100"
+                            : "bg-teal-50/70 dark:bg-teal-950/30 text-teal-800 dark:text-teal-200 border-teal-300 dark:border-teal-700 border-dashed hover:bg-teal-100 dark:hover:bg-teal-950/60"
+                      }`}
+                    >
+                      {isApplied ? <Check size={12} /> : <Plus size={12} />}
+                      <span>
+                        {sug.rowLabel}، {sug.cityNameAr}
+                      </span>
+                      {sug.isOutOfCoverage && (
+                        <span className="text-[10px] font-black opacity-90">
+                          (خارج التغطية)
+                        </span>
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
             {/* Live Address Quality Indicator for Carriers */}
             {orderData.customerAddress && orderData.customerAddress.trim().length > 0 && (
               <div className="pt-1.5 space-y-1">
@@ -2345,39 +3107,61 @@ export const OrderForm: React.FC<OrderFormProps> = ({
               </div>
             </div>
 
-            <div className="mt-3">
-              {isBostaCarrier(orderData.shippingCompany || "") && (
-              <BostaAddressValidator
-                selectedCity={orderData.governorate || orderData.shippingArea}
-                selectedDistrictId={orderData.bostaDistrictId}
-                onSelectAddress={(data) => {
-                  if (data.districtId) handleFieldChange("bostaDistrictId", data.districtId);
-                  if (data.districtName) handleFieldChange("bostaDistrictName", data.districtName);
-                  if (data.zoneId) handleFieldChange("bostaZoneId", data.zoneId);
-                  if (data.cityId) handleFieldChange("bostaCityId", data.cityId);
-                  if (data.districtNameAr) handleFieldChange("city", data.districtNameAr);
-                  if (data.cityNameAr) {
-                    handleFieldChange("governorate", data.cityNameAr);
-                  }
-                  if (data.zoneNameAr || data.districtNameAr) {
-                    handleFieldChange("shippingArea", data.zoneNameAr || data.districtNameAr);
-                  }
-                  if (data.formattedAddress && data.formattedAddress.trim()) {
-                    const cleanPrev = (orderData.customerAddress || "").replace(/,\s*-\s*undefined\s*-?/gi, "").replace(/\bundefined\b/gi, "").trim();
-                    if (!cleanPrev.includes(data.formattedAddress)) {
-                      handleFieldChange("customerAddress", cleanPrev ? `${cleanPrev} - ${data.formattedAddress}` : data.formattedAddress);
-                    }
-                  }
-                }}
-              />
+            {/* Deep Geographic AI Coverage Status Bar */}
+            {(isSelectedCarrierBosta || isCarrierNotSelectedYet) &&
+              String(orderData.customerAddress || "").trim().length >= 6 && (
+                <div className="mt-3 flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-2xl bg-slate-50 dark:bg-slate-800/70 border border-slate-200/80 dark:border-slate-700/80 text-[11px]">
+                  <div className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-200">
+                    {aiCoverageStatus === 'checking' ? (
+                      <>
+                        <Loader2 size={13} className="animate-spin text-indigo-600 dark:text-indigo-400 shrink-0" />
+                        <span>جاري الفحص الجغرافي العميق للقرية والمركز ضد مناطق بوسطة المحظورة...</span>
+                      </>
+                    ) : aiCoverageResult?.riskLevel === 'safe' ? (
+                      <>
+                        <CheckCircle2 size={14} className="text-emerald-600 dark:text-emerald-400 shrink-0" />
+                        <span className="text-emerald-700 dark:text-emerald-300 font-black">
+                          الفحص الجغرافي العميق: العنوان ضمن نطاق التغطية
+                          {aiCoverageResult.detectedCenter ? ` (${aiCoverageResult.detectedGovernorate || ''} · ${aiCoverageResult.detectedCenter})` : ''}
+                        </span>
+                      </>
+                    ) : aiCoverageResult?.riskLevel === 'caution' ? (
+                      <>
+                        <AlertTriangle size={14} className="text-amber-600 dark:text-amber-400 shrink-0" />
+                        <span className="text-amber-800 dark:text-amber-300 font-black">
+                          فحص جغرافي ذكي: تم رصد قرية/نجع ({aiCoverageResult.detectedVillage || aiCoverageResult.detectedCenter}) — قد تكون خارج التغطية الفعلية
+                        </span>
+                      </>
+                    ) : aiCoverageResult?.riskLevel === 'blocked' ? (
+                      <>
+                        <ShieldAlert size={14} className="text-rose-600 dark:text-rose-400 shrink-0" />
+                        <span className="text-rose-700 dark:text-rose-300 font-black">
+                          فحص جغرافي عميق: المنطقة محظورة / تتبع نطاق خارج تغطية بوسطة
+                        </span>
+                      </>
+                    ) : (
+                      <span className="text-slate-500 dark:text-slate-400">
+                        الفحص الجغرافي العميق للقرى والنجوع جاهز
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => runDeepAiCoverageCheck(true)}
+                    disabled={aiCoverageStatus === 'checking'}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10px] font-black text-indigo-700 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition cursor-pointer disabled:opacity-50"
+                  >
+                    <Sparkles size={11} />
+                    <span>فحص جغرافي عميق</span>
+                  </button>
+                </div>
               )}
-            </div>
 
             {shouldShowBostaCoverageWarning && (
               <div
                 className={`mt-4 p-4 rounded-2xl border-2 space-y-3 transition-all ${
-                  isSelectedCarrierBosta
-                    ? "bg-rose-50/95 dark:bg-rose-950/35 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200"
+                  isBostaStrictlyBlocked
+                    ? "bg-rose-50/95 dark:bg-rose-950/35 border-rose-400 dark:border-rose-700 text-rose-900 dark:text-rose-200"
                     : "bg-amber-50/90 dark:bg-amber-950/30 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200"
                 }`}
               >
@@ -2385,7 +3169,7 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                   <div className="flex items-start gap-2.5">
                     <div
                       className={`p-2 rounded-xl shrink-0 ${
-                        isSelectedCarrierBosta
+                        isBostaStrictlyBlocked
                           ? "bg-rose-100 dark:bg-rose-900/60 text-rose-600 dark:text-rose-300"
                           : "bg-amber-100 dark:bg-amber-900/60 text-amber-600 dark:text-amber-300"
                       }`}
@@ -2394,20 +3178,79 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                     </div>
                     <div className="space-y-1">
                       <h4 className="text-xs sm:text-sm font-black">
-                        {isSelectedCarrierBosta
-                          ? "⚠️ هذه المنطقة خارج تغطية شركة بوسطة حالياً"
-                          : "ملاحظة خاصة بشركة بوسطة فقط: المنطقة خارج تغطية بوسطة"}
+                        {isBostaStrictlyBlocked
+                          ? "⛔ تم تفعيل قفل الحماية: المنطقة محظورة / خارج تغطية بوسطة"
+                          : aiCoverageResult?.riskLevel === 'caution'
+                            ? "⚠️ تنبيه جغرافي ذكي: قرية / نجع قد يكون خارج تغطية بوسطة"
+                            : "ملاحظة خاصة بشركة بوسطة فقط: المنطقة خارج تغطية بوسطة"}
                       </h4>
                       <p className="text-[11px] font-bold opacity-90 leading-relaxed">
-                        {isSelectedCarrierBosta
-                          ? "التوصيل عبر بوسطة غير متاح لهذه المنطقة في السجل الحالي — يُفضل اختيار شركة شحن أخرى تغطي المنطقة أو مراجعة العميل."
-                          : "هذا التنبيه يخص شركة بوسطة فقط ولا يؤثر على شركات الشحن الأخرى في حالة اختيار شركة بديلة."}
+                        {aiCoverageResult?.reasonAr &&
+                        (aiCoverageResult.riskLevel === 'blocked' || aiCoverageResult.riskLevel === 'caution')
+                          ? `${aiCoverageResult.reasonAr}${aiCoverageResult.recommendedActionAr ? ` — ${aiCoverageResult.recommendedActionAr}` : ''}`
+                          : isSelectedCarrierBosta
+                            ? "التوصيل عبر بوسطة غير متاح لهذه المنطقة في السجل الحالي — يُفضل اختيار شركة شحن أخرى تغطي المنطقة أو مراجعة العميل."
+                            : "هذا التنبيه يخص شركة بوسطة فقط ولا يؤثر على شركات الشحن الأخرى في حالة اختيار شركة بديلة."}
                       </p>
                     </div>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap gap-2">
+                  {selectedBostaDropOffUnavailable && isSelectedCarrierBosta && (
+                    <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-rose-600 text-white text-[11px] font-black">
+                      <span>تأكيد مباشر من API بوسطة: الحي المختار غير متاح للتوصيل حالياً</span>
+                    </div>
+                  )}
+                  {aiCoverageResult &&
+                    (aiCoverageResult.riskLevel === 'blocked' || aiCoverageResult.riskLevel === 'caution') && (
+                      <div className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-white/95 dark:bg-slate-900/85 border border-slate-200/80 dark:border-slate-700 text-[11px]">
+                        <span className="font-black text-slate-800 dark:text-white">
+                          التحليل الجغرافي: {[aiCoverageResult.detectedGovernorate, aiCoverageResult.detectedCenter, aiCoverageResult.detectedVillage].filter(Boolean).join(' · ')}
+                        </span>
+                        {aiCoverageResult.matchedRestrictedArea && (
+                          <span className="px-2 py-0.5 rounded-md bg-rose-100 dark:bg-rose-900/50 text-rose-700 dark:text-rose-300 font-black">
+                            تتبع: {aiCoverageResult.matchedRestrictedArea}
+                          </span>
+                        )}
+                        {setSettings && (aiCoverageResult.detectedVillage || aiCoverageResult.detectedCenter) && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              handleAddVillageToCustomBlacklist(
+                                aiCoverageResult.detectedGovernorate || "",
+                                aiCoverageResult.detectedCenter || "",
+                                aiCoverageResult.detectedVillage || ""
+                              )
+                            }
+                            className="px-2.5 py-0.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-black transition cursor-pointer"
+                          >
+                            + إضافة لقائمة المحظور دائماً
+                          </button>
+                        )}
+                      </div>
+                    )}
+                  {liveBostaUnavailableMatches
+                    .filter(
+                      (lm) =>
+                        !bostaCoverageMatches.some(
+                          (m) =>
+                            m.item.fullName.includes(lm.district) ||
+                            m.item.area.includes(lm.district)
+                        )
+                    )
+                    .slice(0, 3)
+                    .map((lm) => (
+                      <div
+                        key={lm.districtId}
+                        className="flex flex-wrap items-center gap-2 px-3 py-1.5 rounded-xl bg-rose-600 text-white text-[11px] font-black"
+                      >
+                        <span>
+                          API بوسطة: {lm.governorate} · {lm.zone ? `${lm.zone} - ` : ""}
+                          {lm.district} (غير متاح للتوصيل)
+                        </span>
+                      </div>
+                    ))}
                   {bostaCoverageMatches.slice(0, 3).map((match) => (
                     <div
                       key={match.item.id}
@@ -2429,6 +3272,28 @@ export const OrderForm: React.FC<OrderFormProps> = ({
                     </div>
                   ))}
                 </div>
+
+                {isBostaStrictlyBlocked && (
+                  <label className="flex items-center gap-2.5 p-3 rounded-xl bg-white/95 dark:bg-slate-900/90 border-2 border-rose-300 dark:border-rose-700 cursor-pointer select-none">
+                    <input
+                      type="checkbox"
+                      checked={allowBostaOutOfCoverageOverride}
+                      onChange={(e) => {
+                        const checked = e.target.checked;
+                        setAllowBostaOutOfCoverageOverride(checked);
+                        setOrderData((prev: any) => ({
+                          ...prev,
+                          allowBostaOutOfCoverageOverride: checked,
+                        }));
+                        if (checked && validationError) setValidationError(null);
+                      }}
+                      className="w-4 h-4 accent-rose-600 rounded cursor-pointer"
+                    />
+                    <span className="text-xs font-black text-rose-800 dark:text-rose-200">
+                      أفهم أن العنوان محظور / خارج تغطية بوسطة وأريد فك القفل والشحن على مسؤوليتي
+                    </span>
+                  </label>
+                )}
 
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-current/15 text-[11px]">
                   <span className="font-bold opacity-85">
@@ -2463,124 +3328,236 @@ export const OrderForm: React.FC<OrderFormProps> = ({
           </div>
         </div>
 
-        {/* Merchant Store Brand & Branch */}
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-          <div className="bg-gradient-to-br from-emerald-50/70 via-teal-50/40 to-slate-50 dark:from-slate-800/80 dark:via-emerald-950/30 dark:to-slate-900 p-5 sm:p-6 rounded-[24px] border-2 border-emerald-100/90 dark:border-emerald-900/50 space-y-4 shadow-xs">
-            <div className="flex items-center justify-between">
-              <label className="text-xs font-black text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                <span className="p-1.5 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
-                  <StoreIcon size={15} />
-                </span>
-                <span>مرسل من متجر / اسم العرض (Sub-Sender)</span>
-              </label>
-              {orderData.merchantBrandName ? (
-                <span className="text-[10px] font-black px-3 py-1 bg-gradient-to-r from-emerald-600 to-teal-600 text-white rounded-full shadow-xs">
-                  {orderData.merchantBrandName}
-                </span>
-              ) : (
-                <span className="text-[10px] font-bold px-3 py-1 bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300 rounded-full">
-                  {defaultOrderBrandName ? `تلقائي: ${defaultOrderBrandName}` : "غير محدد"}
-                </span>
-              )}
-            </div>
+        {/* Decoupled 2-Field Core Identity: Brand (Customer-Facing) + Unified Warehouse (Inventory & Logistics) */}
+        {(() => {
+          const warehousesList = getArray(settings.warehouses);
+          const selectedWh = warehousesList.find((w: any) => w.id === orderData.warehouseId);
+          const brandDefaultWh = resolveWarehouseForBrand(activeUnifiedBrand, settings);
+          const isUsingBrandDifferentWh = Boolean(
+            brandDefaultWh && selectedWh && brandDefaultWh.id !== selectedWh.id
+          );
+          const unifiedRouting = resolveUnifiedBostaRoutingForOrder(orderData as any, settings);
+          const unlinkedBostaBrandLoc =
+            bostaIsConnected &&
+            activeUnifiedBrand?.bostaReturnLocationId &&
+            !warehousesList.some(
+              (w: any) => w.carrierMappings?.bosta?.locationId === activeUnifiedBrand.bostaReturnLocationId
+            )
+              ? availableBostaLocations.find(
+                  (l: any) => getBostaLocationId(l) === activeUnifiedBrand.bostaReturnLocationId
+                )
+              : null;
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-              <div className="space-y-1.5">
-                <span className="text-xs font-black text-slate-700 dark:text-slate-300 block">اختر اسم المتجر:</span>
-                <select
-                  value={orderData.merchantBrandName || ""}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    const matchedBrand = resolveBostaBrandMatch(val, availableBostaBrands);
-                    const matchedLocId = matchedBrand?.returnLocationId || resolveBostaLocationIdForBrand(val, availableBostaLocations);
-                    setOrderData((prev: any) => ({
-                      ...prev,
-                      merchantBrandName: val,
-                      subSenderName: val,
-                      bostaBrandId: matchedBrand?._id || undefined,
-                      bostaBusinessLocationId: matchedLocId || prev.bostaBusinessLocationId,
-                      bostaReturnLocationId: matchedBrand?.returnLocationId || matchedLocId || prev.bostaReturnLocationId
-                    }));
-                  }}
-                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none cursor-pointer transition-all"
-                >
-                  <option value="">-- اختر علامة تجارية --</option>
-                  {storeBrandOptions.map((brandName) => (
-                    <option key={brandName} value={brandName}>
-                      🏬 {brandName}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="space-y-1.5">
-                <span className="text-xs font-black text-slate-700 dark:text-slate-300 block">الراسل الفرعي (اسم العرض):</span>
-                <input
-                  type="text"
-                  placeholder="اسم المتجر في البوليصة"
-                  value={orderData.subSenderName || orderData.merchantBrandName || ""}
-                  onChange={(e) => {
-                    const val = e.target.value;
-                    const matchedBrand = resolveBostaBrandMatch(val, availableBostaBrands);
-                    const matchedLocId = matchedBrand?.returnLocationId;
-                    setOrderData((prev: any) => ({
-                      ...prev,
-                      subSenderName: val,
-                      bostaBrandId: matchedBrand?._id || prev.bostaBrandId,
-                      ...(matchedLocId ? { bostaBusinessLocationId: matchedLocId, bostaReturnLocationId: matchedLocId } : {})
-                    }));
-                  }}
-                  className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all"
-                />
-              </div>
-            </div>
-            {(() => {
-              const activeBrandName = orderData.subSenderName || orderData.merchantBrandName;
-              const activeBrand = resolveBostaBrandMatch(activeBrandName, availableBostaBrands, orderData.bostaBrandId);
-              if (!activeBrand) return null;
-              const linkedWarehouse = availableBostaLocations.find((l: any) => (l._id || l.id) === activeBrand.returnLocationId);
-              return (
-                <div className="flex flex-wrap items-center gap-2 pt-1 text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
-                  <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-100/80 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800">
-                    ✓ العلامة المسجلة في بوسطة: {activeBrand.brandName}
-                  </span>
-                  {linkedWarehouse && (
-                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/80 dark:bg-slate-800 border border-emerald-200/70 dark:border-slate-700 text-slate-700 dark:text-slate-200">
-                      <MapPin size={12} className="text-emerald-600" />
-                      مخزن الإرجاع والاستلام: {linkedWarehouse.locationName || (linkedWarehouse as any).name}
+          return (
+            <div className="space-y-4">
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                {/* 1. Brand / Store Selector */}
+                <div className="p-5 bg-emerald-50/50 dark:bg-emerald-950/20 rounded-[24px] border-2 border-emerald-200/80 dark:border-emerald-800/60 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-2">
+                      <span className="p-1.5 rounded-xl bg-emerald-600 text-white shadow-xs">
+                        <StoreIcon size={14} />
+                      </span>
+                      <span>المتجر / البراند (اسم البوليصة)</span>
+                    </label>
+                    <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-300">
+                      يحدد المستودع تلقائياً
                     </span>
-                  )}
-                </div>
-              );
-            })()}
-          </div>
+                  </div>
 
-          <div className="space-y-2 p-5 sm:p-6 bg-slate-50/90 dark:bg-slate-800/60 rounded-[24px] border-2 border-slate-200/80 dark:border-slate-700 flex flex-col justify-between shadow-xs">
-            <div>
-              <label className="text-xs font-black text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                <span className="p-1.5 rounded-lg bg-slate-200 dark:bg-slate-700 text-slate-600 dark:text-slate-300">
-                  <StoreIcon size={15} />
-                </span>
-                <span>فرع المتجر المسؤول</span>
-              </label>
-              <select
-                value={orderData.storeBranchId || ""}
-                onChange={(e) => handleFieldChange("storeBranchId", e.target.value || undefined)}
-                className="w-full mt-2.5 p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-800 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all cursor-pointer"
-              >
-                <option value="">-- الفرع الرئيسي --</option>
-                {getArray(settings.storeBranches).map((branch: any) => (
-                  <option key={branch.id} value={branch.id}>
-                    🏢 {branch.name}
-                  </option>
-                ))}
-              </select>
+                  <select
+                    value={orderData.merchantBrandName || ""}
+                    onChange={(e) => applyBrandSelection(e.target.value, false)}
+                    className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-black text-slate-900 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none cursor-pointer transition-all"
+                  >
+                    <option value="">-- اختر البراند / المتجر --</option>
+                    {unifiedBrands.map((brand) => (
+                      <option key={brand.id} value={brand.name}>
+                        {brand.name}
+                      </option>
+                    ))}
+                  </select>
+
+                  <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                    الاسم التجاري الذي يظهر للعميل على البوليصة والفاتورة وتقارير مبيعات البراند.
+                  </p>
+                </div>
+
+                {/* 2. Unified Warehouse Selector (Inventory + Pickup + Return) */}
+                <div className="p-5 bg-slate-50/90 dark:bg-slate-800/60 rounded-[24px] border-2 border-slate-200/90 dark:border-slate-700 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-black text-slate-900 dark:text-white flex items-center gap-2">
+                      <span className="p-1.5 rounded-xl bg-slate-900 dark:bg-indigo-600 text-white shadow-xs">
+                        <Building size={14} />
+                      </span>
+                      <span>المستودع (الجرد + البيك اب والمرتجع) *</span>
+                    </label>
+
+                    {isUsingBrandDifferentWh && brandDefaultWh ? (
+                      <button
+                        type="button"
+                        onClick={() => applyWarehouseSelection(brandDefaultWh.id, false)}
+                        className="text-[10px] font-black px-2.5 py-1 rounded-xl bg-amber-100 hover:bg-amber-200 dark:bg-amber-950/60 text-amber-800 dark:text-amber-300 transition-all cursor-pointer"
+                      >
+                        معدّل يدوياً • إرجاع لـ {brandDefaultWh.name}
+                      </button>
+                    ) : (
+                      <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400">
+                        {selectedWh ? "تلقائي حسب البراند" : "اختر مستودع الصرف"}
+                      </span>
+                    )}
+                  </div>
+
+                  <select
+                    value={orderData.warehouseId || ""}
+                    onChange={(e) => applyWarehouseSelection(e.target.value, true)}
+                    className="w-full p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-black text-slate-900 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none cursor-pointer transition-all"
+                  >
+                    <option value="">-- اختر المستودع المسؤول --</option>
+                    {warehousesList.map((w: any) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name} {w.isDefault ? "(الافتراضي)" : ""}
+                      </option>
+                    ))}
+                  </select>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold">
+                    {bostaIsConnected ? (
+                      unifiedRouting.isWarehouseMappedToBosta && unifiedRouting.pickupAndReturnLocationName ? (
+                        <span className="inline-flex items-center gap-1.5 text-emerald-700 dark:text-emerald-300">
+                          <MapPin size={12} className="shrink-0" />
+                          <span>بيك اب ومرتجع بوسطة (نفس الموقع): {unifiedRouting.pickupAndReturnLocationName}</span>
+                        </span>
+                      ) : (
+                        <span className="text-slate-500 dark:text-slate-400 font-medium">
+                          مستودع داخلي مستقل — يمكنك ربطه بموقع بوسطة من شاشة المستودعات في أي وقت.
+                        </span>
+                      )
+                    ) : (
+                      <span className="text-slate-500 dark:text-slate-400 font-medium">
+                        يُخصم منه الجرد ويعود إليه المخزون تلقائياً في حال المرتجع.
+                      </span>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* 1-click inline suggestion if Brand's Bosta warehouse isn't synced as an internal warehouse yet */}
+              {unlinkedBostaBrandLoc && setSettings && (
+                <div className="px-4 py-3 rounded-2xl bg-amber-50/80 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/70 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                  <div className="flex items-center gap-2 font-bold text-amber-900 dark:text-amber-200">
+                    <Sparkles size={15} className="text-amber-600 shrink-0" />
+                    <span>
+                      مخزن «{getBostaLocationName(unlinkedBostaBrandLoc)}» مسجل في بوسطة وغير مضاف كمستودع داخلي بعد — يمكنك توحيده بضغطة واحدة.
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleQuickSyncBostaToInternal}
+                    className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-[11px] shrink-0 transition-all cursor-pointer self-start sm:self-auto"
+                  >
+                    استيراد وربط مخازن بوسطة الآن
+                  </button>
+                </div>
+              )}
+
+              {/* Collapsible Secondary Operational Options (Sub-sender override, Preparation Status, Optional Store Branch) */}
+              <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-800/40 overflow-hidden">
+                <button
+                  type="button"
+                  onClick={() => setShowExtraOperationalOptions((prev) => !prev)}
+                  className="w-full px-4 py-2.5 flex items-center justify-between gap-3 text-xs font-bold text-slate-600 dark:text-slate-300 hover:bg-slate-100/80 dark:hover:bg-slate-800/70 transition-colors cursor-pointer"
+                >
+                  <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                    <Sliders size={13} className="text-slate-400" />
+                    <span className="font-black text-slate-700 dark:text-slate-200">خيارات تشغيلية إضافية</span>
+                    <span className="text-slate-400">•</span>
+                    <span>
+                      التجهيز:{" "}
+                      {orderData.preparationStatus === "جاهز"
+                        ? "جاهز للشحن"
+                        : "بانتظار التجهيز"}
+                    </span>
+                    {orderData.subSenderName && orderData.subSenderName !== orderData.merchantBrandName && (
+                      <>
+                        <span className="text-slate-400">•</span>
+                        <span>اسم البوليصة: {orderData.subSenderName}</span>
+                      </>
+                    )}
+                    {orderData.storeBranchId && (
+                      <>
+                        <span className="text-slate-400">•</span>
+                        <span>
+                          الفرع:{" "}
+                          {getArray(settings.storeBranches).find((b: any) => b.id === orderData.storeBranchId)?.name ||
+                            "محدد"}
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <span className="inline-flex items-center gap-1 text-[11px] font-black text-emerald-700 dark:text-emerald-400 shrink-0">
+                    <span>{showExtraOperationalOptions ? "إخفاء" : "تخصيص"}</span>
+                    {showExtraOperationalOptions ? <ChevronUp size={14} /> : <ChevronDown size={14} />}
+                  </span>
+                </button>
+
+                {showExtraOperationalOptions && (
+                  <div className="p-4 pt-2 border-t border-slate-200/80 dark:border-slate-700/80 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3.5 bg-white/70 dark:bg-slate-900/50">
+                    {/* Custom AWB Display Name */}
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-black text-slate-700 dark:text-slate-300 block">
+                        اسم الراسل على البوليصة (اختياري)
+                      </label>
+                      <input
+                        type="text"
+                        placeholder={orderData.merchantBrandName || "نفس اسم البراند"}
+                        value={orderData.subSenderName || ""}
+                        onChange={(e) => handleFieldChange("subSenderName", e.target.value)}
+                        className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:border-emerald-500 outline-none"
+                      />
+                    </div>
+
+                    {/* Warehouse Preparation Status */}
+                    <div className="space-y-1.5">
+                      <label className="text-[11px] font-black text-slate-700 dark:text-slate-300 block">
+                        حالة تجهيز الطلب في المخزن
+                      </label>
+                      <select
+                        value={orderData.preparationStatus || "بانتظار التجهيز"}
+                        onChange={(e) => handleFieldChange("preparationStatus", e.target.value as PreparationStatus)}
+                        className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:border-emerald-500 outline-none cursor-pointer"
+                      >
+                        <option value="بانتظار التجهيز">بانتظار التجهيز</option>
+                        <option value="جاهز">جاهز للتسليم لشركة الشحن</option>
+                      </select>
+                    </div>
+
+                    {/* Store Branch (only displayed if storeBranches actually exist) */}
+                    {getArray(settings.storeBranches).length > 0 && (
+                      <div className="space-y-1.5">
+                        <label className="text-[11px] font-black text-slate-700 dark:text-slate-300 block">
+                          فرع البيع المنسوب له الطلب
+                        </label>
+                        <select
+                          value={orderData.storeBranchId || ""}
+                          onChange={(e) => handleFieldChange("storeBranchId", e.target.value || undefined)}
+                          className="w-full p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white focus:border-emerald-500 outline-none cursor-pointer"
+                        >
+                          <option value="">-- بدون تحديد فرع --</option>
+                          {getArray(settings.storeBranches).map((branch: any) => (
+                            <option key={branch.id} value={branch.id}>
+                              {branch.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
             </div>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-2 font-medium">
-              حدد فرع المتجر المسجل عليه الطلب لمتابعة مبيعات وأداء الفروع بدقة.
-            </p>
-          </div>
-        </div>
+          );
+        })()}
 
         <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 sm:gap-3.5 gap-2.5">
           {[
@@ -3278,98 +4255,66 @@ export const OrderForm: React.FC<OrderFormProps> = ({
           )}
         </div>
 
-        {/* Warehouse & Fulfillment Banner */}
-        <div className="bg-white/80 dark:bg-slate-900/80 backdrop-blur-xl p-6 sm:p-8 rounded-[32px] border border-slate-200/80 dark:border-slate-800 shadow-md space-y-6">
-          <div className="flex items-center justify-between pb-5 border-b border-slate-200/80 dark:border-slate-800">
-            <div className="flex items-center gap-3.5">
-              <div className="w-12 h-12 rounded-2xl bg-gradient-to-tr from-emerald-500 via-teal-500 to-emerald-600 text-white flex items-center justify-center font-black text-lg shadow-lg shadow-emerald-500/25">
-                3
-              </div>
-              <div>
-                <h2 className="text-xl font-black text-slate-900 dark:text-white">المستودع وحالة التجهيز</h2>
-                <p className="text-xs text-slate-500 font-medium mt-0.5">اختر المخزن المسؤول عن صرف البضاعة وحالة تجهيز الشحنة والتوجيه الذكي</p>
-              </div>
-            </div>
-          </div>
+        {/* Compact Active Warehouse Strip & Smart Stock-Switch Helper */}
+        {(() => {
+          const warehousesList = getArray(settings.warehouses);
+          const activeWh = warehousesList.find((w: any) => w.id === orderData.warehouseId);
+          return (
+            <div className="space-y-2.5">
+              <div className="bg-white/85 dark:bg-slate-900/85 backdrop-blur-xl px-5 py-3.5 rounded-2xl border border-slate-200/90 dark:border-slate-800 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-2.5 text-xs">
+                  <span className="p-2 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400">
+                    <Building size={15} />
+                  </span>
+                  <span className="font-bold text-slate-500 dark:text-slate-400">مستودع الصرف النشط:</span>
+                  <span className="font-black text-slate-900 dark:text-white">
+                    {activeWh ? activeWh.name : "غير محدد"}
+                  </span>
+                  {orderData.merchantBrandName && (
+                    <span className="text-[11px] font-bold text-slate-400">
+                      • البراند: <strong className="text-emerald-700 dark:text-emerald-400">{orderData.merchantBrandName}</strong>
+                    </span>
+                  )}
+                </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-            <div className="space-y-2 p-5 bg-slate-50/90 dark:bg-slate-800/60 rounded-[24px] border-2 border-slate-200/80 dark:border-slate-700/80 shadow-xs">
-              <label className="text-xs font-black text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                <span className="p-1.5 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
-                  <StoreIcon size={15} />
-                </span>
-                <span>المخزن / المستودع المسؤول *</span>
-              </label>
-              <select
-                value={orderData.warehouseId || ""}
-                onChange={(e) => {
-                  setIsWarehouseOverridden(true);
-                  handleFieldChange("warehouseId", e.target.value || undefined);
-                }}
-                className="w-full mt-1.5 p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-900 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all cursor-pointer"
-              >
-                <option value="">-- اختر المخزن / المستودع --</option>
-                {getArray(settings.warehouses).map((w: any) => (
-                  <option key={w.id} value={w.id}>
-                    🏪 {w.name} {w.isDefault ? "(الافتراضي)" : ""}
-                  </option>
-                ))}
-              </select>
-
-              {smartWarehouseResult && (
-                <div className={`mt-3 p-4 rounded-2xl border-2 text-xs leading-relaxed font-medium transition-all ${
-                  isWarehouseOverridden 
-                    ? "bg-amber-50/90 dark:bg-amber-950/40 border-amber-300 dark:border-amber-800 text-amber-900 dark:text-amber-200"
-                    : smartWarehouseResult.hasStock
-                      ? "bg-emerald-50/90 dark:bg-emerald-950/40 border-emerald-300 dark:border-emerald-800 text-emerald-900 dark:text-emerald-200"
-                      : "bg-rose-50/90 dark:bg-rose-950/40 border-rose-300 dark:border-rose-800 text-rose-900 dark:text-rose-200"
-                }`}>
-                  <div className="flex items-center gap-2 font-black mb-1.5">
-                    <span>{isWarehouseOverridden ? "⚠️ تم تعديل التوجيه يدوياً" : "🤖 نظام التوجيه الذكي للمخزون"}</span>
-                    {isWarehouseOverridden && (
-                      <button 
-                        type="button"
-                        onClick={() => {
-                          setIsWarehouseOverridden(false);
-                          if (orderData.warehouseId !== smartWarehouseResult.warehouse.id) {
-                            handleFieldChange("warehouseId", smartWarehouseResult.warehouse.id);
-                          }
-                        }}
-                        className="mr-auto text-[10px] px-3 py-1 bg-white dark:bg-slate-900 border border-amber-300 dark:border-amber-700 rounded-xl hover:bg-amber-100 dark:hover:bg-amber-900/50 transition-all text-amber-800 dark:text-amber-300 font-black cursor-pointer shadow-xs active:scale-95"
-                      >
-                        إعادة تعيين للتلقائي
-                      </button>
-                    )}
+                {warehousesList.length > 1 && (
+                  <div className="flex items-center gap-2">
+                    <span className="text-[11px] font-bold text-slate-500 shrink-0">تغيير سريع:</span>
+                    <select
+                      value={orderData.warehouseId || ""}
+                      onChange={(e) => applyWarehouseSelection(e.target.value, true)}
+                      className="px-3 py-1.5 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-black text-slate-800 dark:text-white outline-none focus:border-emerald-500 cursor-pointer"
+                    >
+                      {warehousesList.map((w: any) => (
+                        <option key={w.id} value={w.id}>
+                          {w.name}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                  <p>{isWarehouseOverridden ? `لقد قمت باختيار المستودع يدوياً. التوجيه التلقائي المقترح كان إلى "${smartWarehouseResult.warehouse.name}"` : smartWarehouseResult.reason}</p>
+                )}
+              </div>
+
+              {alternativeStockWarehouse && (
+                <div className="px-4 py-3 rounded-2xl bg-amber-50/90 dark:bg-amber-950/30 border border-amber-300 dark:border-amber-800 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs">
+                  <div className="flex items-center gap-2 font-bold text-amber-900 dark:text-amber-200">
+                    <AlertTriangle size={15} className="text-amber-600 shrink-0" />
+                    <span>
+                      بعض الأصناف غير متوفرة بالرصيد الكافي في «{activeWh?.name || "المستودع الحالي"}»، لكنها متوفرة في «{alternativeStockWarehouse.name}».
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => applyWarehouseSelection(alternativeStockWarehouse.id, true)}
+                    className="px-3.5 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-black text-[11px] shrink-0 transition-all cursor-pointer self-start sm:self-auto"
+                  >
+                    تحويل الصرف لـ {alternativeStockWarehouse.name}
+                  </button>
                 </div>
               )}
             </div>
-
-            <div className="space-y-2 p-5 bg-slate-50/90 dark:bg-slate-800/60 rounded-[24px] border-2 border-slate-200/80 dark:border-slate-700/80 shadow-xs flex flex-col justify-between">
-              <div>
-                <label className="text-xs font-black text-slate-800 dark:text-slate-200 flex items-center gap-2">
-                  <span className="p-1.5 rounded-lg bg-emerald-100 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-400">
-                    <Layers size={15} />
-                  </span>
-                  <span>حالة تجهيز الطلب في المخزن</span>
-                </label>
-                <select
-                  value={orderData.preparationStatus || "none"}
-                  onChange={(e) => handleFieldChange("preparationStatus", e.target.value as PreparationStatus)}
-                  className="w-full mt-2.5 p-3.5 bg-white dark:bg-slate-900 border-2 border-slate-200 dark:border-slate-700 rounded-2xl text-xs font-bold text-slate-900 dark:text-white focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 outline-none transition-all cursor-pointer"
-                >
-                  <option value="none">⏳ قيد الانتظار (لم يبدأ التجهيز)</option>
-                  <option value="in_progress">🔄 جاري التجهيز والتغليف</option>
-                  <option value="ready">✅ جاهز للتسليم لشركة الشحن</option>
-                </select>
-              </div>
-              <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                تساعد حالة التجهيز فريق المستودع والتعبئة على معرفة الطلبات الجاهزة للشحن فوراً.
-              </p>
-            </div>
-          </div>
-        </div>
+          );
+        })()}
 
         {/* Modern Visual Product Catalog & Picker */}
         <div className="bg-white/80 dark:bg-slate-900/80 backdrop-blur-xl p-6 sm:p-8 rounded-[32px] border border-slate-200/80 dark:border-slate-800 shadow-md space-y-6">
@@ -4255,104 +5200,71 @@ export const OrderForm: React.FC<OrderFormProps> = ({
             </div>
           </div>
 
-          {/* Section 3: Logistics Routing & Pickup/Return Locations */}
-          {orderData.shippingCompany && (
-            <div className="p-6 bg-gradient-to-br from-emerald-50/70 via-slate-50/90 to-teal-50/40 dark:from-emerald-950/30 dark:via-slate-900/70 dark:to-teal-950/20 rounded-[28px] border-2 border-emerald-200/80 dark:border-emerald-800/60 space-y-5 animate-in fade-in duration-200 shadow-sm backdrop-blur-md">
-              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 border-b border-emerald-100 dark:border-emerald-900/50 pb-4">
-                <div className="flex items-center gap-3">
-                  <div className="p-2.5 bg-gradient-to-tr from-emerald-600 to-teal-600 text-white rounded-2xl shadow-md shadow-emerald-500/25">
-                    <Truck size={18} />
-                  </div>
-                  <div>
-                    <h4 className="font-black text-sm text-slate-900 dark:text-white flex items-center gap-2">
-                      <span>مسار الشحنة ومراكز اللوجستيات (Logistics Flow)</span>
-                      <span className="text-[10px] font-bold px-2 py-0.5 rounded-md bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300">
-                        {selectedCarrierName}
-                      </span>
-                    </h4>
-                    <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
-                      حدد نقطة استلام البك اب للشحنة ومركز الإرجاع في حال تعذر التوصيل
-                    </p>
-                  </div>
-                </div>
-              </div>
+          {/* Section 3: Unified Pickup & Return Confirmation (Derived from Internal Warehouse) */}
+          {orderData.shippingCompany && (() => {
+            const unifiedRouting = resolveUnifiedBostaRoutingForOrder(orderData as any, settings);
+            const isBostaSelected = isBostaCarrier(orderData.shippingCompany || "");
+            const activeWh = unifiedRouting.warehouse;
 
-              {/* 2 Routing Locations Side-by-Side */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-5">
-                {/* Pickup Location */}
-                <div className="space-y-2 p-4 bg-white/80 dark:bg-slate-900/80 rounded-2xl border-2 border-emerald-100/90 dark:border-slate-700 shadow-xs">
-                  <label className="text-xs font-black text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                    <MapPin size={15} className="text-emerald-600 dark:text-emerald-400" />
-                    <span>عنوان / فرع البك اب (Pickup Location)</span>
-                  </label>
-                  <select
-                    value={orderData.bostaBusinessLocationId || ""}
-                    onChange={(e) => {
-                      const val = e.target.value;
-                      handleFieldChange("bostaBusinessLocationId", val || undefined);
-                      if (val) handleFieldChange("warehouseId", val);
-                    }}
-                    className="w-full p-3 bg-slate-50 dark:bg-slate-800/80 border-2 border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-4 focus:ring-emerald-500/10 focus:border-emerald-500 cursor-pointer transition-all"
-                  >
-                    <option value="">-- المستودع / الفرع الافتراضي --</option>
-                    {availableBostaLocations && availableBostaLocations.length > 0 && (
-                      <optgroup label="🏢 عناوين وفروع التاجر المسجلة في بوسطة">
-                        {availableBostaLocations.map((loc: any) => (
-                          <option key={loc.id || loc._id} value={loc.id || loc._id}>
-                            🏢 {loc.locationName || loc.name || 'فرع بوسطة'} ({loc.city || 'كفر الشيخ - بلطيم'})
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                    {getArray(settings?.storeBranches).length > 0 && (
-                      <optgroup label="🏬 فروع المتجر الداخلية">
-                        {getArray(settings.storeBranches).map((branch: any) => (
-                          <option key={branch.id} value={branch.id}>
-                            🏬 {branch.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                  </select>
-                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">المكان أو المستودع الذي سيتوجه إليه المندوب لاستلام الشحنة منه (Pickup).</p>
+            return (
+              <div className="p-5 bg-slate-50/90 dark:bg-slate-800/50 rounded-2xl border border-slate-200 dark:border-slate-700/80 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="flex items-center gap-2.5">
+                    <div className="p-2 rounded-xl bg-emerald-600 text-white shrink-0">
+                      <MapPin size={15} />
+                    </div>
+                    <div>
+                      <h4 className="font-black text-xs text-slate-900 dark:text-white">
+                        موقع البيك اب والمرتجع (نفس الموقع تلقائياً)
+                      </h4>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400 font-medium">
+                        {activeWh ? `مربوط بمستودع الصرف: ${activeWh.name}` : "يُحدد تلقائياً من مستودع الصرف المختار"}
+                      </p>
+                    </div>
+                  </div>
+
+                  {isBostaSelected && bostaIsConnected && unifiedRouting.pickupAndReturnLocationName && (
+                    <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-xs font-black self-start sm:self-auto">
+                      <CheckCircle2 size={14} />
+                      <span>{unifiedRouting.pickupAndReturnLocationName}</span>
+                    </span>
+                  )}
                 </div>
 
-                {/* Return Location */}
-                <div className="space-y-2 p-4 bg-white/80 dark:bg-slate-900/80 rounded-2xl border-2 border-rose-100/90 dark:border-slate-700 shadow-xs">
-                  <label className="text-xs font-black text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
-                    <RefreshCcw size={15} className="text-rose-500" />
-                    <span>مكان وعنوان الراجع / الإرجاع (Return Location)</span>
-                  </label>
-                  <select
-                    value={orderData.bostaReturnLocationId || ""}
-                    onChange={(e) => handleFieldChange("bostaReturnLocationId", e.target.value || undefined)}
-                    className="w-full p-3 bg-slate-50 dark:bg-slate-800/80 border-2 border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white outline-none focus:ring-4 focus:ring-rose-500/10 focus:border-rose-500 cursor-pointer transition-all"
-                  >
-                    <option value="">-- نفس فرع الاستلام (الافتراضي) --</option>
-                    {availableBostaLocations && availableBostaLocations.length > 0 && (
-                      <optgroup label="🏢 عناوين الإرجاع المسجلة في بوسطة">
-                        {availableBostaLocations.map((loc: any) => (
-                          <option key={`ret_${loc.id || loc._id}`} value={loc.id || loc._id}>
-                            ↩️ {loc.locationName || loc.name || 'مقر الراجع'} ({loc.city || 'كفر الشيخ - بلطيم'})
+                {/* Only show manual Bosta location selector if Bosta is selected & chosen warehouse isn't mapped yet */}
+                {isBostaSelected && bostaIsConnected && !unifiedRouting.isWarehouseMappedToBosta && availableBostaLocations.length > 0 && (
+                  <div className="pt-2 border-t border-slate-200/80 dark:border-slate-700/80 flex flex-col sm:flex-row sm:items-center gap-3">
+                    <span className="text-[11px] font-bold text-amber-700 dark:text-amber-300 shrink-0">
+                      المستودع غير مربوط بموقع بوسطة — حدد موقع البيك اب والمرتجع لهذا الأوردر:
+                    </span>
+                    <select
+                      value={orderData.bostaBusinessLocationId || ""}
+                      onChange={(e) => {
+                        const val = e.target.value || undefined;
+                        setOrderData((prev: any) => ({
+                          ...prev,
+                          bostaBusinessLocationId: val,
+                          bostaReturnLocationId: val,
+                        }));
+                      }}
+                      className="flex-1 p-2.5 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl text-xs font-bold text-slate-900 dark:text-white outline-none focus:border-emerald-500 cursor-pointer"
+                    >
+                      <option value="">-- الموقع الافتراضي في بوسطة --</option>
+                      {availableBostaLocations.map((loc: any) => {
+                        const locId = getBostaLocationId(loc);
+                        const locName = getBostaLocationName(loc);
+                        return (
+                          <option key={locId} value={locId}>
+                            {locName}{loc.city ? ` (${loc.city})` : ""}
                           </option>
-                        ))}
-                      </optgroup>
-                    )}
-                    {getArray(settings?.storeBranches).length > 0 && (
-                      <optgroup label="🏬 فروع المتجر للإرجاع">
-                        {getArray(settings.storeBranches).map((branch: any) => (
-                          <option key={`branch_ret_${branch.id}`} value={branch.id}>
-                            ↩️ {branch.name}
-                          </option>
-                        ))}
-                      </optgroup>
-                    )}
-                  </select>
-                  <p className="text-[10px] text-slate-500 dark:text-slate-400 font-medium">المستودع الذي تعود إليه الشحنة تلقائياً في حالة المرتجع أو عدم الاستلام.</p>
-                </div>
+                        );
+                      })}
+                    </select>
+                  </div>
+                )}
               </div>
-            </div>
-          )}
+            );
+          })()}
 
           {/* Section 4: Advanced Services & Shipment Protection Tiles */}
           <div className="pt-6 border-t border-slate-200/80 dark:border-slate-800 space-y-4">
@@ -5514,19 +6426,19 @@ export const OrderForm: React.FC<OrderFormProps> = ({
 
               {/* Grand Total COD Banner */}
               <div className="p-5 rounded-2xl bg-emerald-700 text-white shadow-sm shadow-emerald-900/10 space-y-2.5 mt-4">
-                <div className="flex justify-between items-center">
+                <div className="flex flex-wrap justify-between items-center gap-2">
                   <span className="font-black text-xs uppercase tracking-wider text-emerald-100">
                     المبلغ المطلوب تحصيله (COD):
                   </span>
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono font-black text-2xl tracking-tight text-white">
+                  <div className="flex items-center gap-2 shrink-0">
+                    <span className="font-mono font-black text-2xl tracking-tight text-white whitespace-nowrap tabular-nums">
                       {(finalAmount ?? 0).toLocaleString("ar-EG")} <span className="text-sm font-bold">ج.م</span>
                     </span>
                     {!effectiveSheetLocked && (
                       <button
                         type="button"
                         onClick={() => setShowEditTotalModal(true)}
-                        className="p-2 px-2.5 bg-white/15 hover:bg-white/25 text-white rounded-xl shadow-xs transition-all flex items-center gap-1.5 font-bold text-xs cursor-pointer active:scale-95 border border-white/20"
+                        className="p-2 px-2.5 bg-white/15 hover:bg-white/25 text-white rounded-xl shadow-xs transition-all flex items-center gap-1.5 font-bold text-xs cursor-pointer active:scale-95 border border-white/20 whitespace-nowrap shrink-0"
                         title="تعديل وتقفيل المبلغ المطلوب تحصيله يدوياً"
                       >
                         <Edit3 size={14} />

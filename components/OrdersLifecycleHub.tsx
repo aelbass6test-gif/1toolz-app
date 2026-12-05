@@ -164,6 +164,12 @@ const inferOrderDeliveryStage = (order: Order): { stage: DeliveryStage; label: s
 
 const inferSheetDeliveryStage = (row: SheetAuditRow): { stage: DeliveryStage; label: string } => {
   const st = (row.sheetStatus || '').toLowerCase();
+  if (st.includes('exchanged') || st.includes('تم الاستبدال') || st.includes('تم التبديل')) {
+    return {
+      stage: 'delivered',
+      label: st.includes('returned') ? 'تم الاستبدال واستلام المرتجع' : 'تم الاستبدال',
+    };
+  }
   if (
     row.category === 'not_collected_customer' ||
     st.includes('return') ||

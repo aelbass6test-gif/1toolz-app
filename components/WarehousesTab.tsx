@@ -4,11 +4,20 @@ import {
   Layers, Plus, Edit2, Trash2, ArrowRightLeft, Search, Filter, 
   MapPin, Phone, User, CheckCircle2, AlertCircle, Package, 
   Building2, Store, Box, Truck, HelpCircle, Star, X, Check,
-  ArrowRight, ShieldCheck, Sparkles, BarChart3, Clock
+  ArrowRight, ShieldCheck, Sparkles, BarChart3, Clock, Link2, RefreshCw, Tag
 } from 'lucide-react';
-import { Warehouse, Product, Settings, StockTransfer } from '../types';
+import { Warehouse, Product, Settings, StockTransfer, StoreBrand } from '../types';
 import { audioSynth } from '../utils/audioSynth';
 import { getLatestProductCost } from '../utils/financials';
+import {
+  buildBostaSyncMerge,
+  getActiveBostaBrands,
+  getBostaBusinessLocations,
+  getBostaLocationId,
+  getBostaLocationName,
+  getWarehouseBostaLocation,
+  isBostaConnected
+} from '../utils/fulfillmentMapping';
 import { motion, AnimatePresence } from 'motion/react';
 
 const EGYPT_GOVERNORATES = [
@@ -34,11 +43,146 @@ export const WarehousesTab: React.FC<WarehousesTabProps> = ({
   showConfirm,
   orders = []
 }) => {
+  const [activeSubView, setActiveSubView] = useState<'warehouses' | 'brands'>('warehouses');
   const [searchTerm, setSearchTerm] = useState('');
   const [showDepletionDashboard, setShowDepletionDashboard] = useState(true);
   const [typeFilter, setTypeFilter] = useState<string>('all');
   const [expandedWarehouseId, setExpandedWarehouseId] = useState<string | null>(null);
   const [branchItemSearch, setBranchItemSearch] = useState<Record<string, string>>({});
+
+  // Brands Modal State
+  const [showBrandModal, setShowBrandModal] = useState(false);
+  const [editingBrand, setEditingBrand] = useState<StoreBrand | null>(null);
+  const [brandForm, setBrandForm] = useState<Partial<StoreBrand>>({
+    name: '',
+    displayName: '',
+    defaultWarehouseId: '',
+    isDefault: false,
+    notes: '',
+    carrierMappings: undefined,
+  });
+
+  const bostaConnected = useMemo(() => isBostaConnected(settings), [settings]);
+  const bostaLocations = useMemo(() => getBostaBusinessLocations(settings), [settings]);
+  const bostaBrands = useMemo(() => getActiveBostaBrands(settings), [settings]);
+
+  const handleSyncBostaEntities = () => {
+    if (!bostaConnected && bostaLocations.length === 0 && bostaBrands.length === 0) {
+      showAlert('بوسطة غير متصلة', 'قم بربط حساب بوسطة أولاً ثم أعد المحاولة لمزامنة المواقع والبراندات.', 'warning');
+      return;
+    }
+    const merged = buildBostaSyncMerge(settings);
+    setSettings((prev) => ({
+      ...prev,
+      warehouses: merged.warehouses,
+      brands: merged.brands,
+    }));
+    audioSynth.playTone('success');
+    const summaryParts: string[] = [];
+    if (merged.addedWarehouses > 0) summaryParts.push(`إضافة ${merged.addedWarehouses} مستودع جديد`);
+    if (merged.linkedWarehouses > 0) summaryParts.push(`ربط ${merged.linkedWarehouses} مستودع قائم`);
+    if (merged.addedBrands > 0) summaryParts.push(`إضافة ${merged.addedBrands} براند جديد`);
+    if (merged.linkedBrands > 0) summaryParts.push(`ربط ${merged.linkedBrands} براند قائم`);
+    showAlert(
+      'تمت المزامنة بنجاح',
+      summaryParts.length > 0
+        ? `تم التوحيد بدون تكرار: ${summaryParts.join(' • ')}.`
+        : 'جميع مواقع وبراندات بوسطة متزامنة ومربوطة بالفعل مع النظام الداخلي.',
+      'success'
+    );
+  };
+
+  const handleOpenAddBrandModal = () => {
+    const defaultWhId = (settings.warehouses || []).find((w) => w.isDefault)?.id || settings.warehouses?.[0]?.id || '';
+    setEditingBrand(null);
+    setBrandForm({
+      name: '',
+      displayName: '',
+      defaultWarehouseId: defaultWhId,
+      isDefault: (settings.brands || []).length === 0,
+      notes: '',
+      carrierMappings: undefined,
+    });
+    setShowBrandModal(true);
+  };
+
+  const handleOpenEditBrandModal = (brand: StoreBrand) => {
+    setEditingBrand(brand);
+    setBrandForm({
+      ...brand,
+      carrierMappings: brand.carrierMappings ? { ...brand.carrierMappings } : undefined,
+    });
+    setShowBrandModal(true);
+  };
+
+  const handleSaveBrand = () => {
+    const cleanName = String(brandForm.name || '').trim();
+    if (!cleanName) {
+      showAlert('تنبيه', 'يرجى إدخال اسم البراند أو المتجر', 'warning');
+      return;
+    }
+
+    setSettings((prev) => {
+      const currentBrands = Array.isArray(prev.brands) ? prev.brands : [];
+      let updated: StoreBrand[];
+
+      if (editingBrand) {
+        updated = currentBrands.map((b) =>
+          b.id === editingBrand.id
+            ? {
+                ...b,
+                ...brandForm,
+                name: cleanName,
+                displayName: String(brandForm.displayName || '').trim() || cleanName,
+              }
+            : b
+        );
+      } else {
+        const created: StoreBrand = {
+          id: `brand_${Date.now()}`,
+          name: cleanName,
+          displayName: String(brandForm.displayName || '').trim() || cleanName,
+          defaultWarehouseId: brandForm.defaultWarehouseId || undefined,
+          isDefault: Boolean(brandForm.isDefault),
+          notes: brandForm.notes || '',
+          carrierMappings: brandForm.carrierMappings,
+        };
+        updated = [...currentBrands, created];
+      }
+
+      if (brandForm.isDefault) {
+        const targetId = editingBrand?.id || updated[updated.length - 1]?.id;
+        updated = updated.map((b) => ({ ...b, isDefault: b.id === targetId }));
+      }
+
+      return { ...prev, brands: updated };
+    });
+
+    audioSynth.playTone('success');
+    setShowBrandModal(false);
+  };
+
+  const handleDeleteBrand = (brand: StoreBrand) => {
+    showConfirm(
+      'حذف البراند',
+      `هل أنت متأكد من حذف براند "${brand.name}"؟ الأوردرات السابقة ستحتفظ باسمه ولن تتأثر.`,
+      () => {
+        setSettings((prev) => ({
+          ...prev,
+          brands: (prev.brands || []).filter((b) => b.id !== brand.id),
+        }));
+        audioSynth.playTone('warning');
+      }
+    );
+  };
+
+  const handleSetDefaultBrand = (brandId: string) => {
+    setSettings((prev) => ({
+      ...prev,
+      brands: (prev.brands || []).map((b) => ({ ...b, isDefault: b.id === brandId })),
+    }));
+    audioSynth.playTone('success');
+  };
 
   // --- Smart Routing & Stock Depletion Predictor Analytics ---
   const depletionAnalytics = useMemo(() => {
@@ -334,7 +478,8 @@ export const WarehousesTab: React.FC<WarehousesTabProps> = ({
           phone: newWarehouse.phone || '',
           capacity: newWarehouse.capacity ? Number(newWarehouse.capacity) : undefined,
           notes: newWarehouse.notes || '',
-          coveredGovernorates: newWarehouse.coveredGovernorates || []
+          coveredGovernorates: newWarehouse.coveredGovernorates || [],
+          carrierMappings: newWarehouse.carrierMappings
         };
         updatedWarehouses = [...warehouses, created];
       }
@@ -600,7 +745,197 @@ export const WarehousesTab: React.FC<WarehousesTabProps> = ({
   };
 
   return (
-    <div className="space-y-8 animate-in fade-in duration-300" dir="rtl">
+    <div className="space-y-6 animate-in fade-in duration-300" dir="rtl">
+      {/* 0. Unified Architecture Header Switcher: Warehouses & Brands */}
+      <div className="bg-white dark:bg-slate-900 p-4 sm:p-5 rounded-[2rem] border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col lg:flex-row lg:items-center justify-between gap-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setActiveSubView('warehouses')}
+            className={`px-5 py-2.5 rounded-2xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer ${
+              activeSubView === 'warehouses'
+                ? 'bg-slate-900 dark:bg-indigo-600 text-white shadow-md'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+            }`}
+          >
+            <Building2 size={15} />
+            <span>المستودعات والمواقع ({(settings.warehouses || []).length})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveSubView('brands')}
+            className={`px-5 py-2.5 rounded-2xl text-xs font-black transition-all flex items-center gap-2 cursor-pointer ${
+              activeSubView === 'brands'
+                ? 'bg-emerald-600 text-white shadow-md shadow-emerald-600/20'
+                : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700'
+            }`}
+          >
+            <Store size={15} />
+            <span>البراندات وربط المستودعات ({(settings.brands || []).length})</span>
+          </button>
+        </div>
+
+        {(bostaConnected || bostaLocations.length > 0 || bostaBrands.length > 0) && (
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={handleSyncBostaEntities}
+              className="flex items-center gap-2 px-4 py-2.5 rounded-2xl bg-emerald-50 hover:bg-emerald-100 dark:bg-emerald-950/40 dark:hover:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 text-xs font-black transition-all cursor-pointer"
+            >
+              <RefreshCw size={14} />
+              <span>مزامنة مواقع وبراندات بوسطة (بدون تكرار)</span>
+            </button>
+          </div>
+        )}
+      </div>
+
+      {activeSubView === 'brands' ? (
+        /* ================= BRANDS MANAGEMENT SUB-VIEW ================= */
+        <div className="space-y-6">
+          <div className="bg-white dark:bg-slate-900 p-6 rounded-[2rem] border border-slate-200 dark:border-slate-800 shadow-sm flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <h2 className="text-lg font-black text-slate-900 dark:text-white flex items-center gap-2">
+                <Tag size={18} className="text-emerald-600" />
+                <span>البراندات / المتاجر الداخلية</span>
+              </h2>
+              <p className="text-xs font-bold text-slate-500 dark:text-slate-400">
+                كل براند يحدد اسم البوليصة والمستودع الافتراضي للصرف والشحن — ومستقل تماماً عن شركات الشحن (مع إمكانية ربطه ببوسطة أو أي شركة أخرى).
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={handleOpenAddBrandModal}
+              className="flex items-center justify-center gap-2 px-5 py-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-2xl text-xs font-black shadow-lg shadow-emerald-600/20 transition-all cursor-pointer shrink-0"
+            >
+              <Plus size={16} />
+              <span>إضافة براند / متجر جديد</span>
+            </button>
+          </div>
+
+          {(!settings.brands || settings.brands.length === 0) ? (
+            <div className="bg-white dark:bg-slate-900 p-12 text-center rounded-[2.5rem] border border-slate-200 dark:border-slate-800 shadow-sm space-y-4">
+              <div className="w-16 h-16 bg-emerald-50 dark:bg-emerald-950/40 text-emerald-600 rounded-3xl flex items-center justify-center mx-auto">
+                <Store size={32} />
+              </div>
+              <h3 className="text-lg font-black text-slate-900 dark:text-white">لا توجد براندات داخلية مسجلة بعد</h3>
+              <p className="text-xs font-bold text-slate-500 dark:text-slate-400 max-w-md mx-auto">
+                سجّل برانداتك هنا واربط كل براند بالمستودع الافتراضي بتاعه، أو استورد براندات بوسطة بضغطة واحدة.
+              </p>
+              <div className="flex flex-wrap items-center justify-center gap-3 pt-2">
+                {(bostaConnected || bostaBrands.length > 0) && (
+                  <button
+                    type="button"
+                    onClick={handleSyncBostaEntities}
+                    className="inline-flex items-center gap-2 px-6 py-3 bg-emerald-600 hover:bg-emerald-500 text-white rounded-2xl text-xs font-black shadow-md transition-all cursor-pointer"
+                  >
+                    <RefreshCw size={15} />
+                    <span>استيراد براندات ومواقع بوسطة الآن</span>
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={handleOpenAddBrandModal}
+                  className="inline-flex items-center gap-2 px-6 py-3 bg-slate-900 dark:bg-slate-800 hover:bg-slate-800 text-white rounded-2xl text-xs font-black transition-all cursor-pointer"
+                >
+                  <Plus size={15} />
+                  <span>إضافة براند يدوياً</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
+              {settings.brands.map((brand) => {
+                const defaultWh = (settings.warehouses || []).find((w) => w.id === brand.defaultWarehouseId);
+                const bostaMap = brand.carrierMappings?.bosta;
+                return (
+                  <div
+                    key={brand.id}
+                    className={`bg-white dark:bg-slate-900 p-6 rounded-[2rem] border shadow-sm flex flex-col justify-between gap-4 relative transition-all ${
+                      brand.isDefault
+                        ? 'border-emerald-400/80 dark:border-emerald-600 ring-2 ring-emerald-500/15'
+                        : 'border-slate-200 dark:border-slate-800 hover:border-slate-300 dark:hover:border-slate-700'
+                    }`}
+                  >
+                    {brand.isDefault && (
+                      <div className="absolute top-0 left-0 bg-emerald-600 text-white px-3.5 py-1 rounded-br-2xl text-[10px] font-black flex items-center gap-1">
+                        <Star size={11} className="fill-white" />
+                        <span>البراند الافتراضي</span>
+                      </div>
+                    )}
+
+                    <div className="space-y-3">
+                      <div className="flex items-start justify-between gap-2 pt-1">
+                        <div>
+                          <h4 className="text-lg font-black text-slate-900 dark:text-white">{brand.name}</h4>
+                          {brand.displayName && brand.displayName !== brand.name && (
+                            <p className="text-[11px] font-bold text-slate-500 mt-0.5">
+                              اسم العرض في البوليصة: {brand.displayName}
+                            </p>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1 shrink-0">
+                          {!brand.isDefault && (
+                            <button
+                              type="button"
+                              onClick={() => handleSetDefaultBrand(brand.id)}
+                              title="تعيين كافتراضي"
+                              className="p-2 text-slate-400 hover:text-amber-500 hover:bg-amber-50 dark:hover:bg-amber-950/30 rounded-xl transition-all cursor-pointer"
+                            >
+                              <Star size={15} />
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() => handleOpenEditBrandModal(brand)}
+                            title="تعديل البراند"
+                            className="p-2 text-slate-400 hover:text-indigo-600 hover:bg-indigo-50 dark:hover:bg-indigo-950/30 rounded-xl transition-all cursor-pointer"
+                          >
+                            <Edit2 size={15} />
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => handleDeleteBrand(brand)}
+                            title="حذف البراند"
+                            className="p-2 text-slate-400 hover:text-rose-600 hover:bg-rose-50 dark:hover:bg-rose-950/30 rounded-xl transition-all cursor-pointer"
+                          >
+                            <Trash2 size={15} />
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div className="p-3 rounded-2xl bg-slate-50 dark:bg-slate-800/60 border border-slate-200/80 dark:border-slate-700/80 flex items-center justify-between gap-2">
+                          <span className="text-[11px] font-bold text-slate-500 flex items-center gap-1.5">
+                            <Building2 size={13} className="text-indigo-500" />
+                            <span>المستودع الافتراضي:</span>
+                          </span>
+                          <span className="text-xs font-black text-slate-900 dark:text-white truncate">
+                            {defaultWh ? defaultWh.name : 'الافتراضي العام للنظام'}
+                          </span>
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          {bostaMap?.brandId ? (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-black px-2.5 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                              <Link2 size={11} />
+                              <span>مربوط ببوسطة: {bostaMap.brandName || brand.name}</span>
+                            </span>
+                          ) : (
+                            <span className="inline-flex items-center gap-1 text-[10px] font-bold px-2.5 py-1 rounded-xl bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                              <span>براند محلي مستقل</span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      ) : (
+        <>
       {/* 1. Executive Hero KPIs Banner */}
       <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4 sm:gap-6">
         <div className="bg-gradient-to-br from-slate-900 to-indigo-950 text-white p-6 rounded-[2rem] shadow-xl relative overflow-hidden border border-indigo-500/20">
@@ -965,6 +1300,24 @@ export const WarehousesTab: React.FC<WarehousesTabProps> = ({
                           <span className="truncate">{w.location}</span>
                         </p>
                       )}
+                      {(() => {
+                        const bostaLoc = getWarehouseBostaLocation(w, settings);
+                        const isExplicitlyLinked = Boolean(w.carrierMappings?.bosta?.locationId);
+                        return (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-1.5">
+                            {isExplicitlyLinked && bostaLoc ? (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[10px] font-black bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800">
+                                <Link2 size={11} />
+                                <span>بوسطة (بيك اب/مرتجع): {bostaLoc.locationName}</span>
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg text-[10px] font-bold bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                                <span>مستودع داخلي مستقل</span>
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
 
                     <div className="flex items-center gap-1 shrink-0 pt-1">
@@ -1278,6 +1631,158 @@ export const WarehousesTab: React.FC<WarehousesTabProps> = ({
           </div>
         )}
       </div>
+        </>
+      )}
+
+      {/* 3.9 Add / Edit Brand Modal Dialog */}
+      <AnimatePresence>
+        {showBrandModal && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/60 backdrop-blur-md animate-in fade-in duration-200">
+            <motion.div
+              initial={{ scale: 0.95, opacity: 0 }}
+              animate={{ scale: 1, opacity: 1 }}
+              exit={{ scale: 0.95, opacity: 0 }}
+              className="bg-white dark:bg-slate-900 w-full max-w-lg rounded-[2.5rem] shadow-2xl border border-slate-200 dark:border-slate-800 overflow-hidden"
+            >
+              <div className="p-6 bg-slate-900 text-white flex justify-between items-center">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 bg-emerald-600 rounded-2xl flex items-center justify-center font-black">
+                    <Store size={20} />
+                  </div>
+                  <div>
+                    <h3 className="text-lg font-black">{editingBrand ? 'تعديل البراند / المتجر' : 'إضافة براند / متجر جديد'}</h3>
+                    <p className="text-xs text-slate-400">حدد الاسم والمستودع الافتراضي وربط شركات الشحن</p>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowBrandModal(false)}
+                  className="w-8 h-8 rounded-full bg-white/10 hover:bg-white/20 flex items-center justify-center text-slate-300 transition-colors cursor-pointer"
+                >
+                  <X size={18} />
+                </button>
+              </div>
+
+              <div className="p-6 space-y-4 max-h-[75vh] overflow-y-auto custom-scrollbar">
+                <div>
+                  <label className="block text-xs font-black text-slate-700 dark:text-slate-300 mb-1.5">
+                    اسم البراند / المتجر <span className="text-rose-500">*</span>
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="مثال: دكتور الصنعة للعدد"
+                    value={brandForm.name || ''}
+                    onChange={(e) => setBrandForm({ ...brandForm, name: e.target.value })}
+                    className="w-full p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl text-sm font-bold text-slate-800 dark:text-white outline-none focus:border-emerald-500 transition-all"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-black text-slate-700 dark:text-slate-300 mb-1.5">
+                    اسم العرض على البوليصة (اختياري)
+                  </label>
+                  <input
+                    type="text"
+                    placeholder="يُترك فارغاً لاستخدام نفس اسم البراند"
+                    value={brandForm.displayName || ''}
+                    onChange={(e) => setBrandForm({ ...brandForm, displayName: e.target.value })}
+                    className="w-full p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl text-sm font-bold text-slate-800 dark:text-white outline-none focus:border-emerald-500 transition-all"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-xs font-black text-slate-700 dark:text-slate-300 mb-1.5">
+                    المستودع الافتراضي للصرف والشحن
+                  </label>
+                  <select
+                    value={brandForm.defaultWarehouseId || ''}
+                    onChange={(e) => setBrandForm({ ...brandForm, defaultWarehouseId: e.target.value || undefined })}
+                    className="w-full p-3 bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-2xl text-sm font-bold text-slate-800 dark:text-white outline-none focus:border-emerald-500 transition-all cursor-pointer"
+                  >
+                    <option value="">-- استخدام المستودع الافتراضي العام --</option>
+                    {(settings.warehouses || []).map((w) => (
+                      <option key={w.id} value={w.id}>
+                        {w.name} {w.isDefault ? '(الافتراضي)' : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <p className="text-[11px] text-slate-500 mt-1 font-medium">
+                    عند اختيار هذا البراند في أي أوردر، سيتم اختيار هذا المستودع تلقائياً للجرد والبيك اب والمرتجع.
+                  </p>
+                </div>
+
+                {bostaBrands.length > 0 && (
+                  <div className="p-4 bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/70 rounded-2xl space-y-2">
+                    <label className="block text-xs font-black text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                      <Link2 size={14} className="text-emerald-600" />
+                      <span>ربط شركات الشحن — براند بوسطة (اختياري)</span>
+                    </label>
+                    <select
+                      value={brandForm.carrierMappings?.bosta?.brandId || ''}
+                      onChange={(e) => {
+                        const selectedId = e.target.value;
+                        const found = bostaBrands.find((b: any) => String(b._id || b.id) === selectedId);
+                        const nextMappings = { ...(brandForm.carrierMappings || {}) };
+                        if (selectedId && found) {
+                          nextMappings.bosta = {
+                            brandId: selectedId,
+                            brandName: found.brandName,
+                            returnLocationId: found.returnLocationId,
+                          };
+                        } else {
+                          delete nextMappings.bosta;
+                        }
+                        setBrandForm({
+                          ...brandForm,
+                          carrierMappings: Object.keys(nextMappings).length > 0 ? nextMappings : undefined,
+                        });
+                      }}
+                      className="w-full p-3 bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-emerald-500 cursor-pointer"
+                    >
+                      <option value="">-- غير مربوط ببوسطة (محلي فقط) --</option>
+                      {bostaBrands.map((bb: any) => (
+                        <option key={bb._id || bb.id} value={bb._id || bb.id}>
+                          {bb.brandName}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                )}
+
+                <label className="flex items-center gap-3 p-3.5 bg-slate-50 dark:bg-slate-800/60 border border-slate-200 dark:border-slate-700 rounded-2xl cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(brandForm.isDefault)}
+                    onChange={(e) => setBrandForm({ ...brandForm, isDefault: e.target.checked })}
+                    className="w-5 h-5 rounded text-emerald-600 focus:ring-0 cursor-pointer"
+                  />
+                  <div>
+                    <span className="text-xs font-black text-slate-800 dark:text-white block">تعيين كبراند افتراضي للأوردرات الجديدة</span>
+                    <span className="text-[10px] text-slate-500 font-bold block">يُختار تلقائياً عند فتح شاشة إنشاء أوردر جديد.</span>
+                  </div>
+                </label>
+              </div>
+
+              <div className="p-5 bg-slate-50 dark:bg-slate-800/80 border-t border-slate-200 dark:border-slate-800 flex justify-end gap-3">
+                <button
+                  type="button"
+                  onClick={() => setShowBrandModal(false)}
+                  className="px-6 py-3 rounded-2xl text-xs font-black bg-slate-200 dark:bg-slate-700 text-slate-700 dark:text-slate-300 hover:bg-slate-300 transition-all cursor-pointer"
+                >
+                  إلغاء
+                </button>
+                <button
+                  type="button"
+                  onClick={handleSaveBrand}
+                  className="px-8 py-3 rounded-2xl text-xs font-black bg-emerald-600 hover:bg-emerald-500 text-white shadow-lg shadow-emerald-600/20 transition-all cursor-pointer"
+                >
+                  {editingBrand ? 'حفظ التعديلات' : 'إضافة البراند'}
+                </button>
+              </div>
+            </motion.div>
+          </div>
+        )}
+      </AnimatePresence>
 
       {/* 4. Add / Edit Warehouse Modal Dialog */}
       <AnimatePresence>
@@ -1445,6 +1950,61 @@ export const WarehousesTab: React.FC<WarehousesTabProps> = ({
                       })}
                     </div>
                   </div>
+                </div>
+
+                {/* Carrier Mapping Layer (Decoupled from core warehouse) */}
+                <div className="p-4 bg-emerald-50/60 dark:bg-emerald-950/20 border border-emerald-200 dark:border-emerald-800/70 rounded-2xl space-y-2.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <label className="text-xs font-black text-emerald-900 dark:text-emerald-200 flex items-center gap-1.5">
+                      <Link2 size={14} className="text-emerald-600" />
+                      <span>ربط شركات الشحن — موقع بوسطة (بيك اب ومرتجع)</span>
+                    </label>
+                    <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400">اختياري</span>
+                  </div>
+                  {bostaLocations.length > 0 ? (
+                    <select
+                      value={newWarehouse.carrierMappings?.bosta?.locationId || ''}
+                      onChange={(e) => {
+                        const locId = e.target.value;
+                        const locObj = bostaLocations.find((l) => getBostaLocationId(l) === locId);
+                        const nextMappings = { ...(newWarehouse.carrierMappings || {}) };
+                        if (locId && locObj) {
+                          nextMappings.bosta = {
+                            locationId: locId,
+                            locationName: getBostaLocationName(locObj),
+                            city: locObj.city || locObj.address?.city?.name || undefined,
+                            syncedAt: new Date().toISOString(),
+                          };
+                        } else {
+                          delete nextMappings.bosta;
+                        }
+                        setNewWarehouse({
+                          ...newWarehouse,
+                          carrierMappings: Object.keys(nextMappings).length > 0 ? nextMappings : undefined,
+                        });
+                      }}
+                      className="w-full p-3 bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 rounded-xl text-xs font-bold text-slate-800 dark:text-white outline-none focus:border-emerald-500 cursor-pointer"
+                    >
+                      <option value="">-- مستودع داخلي مستقل (غير مربوط ببوسطة) --</option>
+                      {bostaLocations.map((loc) => {
+                        const id = getBostaLocationId(loc);
+                        const name = getBostaLocationName(loc);
+                        const city = loc.city || loc.address?.city?.name;
+                        return (
+                          <option key={id} value={id}>
+                            {name}{city ? ` (${city})` : ''}
+                          </option>
+                        );
+                      })}
+                    </select>
+                  ) : (
+                    <p className="text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                      لا توجد مواقع مسحوبة من بوسطة حالياً — سيعمل هذا المستودع داخلياً بشكل مستقل ويمكنك ربطه لاحقاً في أي وقت.
+                    </p>
+                  )}
+                  <p className="text-[10px] font-medium text-emerald-800/80 dark:text-emerald-300/80">
+                    عند اختيار هذا المستودع في أي أوردر، يتم استخدام هذا الموقع تلقائياً للبيك اب والمرتجع معاً في بوسطة.
+                  </p>
                 </div>
 
                 {/* Set default toggle */}

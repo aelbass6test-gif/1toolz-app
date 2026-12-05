@@ -3112,11 +3112,49 @@ export const AppComponent = () => {
             }
         };
 
+        const handleOrderSyncUpdateEvent = (e: Event) => {
+            const { storeId, orderId, orderNumber, patch } = (e as CustomEvent)?.detail || {};
+            const targetStoreId = storeId || activeStoreId;
+            if (!targetStoreId || !patch || (!orderId && !orderNumber)) return;
+            setAllStoresData(p => {
+                const storeBucket = p[targetStoreId];
+                if (!storeBucket || !Array.isArray(storeBucket.orders)) return p;
+                let changed = false;
+                const nextOrders = storeBucket.orders.map(o => {
+                    const matched =
+                        (orderId && o.id === orderId) ||
+                        (orderNumber && String(o.orderNumber) === String(orderNumber));
+                    if (!matched) return o;
+                    changed = true;
+                    return {
+                        ...o,
+                        ...patch,
+                        ...(patch.confirmItSync
+                            ? { confirmItSync: { ...(o.confirmItSync || {}), ...patch.confirmItSync } }
+                            : {}),
+                        ...(patch.akkedSync
+                            ? { akkedSync: { ...(o.akkedSync || {}), ...patch.akkedSync } }
+                            : {}),
+                    };
+                });
+                if (!changed) return p;
+                return {
+                    ...p,
+                    [targetStoreId]: {
+                        ...storeBucket,
+                        orders: nextOrders
+                    }
+                };
+            });
+        };
+
         window.addEventListener('NAVIGATE_TO_ORDER', handleNavToOrder);
         window.addEventListener('UPDATE_ORDER_STATUS_EVENT', handleStatusUpdateEvent);
+        window.addEventListener('UPDATE_ORDER_SYNC_EVENT', handleOrderSyncUpdateEvent);
         return () => {
             window.removeEventListener('NAVIGATE_TO_ORDER', handleNavToOrder);
             window.removeEventListener('UPDATE_ORDER_STATUS_EVENT', handleStatusUpdateEvent);
+            window.removeEventListener('UPDATE_ORDER_SYNC_EVENT', handleOrderSyncUpdateEvent);
         };
     }, [activeStoreId, isEmployeeSession, navigate]);
 

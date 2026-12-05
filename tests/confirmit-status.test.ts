@@ -2,6 +2,11 @@ import assert from 'node:assert/strict';
 import {
   applyConfirmItRemoteState,
   canAutoSyncConfirmItStatuses,
+  CONFIRMIT_GENERIC_CANCEL_REASON,
+  enrichConfirmItRemoteOrderDetail,
+  extractConfirmItCancellationReason,
+  extractConfirmItHelpRequest,
+  fetchConfirmItDashboardOrdersMap,
   getActiveConfirmationProvider,
   hasPendingConfirmItOrders,
   isConfirmItLoginOrRedirectResponse,
@@ -13,9 +18,12 @@ import {
   redactConfirmItForStorefrontSettings,
   redactConfirmItSessionCookieForClient,
   resolveConfirmItConfigFromSettings,
+  resolveOrderConfirmationState,
   timingSafeSecretEqual,
   withConfirmItAutoSyncLock,
 } from '../utils/confirmit';
+import { buildOrder360Dossier } from '../utils/orderOperations360';
+import { cancelPrePickupWaybillAndRefund } from '../utils/carrierPrePickupCancel';
 import { handleConfirmIt } from '../cloudflare-worker/src/confirmit';
 
 assert.equal(normalizeConfirmItStatus('Confirmed'), 'confirmed');
@@ -405,4 +413,364 @@ assert.equal(mergedAfterBrowserSave.confirmItConfig.sessionCookie, 'sessionid=su
 assert.equal(mergedAfterBrowserSave.confirmItConfig.callbackSecret, 'cb_secret_123');
 assert.equal(mergedAfterBrowserSave.confirmItConfig.confirmedStatus, 'مؤكد');
 
+// 4) Pre-pickup Bosta waybill cancellation + auto-terminate + wallet/points refund + stuck order healing
+const prePickupBostaOrder = {
+  id: 'ord-pre-pickup-1',
+  orderNumber: '727770',
+  status: 'تم_الارسال',
+  shippingCompany: 'بوسطة',
+  waybillNumber: '940933955',
+  bostaTrackingNumber: '940933955',
+  bostaDeliveryId: 'bosta_del_55',
+  bostaStatusCode: 10,
+  shippingAndInsuranceDeducted: true,
+  inspectionFeeDeducted: true,
+  confirmItSync: { status: 'sent', orderNumberSent: '727770' },
+};
+const prePickupCancelTransition = applyConfirmItRemoteState(
+  prePickupBostaOrder,
+  { id: 201, status: 'تم الإلغاء', cancellation_reason: 'مش عاوز الأوردر' },
+  defaultWorkflow,
+  '2026-12-04T11:00:00.000Z',
+  '727770',
+  10,
+);
+assert.equal(prePickupCancelTransition.changed, true);
+assert.equal(prePickupCancelTransition.updatedOrder.status, 'ملغي');
+assert.equal(prePickupCancelTransition.shouldAutoCancelCarrier, true);
+
+const storeWithWalletDeductions: any = {
+  id: 'store-wh',
+  settings: {
+    bostaConfig: { apiKey: 'bosta_test_key', environment: 'production' },
+  },
+  wallet: {
+    balance: 872.11,
+    transactions: [
+      { id: 'ship_ord-pre-pickup-1', type: 'سحب', amount: 100, category: 'shipping', status: 'completed', orderId: 'ord-pre-pickup-1', orderNumber: '727770' },
+      { id: 'vat_ord-pre-pickup-1', type: 'سحب', amount: 15.71, category: 'vat', status: 'completed', orderId: 'ord-pre-pickup-1', orderNumber: '727770' },
+      { id: 'insure_ord-pre-pickup-1', type: 'سحب', amount: 5.18, category: 'insurance', status: 'completed', orderId: 'ord-pre-pickup-1', orderNumber: '727770' },
+      { id: 'insp_expense_ord-pre-pickup-1', type: 'سحب', amount: 7, category: 'inspection', status: 'completed', orderId: 'ord-pre-pickup-1', orderNumber: '727770' },
+    ],
+  },
+};
+
+const terminatedRequests: Array<{ url: string; method: string }> = [];
+const mockTerminateFetch: typeof fetch = async (input: any, init?: RequestInit) => {
+  terminatedRequests.push({ url: String(input), method: String(init?.method || 'GET') });
+  return new Response(JSON.stringify({ success: true, message: 'Terminated' }), {
+    status: 200,
+    headers: { 'Content-Type': 'application/json' },
+  });
+};
+
+const cancelAndRefundRes = await cancelPrePickupWaybillAndRefund(
+  prePickupCancelTransition.updatedOrder,
+  storeWithWalletDeductions,
+  {
+    sourceLabel: 'Confirm It Bot',
+    nowIso: '2026-12-04T11:01:00.000Z',
+    previousStatusBeforeCancel: 'تم_الارسال',
+    fetchImpl: mockTerminateFetch,
+    suffix: 'test_1',
+  },
+);
+assert.equal(cancelAndRefundRes.terminated, true);
+assert.equal(cancelAndRefundRes.carrierName, 'بوسطة');
+assert.equal(cancelAndRefundRes.cancelledWaybill, '940933955');
+assert.equal(cancelAndRefundRes.order.status, 'ملغي');
+assert.equal(cancelAndRefundRes.order.waybillNumber, '');
+assert.equal(cancelAndRefundRes.order.bostaTrackingNumber, '');
+assert.equal(cancelAndRefundRes.order.bostaDeliveryId, '');
+assert.equal(cancelAndRefundRes.order.bostaTerminatedBeforePickup, true);
+assert.equal(cancelAndRefundRes.order.bostaStatusCode, 49);
+assert.equal(cancelAndRefundRes.walletRefundedAmount, 127.89);
+assert.equal(storeWithWalletDeductions.wallet.balance, 1000);
+assert.equal(terminatedRequests.length, 1);
+assert.match(terminatedRequests[0].url, /\/api\/v2\/deliveries\/business\/bosta_del_55\/terminate$/);
+assert.equal(terminatedRequests[0].method, 'DELETE');
+
+// Re-running refund on the same store must stay 100% idempotent
+const repeatRefundRes = await cancelPrePickupWaybillAndRefund(
+  cancelAndRefundRes.order,
+  storeWithWalletDeductions,
+  {
+    sourceLabel: 'Confirm It Bot',
+    nowIso: '2026-12-04T11:02:00.000Z',
+    fetchImpl: mockTerminateFetch,
+    suffix: 'test_repeat',
+  },
+);
+assert.equal(repeatRefundRes.walletRefundedAmount, 0);
+assert.equal(storeWithWalletDeductions.wallet.balance, 1000);
+
+// Already picked-up Bosta shipment (bostaStatusCode: 21) must preserve status & NOT auto-cancel
+const pickedUpTransition = applyConfirmItRemoteState(
+  {
+    ...prePickupBostaOrder,
+    id: 'ord-picked-up-1',
+    orderNumber: '727771',
+    bostaStatusCode: 21,
+  },
+  { id: 202, status: 'تم الإلغاء' },
+  defaultWorkflow,
+  '2026-12-04T11:05:00.000Z',
+  '727771',
+  11,
+);
+assert.equal(pickedUpTransition.updatedOrder.status, 'تم_الارسال');
+assert.equal(pickedUpTransition.preservedCarrierIncrement, 1);
+assert.equal(pickedUpTransition.shouldAutoCancelCarrier, false);
+
+// Stuck order with remoteStatus='cancelled' and status='قيد_التنفيذ' heals automatically on next Confirm It sync
+const stuckCancelledHeal = applyConfirmItRemoteState(
+  {
+    id: 'ord-727762',
+    orderNumber: '727762',
+    status: 'قيد_التنفيذ',
+    confirmItSync: { status: 'sent', remoteStatus: 'cancelled' },
+  },
+  { id: 203, status: 'cancelled' },
+  defaultWorkflow,
+  '2026-12-04T11:10:00.000Z',
+  '727762',
+  12,
+);
+assert.equal(stuckCancelledHeal.changed, true);
+assert.equal(stuckCancelledHeal.updatedOrder.status, 'ملغي');
+assert.equal(stuckCancelledHeal.updatedOrder.cancelledVia, 'Confirm It');
+
+// 5) Help requested via timeline/events while order status is still pending ("مستني")
+const pendingWithHelpTimeline = {
+  id: 401,
+  status: 'مستني',
+  events: [
+    { type: 'order_created', title: 'الأوردر اتعمل', created_at: '2026-12-05T05:50:00.000Z' },
+    { type: 'whatsapp_sent', title: 'رسالة التأكيد اتبعتت', created_at: '2026-12-05T05:50:10.000Z' },
+    { type: 'customer_help', title: 'العميل طلب مساعدة على واتساب', created_at: '2026-12-05T05:50:30.000Z' },
+  ],
+};
+const helpDetected = extractConfirmItHelpRequest(pendingWithHelpTimeline);
+assert.equal(helpDetected.helpRequested, true);
+assert.equal(helpDetected.helpRequestedAt, '2026-12-05T05:50:30.000Z');
+assert.match(String(helpDetected.helpMessage), /مساعدة/);
+
+const helpTransition = applyConfirmItRemoteState(
+  {
+    id: 'ord-help-4',
+    orderNumber: '4',
+    status: 'قيد_التنفيذ',
+    confirmItSync: { status: 'sent', remoteStatus: 'pending', confirmItOrderId: 401 },
+  },
+  pendingWithHelpTimeline,
+  defaultWorkflow,
+  '2026-12-05T05:51:00.000Z',
+  '4',
+  13,
+);
+assert.equal(helpTransition.changed, true);
+assert.equal(helpTransition.updatedOrder.status, 'في_انتظار_المكالمة');
+assert.equal(helpTransition.updatedOrder.confirmItSync.helpRequested, true);
+assert.equal(helpTransition.updatedOrder.confirmItSync.remoteStatus, 'pending');
+assert.match(String(helpTransition.updatedOrder.notes), /طلب العميل المساعدة/);
+
+// 6) Two-step WhatsApp cancellation: Step 1 cancel with no reason -> Step 2 customer submits reason later
+const step1Cancel = applyConfirmItRemoteState(
+  {
+    id: 'ord-cancel-2step',
+    orderNumber: '727780',
+    status: 'قيد_التنفيذ',
+    confirmItSync: { status: 'sent', remoteStatus: 'pending', confirmItOrderId: 501 },
+  },
+  { id: 501, status: 'اتلغى', responded_at: '2026-12-05T06:00:00.000Z' },
+  defaultWorkflow,
+  '2026-12-05T06:00:05.000Z',
+  '727780',
+  14,
+);
+assert.equal(step1Cancel.changed, true);
+assert.equal(step1Cancel.updatedOrder.status, 'ملغي');
+assert.equal(step1Cancel.updatedOrder.cancellationReason, CONFIRMIT_GENERIC_CANCEL_REASON);
+// Freshly cancelled order without custom reason stays eligible for short-window polling
+assert.equal(
+  hasPendingConfirmItOrders([step1Cancel.updatedOrder], Date.parse('2026-12-05T06:05:00.000Z')),
+  true,
+);
+
+const step2LateReason = applyConfirmItRemoteState(
+  step1Cancel.updatedOrder,
+  {
+    id: 501,
+    status: 'اتلغى',
+    responded_at: '2026-12-05T06:02:00.000Z',
+    cancel_reason: 'السعر غالي ومش هقدر استلم دلوقتي',
+  },
+  defaultWorkflow,
+  '2026-12-05T06:02:10.000Z',
+  '727780',
+  15,
+);
+assert.equal(step2LateReason.changed, true);
+assert.equal(step2LateReason.updatedOrder.cancellationReason, 'السعر غالي ومش هقدر استلم دلوقتي');
+assert.equal(step2LateReason.updatedOrder.confirmItSync.cancellationReason, 'السعر غالي ومش هقدر استلم دلوقتي');
+assert.match(String(step2LateReason.updatedOrder.notes), /السعر غالي ومش هقدر استلم دلوقتي/);
+// Once the customer reason is captured, polling stops
+assert.equal(
+  hasPendingConfirmItOrders([step2LateReason.updatedOrder], Date.parse('2026-12-05T06:05:00.000Z')),
+  false,
+);
+
+// Extract cancellation reason from timeline event text ("سبب الإلغاء: ...")
+assert.equal(
+  extractConfirmItCancellationReason({
+    status: 'cancelled',
+    timeline: [
+      { type: 'cancel_reason', message: 'سبب الإلغاء: طلبت المنتج بالغلط' },
+    ],
+  }),
+  'طلبت المنتج بالغلط',
+);
+
+// 7) SSRF-safe dashboard list & detail enrichment merges support_requested, cancellation_reason & journey.timeline
+const dashCalls: string[] = [];
+const dashMap = await fetchConfirmItDashboardOrdersMap({
+  ordersEndpointUrl: 'https://www.confirmit-eg.com/api/brands/testbrand/orders/',
+  sessionCookie: 'sessionid=abc',
+  fetchImpl: async (input: any) => {
+    dashCalls.push(String(input));
+    return new Response(
+      JSON.stringify({
+        orders: [
+          { id: 352840, external_id: '4', status: 'pending', support_requested: true, cancellation_reason: '' },
+          { id: 339646, external_id: '727763', status: 'cancelled', support_requested: false, cancellation_reason: 'طلبت بالغلط' },
+        ],
+        has_more: false,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  },
+});
+assert.equal(dashCalls.length, 1);
+assert.equal(dashCalls[0], 'https://www.confirmit-eg.com/api/dashboard/orders/?offset=0');
+assert.equal(dashMap.byId.get('352840')?.support_requested, true);
+assert.equal(dashMap.byExternalId.get('727763')?.cancellation_reason, 'طلبت بالغلط');
+
+const detailCalls: string[] = [];
+const probeState = { mode: 'unknown' as const, fetchedCount: 0 };
+const enriched = await enrichConfirmItRemoteOrderDetail({
+  remote: { id: 401, external_id: '4', status: 'pending' },
+  ordersEndpointUrl: 'https://www.confirmit-eg.com/api/brands/testbrand/orders/',
+  sessionCookie: 'sessionid=abc',
+  probeState,
+  fetchImpl: async (input: any) => {
+    detailCalls.push(String(input));
+    return new Response(
+      JSON.stringify({
+        order: { id: 401, number: '4', status: 'pending', support_requested: true, cancellation_reason: '' },
+        journey: {
+          outcome: { at: '2026-12-05T05:50:21.000Z' },
+          timeline: [{ at: '2026-12-05T05:50:21.000Z', title: 'Customer asked for support on WhatsApp' }],
+        },
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  },
+});
+assert.equal(detailCalls.length, 1);
+assert.equal(detailCalls[0], 'https://www.confirmit-eg.com/api/dashboard/orders/401/detail/');
+assert.equal(extractConfirmItHelpRequest(enriched).helpRequested, true);
+
+// Non-allowlisted host must never be fetched
+let blockedCalled = false;
+await enrichConfirmItRemoteOrderDetail({
+  remote: { id: 401, status: 'pending' },
+  ordersEndpointUrl: 'https://evil.example/api/brands/test/orders/',
+  probeState: { mode: 'unknown', fetchedCount: 0 },
+  fetchImpl: async () => {
+    blockedCalled = true;
+    return new Response('{}', { status: 200 });
+  },
+});
+assert.equal(blockedCalled, false);
+
+// 8) resolveOrderConfirmationState & buildOrder360Dossier regression tests (Order #4: sent -> help -> cancelled)
+const cancelledAfterHelpOrder: any = {
+  id: 'ord-4',
+  orderNumber: '4',
+  customerName: 'عبده سعيد',
+  customerPhone: '01003296123',
+  status: 'ملغي',
+  totalPrice: 980,
+  productPrice: 875,
+  shippingFee: 100,
+  cancellationReason: 'غيّرت رأيي',
+  cancelledVia: 'Confirm It',
+  confirmItSync: {
+    status: 'sent',
+    sentAt: '2026-12-05T05:50:00.000Z',
+    confirmItOrderId: 352840,
+    remoteStatus: 'cancelled',
+    helpRequested: true,
+    helpRequestedAt: '2026-12-05T05:50:30.000Z',
+    cancellationReason: 'غيّرت رأيي',
+    remoteUpdatedAt: '2026-12-05T06:00:00.000Z',
+  },
+  auditLogs: [
+    { id: 'a1', action: 'إرسال إلى Confirm It', details: 'تم إرسال الطلب عبر Confirm It', timestamp: '2026-12-05T05:50:00.000Z' },
+    { id: 'a2', action: 'إلغاء تلقائي عبر Confirm It', details: 'تم الإلغاء عبر Confirm It', timestamp: '2026-12-05T06:00:00.000Z' },
+  ],
+};
+const stateCancelledHelp = resolveOrderConfirmationState(cancelledAfterHelpOrder);
+assert.equal(stateCancelledHelp.status, 'cancelled');
+assert.equal(stateCancelledHelp.isConfirmed, false);
+assert.equal(stateCancelledHelp.isCancelled, true);
+assert.equal(stateCancelledHelp.helpRequested, true);
+assert.equal(stateCancelledHelp.label, '✕ ملغي عبر Confirm It');
+assert.equal(stateCancelledHelp.sublabel, 'طلب مساعدة ثم ألغى — غيّرت رأيي');
+assert.equal(stateCancelledHelp.automatedSendsCount, 1);
+
+const dossierOrder4 = buildOrder360Dossier({ order: cancelledAfterHelpOrder });
+assert.equal(dossierOrder4.financials.trueNetProfit, 0);
+assert.equal(dossierOrder4.financials.grossCod, 0);
+assert.equal(dossierOrder4.lifecycleSteps[0].alert, true);
+assert.equal(dossierOrder4.lifecycleSteps[0].label.includes('ملغي'), true);
+assert.equal(dossierOrder4.timeline.some((ev) => ev.id === 'tl_confirmit_help_ord-4'), true);
+assert.equal(
+  dossierOrder4.timeline.some((ev) => ev.id === 'tl_confirmit_res_ord-4' && String(ev.subtitle).includes('غيّرت رأيي')),
+  true,
+);
+
+// Sent & waiting with "Confirm It" in auditLogs must NEVER resolve as confirmed
+const sentWaitingOrder: any = {
+  id: 'ord-wait',
+  status: 'قيد_التنفيذ',
+  confirmItSync: { status: 'sent', sentAt: '2026-12-05T05:50:00.000Z', remoteStatus: 'pending' },
+  auditLogs: [{ id: 'w1', action: 'إرسال إلى Confirm It', details: 'تم إرسال رسالة Confirm It', timestamp: '2026-12-05T05:50:00.000Z' }],
+};
+const stateWaiting = resolveOrderConfirmationState(sentWaitingOrder);
+assert.equal(stateWaiting.status, 'waiting');
+assert.equal(stateWaiting.isConfirmed, false);
+
+// Active help request while pending resolves to help_requested (not confirmed)
+const activeHelpOrder: any = {
+  ...sentWaitingOrder,
+  status: 'في_انتظار_المكالمة',
+  confirmItSync: { ...sentWaitingOrder.confirmItSync, helpRequested: true },
+};
+const stateHelp = resolveOrderConfirmationState(activeHelpOrder);
+assert.equal(stateHelp.status, 'help_requested');
+assert.equal(stateHelp.isConfirmed, false);
+
+// Truly confirmed resolves to confirmed
+const confirmedOrder: any = {
+  id: 'ord-ok',
+  status: 'مؤكد',
+  confirmItSync: { status: 'sent', sentAt: '2026-12-05T05:50:00.000Z', remoteStatus: 'confirmed' },
+};
+const stateConfirmed = resolveOrderConfirmationState(confirmedOrder);
+assert.equal(stateConfirmed.status, 'confirmed');
+assert.equal(stateConfirmed.isConfirmed, true);
+assert.equal(stateConfirmed.label, '✓ مؤكد عبر Confirm It');
+
 console.log('Confirm It status tests passed.');
+

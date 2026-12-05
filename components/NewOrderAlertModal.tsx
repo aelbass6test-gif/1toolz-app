@@ -136,7 +136,22 @@ export const NewOrderAlertModal: React.FC<NewOrderAlertModalProps> = ({
 
   if (!currentOrder) return null;
 
-  const total = (currentOrder.productPrice || 0) + (currentOrder.shippingFee || 0) - (currentOrder.discount || 0);
+  const hasManualOverride =
+    currentOrder.totalAmountOverride !== undefined &&
+    currentOrder.totalAmountOverride !== null &&
+    !Number.isNaN(Number(currentOrder.totalAmountOverride));
+  const calculatedBaseTotal = Math.max(
+    0,
+    (currentOrder.productPrice || 0) +
+      (currentOrder.shippingFee || 0) -
+      (currentOrder.discount || 0) -
+      (currentOrder.advancePayment || 0)
+  );
+  const total = hasManualOverride
+    ? Number(currentOrder.totalAmountOverride)
+    : typeof currentOrder.totalPrice === 'number' && !Number.isNaN(currentOrder.totalPrice)
+    ? currentOrder.totalPrice
+    : calculatedBaseTotal;
   const items = currentOrder.items || [];
   const cleanPhone = (currentOrder.customerPhone || '').replace(/\D/g, '');
   const waPhone = cleanPhone.startsWith('0') ? '2' + cleanPhone : cleanPhone;
@@ -351,6 +366,20 @@ export const NewOrderAlertModal: React.FC<NewOrderAlertModalProps> = ({
                 <div className="flex items-center justify-between font-bold text-rose-600 dark:text-rose-400">
                   <span>الخصم:</span>
                   <span className="font-mono">-{(currentOrder.discount || 0).toLocaleString()} ج.م</span>
+                </div>
+              )}
+              {Number(currentOrder.advancePayment) > 0 && (
+                <div className="flex items-center justify-between font-bold text-indigo-600 dark:text-indigo-400">
+                  <span>دفعة مقدمة / عربون:</span>
+                  <span className="font-mono">-{(currentOrder.advancePayment || 0).toLocaleString()} ج.م</span>
+                </div>
+              )}
+              {hasManualOverride && (
+                <div className="flex items-center justify-between font-bold text-amber-700 dark:text-amber-300 text-[11px]">
+                  <span>تعديل / تقفيل تحصيل يدوي:</span>
+                  <span className="truncate max-w-[60%]">
+                    {(currentOrder as any).totalAmountOverrideReason || 'مبلغ تحصيل ثابت'}
+                  </span>
                 </div>
               )}
               <div className="pt-2 border-t border-emerald-500/20 flex items-center justify-between text-emerald-700 dark:text-emerald-300 font-black text-sm sm:text-base">

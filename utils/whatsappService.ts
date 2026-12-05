@@ -1,4 +1,5 @@
 import { Order, Settings, WhatsAppConfig } from '../types';
+import { isWhatsAppApiEnabled } from './confirmit';
 
 /**
  * دالة مساعدة لتوحيد وتنظيف أرقام الهواتف المتوافقة مع WhatsApp
@@ -265,7 +266,11 @@ ${reason ? `📌 سبب الإلغاء: ${reason}\n` : ''}
       }));
     }
 
-    // 2. إذا لم يكن هناك سجل سابق، نقوم بتوليد تسلسل المحادثة التلقائي الواقعي للطلب بناءً على حالته وتاريخه
+    // 2. إذا لم يكن هناك سجل سابق وتطبيق الواتساب API غير مربوط، لا نقوم بتوليد رسائل وهمية
+    if (!isWhatsAppApiEnabled(settings)) {
+      return [];
+    }
+
     const chat: any[] = [];
     const baseDate = new Date(order.date || order.createdAt || Date.now());
     const store = storeName || (settings as any)?.storeName || (settings as any)?.general?.storeName || 'المتجر';

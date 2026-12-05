@@ -193,7 +193,7 @@ const CreateDropshippingOrderPage: React.FC<CreateDropshippingOrderPageProps> = 
             weight: totalWeight,
             productName: productNames,
             storeId: activeStore?.id || '',
-            createdBy: currentUser?.fullName || 'النظام'
+            createdBy: currentUser?.fullName || (currentUser as any)?.name || currentUser?.email || currentUser?.phone || 'مدير المتجر'
         };
 
         const creditAmount = orderData.creditAmount || 0;
@@ -303,13 +303,32 @@ const CreateDropshippingOrderPage: React.FC<CreateDropshippingOrderPageProps> = 
             });
         }
 
+        const creatorDisplayName =
+            orderToAdd.createdBy ||
+            currentUser?.fullName ||
+            (currentUser as any)?.name ||
+            currentUser?.email ||
+            currentUser?.phone ||
+            'مدير المتجر';
+        const creationIso = orderToAdd.date || new Date().toISOString();
+        const initialCreationLog = {
+            id: `audit_create_${Date.now()}`,
+            action: 'إنشاء الأوردر',
+            details: `تم إنشاء الطلب #${orderToAdd.orderNumber || id.slice(0, 6)} للعميل ${orderToAdd.customerName || '—'} (${orderToAdd.customerPhone || '—'}) بقيمة تحصيل ${Math.round(finalCollectedTotal).toLocaleString()} ج.م — شركة الشحن: ${orderToAdd.shippingCompany || 'بوسطة'}`,
+            timestamp: creationIso,
+            userEmail: creatorDisplayName,
+            userName: creatorDisplayName,
+        };
+
         const orderWithId: Order = { 
             ...orderToAdd, 
             id,
-            date: orderToAdd.date || new Date().toISOString(),
+            createdBy: creatorDisplayName,
+            date: creationIso,
             updatedAt: new Date().toISOString(),
             totalPrice: Math.round(finalCollectedTotal),
-            advancePaymentHistory: advanceHistory.length > 0 ? advanceHistory : undefined
+            advancePaymentHistory: advanceHistory.length > 0 ? advanceHistory : undefined,
+            auditLogs: [initialCreationLog, ...(Array.isArray(orderToAdd.auditLogs) ? orderToAdd.auditLogs : [])]
         } as Order;
 
         const senderInfo = (orderWithId as any).advancePaymentSenderDetails ? ` | بيانات المحول: ${(orderWithId as any).advancePaymentSenderDetails}` : '';

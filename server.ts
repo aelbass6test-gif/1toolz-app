@@ -17,8 +17,58 @@ import { handleNativeWhatsAppWebhook } from "./cloudflare-worker/src/whatsappWeb
 import { handleOmnichannelAutoApi, handleOmnichannelMetaWebhook, processWhatsAppAutoReply } from "./cloudflare-worker/src/omnichannelAuto";
 import { registerServerStoreDataAdapter } from "./services/orderQuotaLedgerService";
 
+import crypto from "crypto";
 import { trimTrailingSlash } from "hono/trailing-slash";
-import { appendShippingTimeline, buildEventKey, deriveDeliveryAttemptsCount, getEventAt, mapBostaStatus, mapTurboStatus, shouldApplyShippingUpdate } from './utils/shippingStatus';
+import { appendShippingTimeline, buildEventKey, deriveDeliveryAttemptsCount, getEventAt, hasBostaShipmentBeenPickedUp, hasRealOrderWaybill, isCustomerReturnPickupType, isExchangeDeliveryType, mapBostaStatus, mapTurboStatus, shouldApplyShippingUpdate, unwrapBostaDeliveryType } from './utils/shippingStatus';
+import { cancelPrePickupWaybillAndRefund } from './utils/carrierPrePickupCancel';
+import { formatArabicPromiseDate, translateBostaExceptionCode } from './utils/trackingHelpers';
+import {
+  extractCanonicalGovernorateFromText,
+  findBostaOutOfCoverageMatches,
+  findLiveBostaUnavailableDistrictMatches,
+  mergeBostaCoverageAreas,
+  normalizeArabicGeoText,
+  resolveCanonicalGovernorate,
+} from './utils/bostaOutOfCoverage';
+
+function flattenServerBostaDistrictsList(rawList: any[]): any[] {
+  if (!Array.isArray(rawList)) return [];
+  const flattened: any[] = [];
+  for (const item of rawList) {
+    if (!item || typeof item !== "object") continue;
+    if (Array.isArray(item.districts)) {
+      const cityId = item.cityId || item._id || item.id || "";
+      const cityName = item.cityName || item.name || "";
+      const cityOtherName = item.cityOtherName || item.nameAr || item.cityNameAr || "";
+      for (const dist of item.districts) {
+        if (!dist || typeof dist !== "object") continue;
+        flattened.push({
+          ...dist,
+          _id: dist._id || dist.districtId || dist.id || "",
+          districtId: dist.districtId || dist._id || dist.id || "",
+          cityId: dist.cityId || cityId,
+          cityName: dist.cityName || cityName,
+          cityOtherName: dist.cityOtherName || cityOtherName,
+          cityNameAr: dist.cityNameAr || cityOtherName || cityName,
+          districtName: dist.districtName || dist.name || "",
+          districtNameAr: dist.districtNameAr || dist.districtOtherName || dist.nameAr || dist.districtName || dist.name || "",
+          zoneName: dist.zoneName || "",
+          zoneNameAr: dist.zoneNameAr || dist.zoneOtherName || dist.zoneName || "",
+        });
+      }
+    } else {
+      flattened.push({
+        ...item,
+        _id: item._id || item.districtId || item.id || "",
+        districtId: item.districtId || item._id || item.id || "",
+        cityNameAr: item.cityNameAr || item.cityOtherName || item.cityName || "",
+        districtNameAr: item.districtNameAr || item.districtOtherName || item.nameAr || item.districtName || item.name || "",
+        zoneNameAr: item.zoneNameAr || item.zoneOtherName || item.zoneName || "",
+      });
+    }
+  }
+  return flattened;
+}
 import {
   confirmOrderWithQuotaAndFee,
   activateMerchantManagerPlan,
@@ -32,10 +82,16 @@ import { ensureMysqlTables, query as mysqlQuery, getMysqlPool } from "./services
 import {
   applyConfirmItRemoteState,
   buildConfirmItOrderPayload,
+  enrichConfirmItRemoteOrderDetail,
+  extractConfirmItCancellationReason,
+  extractConfirmItEventsArray,
+  extractConfirmItHelpRequest,
+  fetchConfirmItDashboardOrdersMap,
   generateConfirmItSecretHex,
   isConfirmItEnabled,
   isConfirmItLoginOrRedirectResponse,
   isConfirmItTerminalOrderStatus,
+  isGenericConfirmItCancellationReason,
   isOrderPaidOnlineForConfirmIt,
   maskConfirmItTarget,
   mergePreservedConfirmItSecrets,
@@ -45,8 +101,21 @@ import {
   resolveConfirmItConfigFromSettings,
   resolveConfirmItTarget,
   signInConfirmItSession,
-  timingSafeSecretEqual
+  timingSafeSecretEqual,
+  type ConfirmItDetailProbeState
 } from "./utils/confirmit";
+import {
+  applyAkkedInboundState,
+  buildAkkedPayload as buildSharedAkkedPayload,
+  generateAkkedCallbackSecretHex,
+  isAkkedWebhookUrl as isSharedAkkedWebhookUrl,
+  isOrderPaidOnlineForAkked,
+  mergePreservedAkkedSecrets,
+  normalizeAkkedUrl as normalizeSharedAkkedUrl,
+  redactAkkedForStorefrontSettings,
+  resolveAkkedConfigFromSettings,
+  verifyAkkedWebhookSecret
+} from "./utils/akked";
 
 let _geminiClient: GoogleGenAI | null = null;
 function getGeminiClient(): GoogleGenAI {
@@ -775,7 +844,10 @@ async function startServer() {
         const clonedBody: any = await c.req.raw.clone().json().catch(() => null);
         const incomingStore = clonedBody?.storeData || clonedBody;
         const incomingCi = incomingStore?.settings?.confirmItConfig;
-        if (incomingCi && !incomingCi.sessionCookie && !incomingCi.__clearSessionCookie && (incomingCi.sessionConnected || !incomingCi.callbackSecret)) {
+        const incomingAkked = incomingStore?.settings?.akkedIntegration;
+        const shouldCheckCi = Boolean(incomingCi && !incomingCi.sessionCookie && !incomingCi.__clearSessionCookie && (incomingCi.sessionConnected || !incomingCi.callbackSecret));
+        const shouldCheckAkked = Boolean(incomingAkked && (!incomingAkked.apiKey || !incomingAkked.callbackSecret));
+        if (shouldCheckCi || shouldCheckAkked) {
           const existingStore = await (async () => {
             if (shouldProxyToCfWorker(c.req.raw.headers)) {
               const r = await fetch(`${CF_WORKER_UPSTREAM_URL}/api/db/stores/${encodeURIComponent(storeIdForSave)}`, {
@@ -790,7 +862,10 @@ async function startServer() {
             return getStoreDataFromD1(cfD1, storeIdForSave);
           })();
           if (existingStore?.settings) {
-            const mergedSettings = mergePreservedConfirmItSecrets(incomingStore.settings, existingStore.settings);
+            const mergedSettings = mergePreservedAkkedSecrets(
+              mergePreservedConfirmItSecrets(incomingStore.settings, existingStore.settings),
+              existingStore.settings
+            );
             const updatedPayload = clonedBody?.storeData
               ? { ...clonedBody, storeData: { ...clonedBody.storeData, settings: mergedSettings } }
               : { ...clonedBody, settings: mergedSettings };
@@ -835,7 +910,11 @@ async function startServer() {
       const payload: any = await dbRes.clone().json().catch(() => null);
       if (payload && typeof payload === "object") {
         if (reqPath === "/api/db/stores/resolve-domain" || reqPath.startsWith("/api/db/orders/quote-lookup/")) {
-          if (payload.settings) payload.settings = redactConfirmItForStorefrontSettings(payload.settings);
+          if (payload.settings) {
+            payload.settings = redactAkkedForStorefrontSettings(
+              redactConfirmItForStorefrontSettings(payload.settings)
+            );
+          }
         } else if (reqPath === "/api/db/all-settings" && payload.stores && typeof payload.stores === "object") {
           for (const key of Object.keys(payload.stores)) {
             if (payload.stores[key]?.settings) {
@@ -3747,13 +3826,19 @@ async function startServer() {
   // Endpoint: Verify Akked API Key & Senders (POST /api/v1/akked/verify)
   app.post("/api/v1/akked/verify", async (c) => {
     try {
-      const body = await c.req.json();
-      const { apiKey } = body;
-      if (!apiKey || typeof apiKey !== "string" || !apiKey.trim()) {
+      const body = await c.req.json().catch(() => ({}));
+      let cleanKey = String(body?.apiKey || "").trim().replace(/^Bearer\s+/i, "");
+      const storeId = String(body?.storeId || "").trim();
+      if (!cleanKey && storeId) {
+        const access = await requireConfirmItStoreAccess(c, storeId);
+        if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
+        const sData = await loadConfirmItStoreData(storeId);
+        cleanKey = resolveAkkedConfigFromSettings(sData?.settings).apiKey;
+      }
+      if (!cleanKey) {
         return c.json({ success: false, error: "يرجى إدخال مفتاح API الخاص بمنصة أكد" }, 400);
       }
 
-      const cleanKey = apiKey.trim().replace(/^Bearer\s+/i, "");
       const res = await fetch("https://akked.app/api/v1/senders", {
         method: "GET",
         headers: {
@@ -3793,6 +3878,206 @@ async function startServer() {
       }
     } catch (err: any) {
       return c.json({ success: false, error: err.message || "فشل الاتصال بخادم منصة أكد" }, 500);
+    }
+  });
+
+  // Endpoint: Authenticated Server-Side Dispatch to Akked (POST /api/v1/akked/send-order)
+  app.post("/api/v1/akked/send-order", async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const { storeId, order, manual = false, persistOrderStatus = true, event = "order.completed", templateKey, language } = body || {};
+      if (!storeId || !order) {
+        return c.json({ success: false, error: "storeId وبيانات الطلب مطلوبة." }, 400);
+      }
+      const access = await requireConfirmItStoreAccess(c, String(storeId));
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
+
+      const storeData = await loadConfirmItStoreData(String(storeId));
+      if (!storeData) return c.json({ success: false, error: "المتجر غير موجود." }, 404);
+
+      const cfg = resolveAkkedConfigFromSettings(storeData.settings);
+      if (!cfg.isActive && !manual) {
+        return c.json({ success: false, skipped: true, error: "تطبيق أكد (Akked) غير مفعل في المتجر." }, 200);
+      }
+      if (!manual && !cfg.autoSendOnNewOrder) {
+        return c.json({ success: false, skipped: true, error: "الإرسال التلقائي عبر أكد متوقف في الإعدادات." }, 200);
+      }
+      if (!manual && !cfg.sendOnlinePaidOrders && isOrderPaidOnlineForAkked(order)) {
+        return c.json({ success: false, skipped: true, error: "الطلب مدفوع أونلاين وتم استثناؤه من رسالة التأكيد حسب الإعدادات." }, 200);
+      }
+
+      const hasApiKey = Boolean(cfg.apiKey);
+      const useWebhookFallback = !hasApiKey && Boolean(cfg.webhookUrl && isSharedAkkedWebhookUrl(cfg.webhookUrl));
+      if (!hasApiKey && !useWebhookFallback) {
+        return c.json({ success: false, error: "يرجى إدخال مفتاح Akked API Key أو رابط Webhook الخاص بأكد في إعدادات التطبيق." }, 400);
+      }
+
+      const resolvedTemplateKey = templateKey || (isOrderPaidOnlineForAkked(order) ? "paid_order" : cfg.defaultTemplateKey);
+      const storeName = String(order?.merchantBrandName || storeData?.name || storeData?.settings?.storeName || "متجرنا الإلكتروني").trim();
+      const akkedPayload = buildSharedAkkedPayload(event, order, {
+        storeName,
+        language: language || cfg.language,
+        templateKey: resolvedTemplateKey
+      });
+      if (!akkedPayload.to) {
+        return c.json({ success: false, error: "رقم هاتف العميل غير متوفر أو غير صالح لإرسال رسالة أكد." }, 400);
+      }
+
+      const targetUrl = useWebhookFallback
+        ? normalizeSharedAkkedUrl(cfg.webhookUrl)
+        : "https://akked.app/api/v1/messages";
+      try {
+        const parsedTarget = new URL(targetUrl);
+        if (parsedTarget.protocol !== "https:" || (parsedTarget.hostname.toLowerCase() !== "akked.app" && !parsedTarget.hostname.toLowerCase().endsWith(".akked.app"))) {
+          return c.json({ success: false, error: "رابط منصة أكد غير صالح." }, 400);
+        }
+      } catch {
+        return c.json({ success: false, error: "رابط منصة أكد غير صالح." }, 400);
+      }
+
+      const orderNumStr = String(order?.orderNumber || order?.order_number || order?.id || Date.now());
+      const startTime = Date.now();
+      const headers: Record<string, string> = {
+        "Content-Type": "application/json; charset=utf-8",
+        "Idempotency-Key": `order-${orderNumStr}-${Date.now()}`
+      };
+      if (cfg.apiKey) headers["Authorization"] = `Bearer ${cfg.apiKey}`;
+      const reqPayload = useWebhookFallback
+        ? {
+            ...akkedPayload,
+            order_id: order.id,
+            order_number: orderNumStr,
+            customer_name: akkedPayload.parameters.customer_name,
+            customer_phone: order.customerPhone || akkedPayload.to,
+            total_price: order.totalPrice ?? order.total ?? 0
+          }
+        : akkedPayload;
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 12000);
+      let res: Response;
+      let rawText = "";
+      try {
+        res = await fetch(targetUrl, {
+          method: "POST",
+          headers,
+          body: JSON.stringify(reqPayload),
+          signal: controller.signal
+        });
+        rawText = await res.text().catch(() => "");
+      } finally {
+        clearTimeout(timer);
+      }
+
+      let resData: any = {};
+      try { resData = rawText ? JSON.parse(rawText) : {}; } catch { resData = { raw: rawText }; }
+      const nowIso = new Date().toISOString();
+      const durationMs = Date.now() - startTime;
+
+      if (res.ok || res.status === 202) {
+        const syncRecord = {
+          status: "sent" as const,
+          sentAt: nowIso,
+          orderNumberSent: orderNumStr,
+          statusCode: res.status,
+          templateKey: resolvedTemplateKey,
+          messageId: String(resData?.id || resData?.message_id || resData?.data?.id || "") || undefined,
+          remoteStatus: "pending" as const
+        };
+        if (persistOrderStatus && order?.id && Array.isArray(storeData.orders)) {
+          const idx = storeData.orders.findIndex((o: any) => o.id === order.id);
+          if (idx >= 0) {
+            const prevLogs = Array.isArray(storeData.orders[idx].auditLogs) ? storeData.orders[idx].auditLogs : [];
+            storeData.orders[idx] = {
+              ...storeData.orders[idx],
+              akkedSync: syncRecord,
+              auditLogs: [
+                ...prevLogs,
+                {
+                  id: `akked_send_${Date.now()}_${idx}`,
+                  timestamp: nowIso,
+                  action: "إرسال طلب إلى أكد (Akked)",
+                  details: `تم إرسال الطلب #${orderNumStr} للتأكيد عبر منصة أكد (قالب: ${resolvedTemplateKey})`,
+                  userEmail: "Akked Dispatch"
+                }
+              ],
+              updatedAt: nowIso
+            };
+            await saveConfirmItStoreData(String(storeId), storeData);
+          }
+        }
+        return c.json({
+          success: true,
+          statusCode: res.status,
+          durationMs,
+          maskedTarget: useWebhookFallback ? "https://akked.app/api/webhooks/..." : "https://akked.app/api/v1/messages",
+          message: `تم إرسال طلب #${orderNumStr} عبر منصة أكد بنجاح وبانتظار رد العميل.`,
+          syncRecord,
+          data: resData
+        }, 200);
+      }
+
+      let errorMsg = resData?.error || resData?.message || `خطأ ${res.status} من منصة أكد`;
+      if (res.status === 401) errorMsg = "مفتاح API غير صحيح. تأكد من نسخه من أكد (يبدأ بـ ak_live_)";
+      else if (res.status === 402) errorMsg = "رصيد رسائل الواتساب غير كافٍ في حسابك على منصة أكد";
+      else if (res.status === 403) errorMsg = "الحساب أو رقم الإرسال غير مفعل في خطة أكد";
+      else if (res.status === 422) errorMsg = "البيانات أو رقم هاتف العميل غير متوافقة مع قالب أكد";
+
+      const failedRecord = {
+        status: "failed" as const,
+        sentAt: nowIso,
+        orderNumberSent: orderNumStr,
+        statusCode: res.status,
+        templateKey: resolvedTemplateKey,
+        error: errorMsg
+      };
+      if (persistOrderStatus && order?.id && Array.isArray(storeData.orders)) {
+        const idx = storeData.orders.findIndex((o: any) => o.id === order.id);
+        if (idx >= 0) {
+          storeData.orders[idx] = { ...storeData.orders[idx], akkedSync: failedRecord };
+          await saveConfirmItStoreData(String(storeId), storeData).catch(() => {});
+        }
+      }
+      return c.json({
+        success: false,
+        statusCode: res.status,
+        durationMs,
+        maskedTarget: "https://akked.app/api/v1/messages",
+        error: errorMsg,
+        syncRecord: failedRecord,
+        details: resData
+      }, res.status >= 400 && res.status < 500 ? 400 : 502);
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || "فشل الاتصال بمنصة أكد" }, 502);
+    }
+  });
+
+  // Endpoint: Generate or Rotate Akked Webhook Callback Secret
+  app.post("/api/v1/akked/webhook-secret", async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const storeId = String(body?.storeId || c.req.query("storeId") || "").trim();
+      if (!storeId) return c.json({ success: false, error: "storeId مطلوب" }, 400);
+      const access = await requireConfirmItStoreAccess(c, storeId);
+      if (!access.ok) return c.json({ success: false, error: access.error }, access.status as any);
+      const sData = await loadConfirmItStoreData(storeId);
+      if (!sData) return c.json({ success: false, error: "المتجر غير موجود" }, 404);
+      const existingAkked = sData.settings?.akkedIntegration || {};
+      const nextSecret =
+        body?.rotate || !existingAkked.callbackSecret
+          ? generateAkkedCallbackSecretHex(24)
+          : String(existingAkked.callbackSecret).trim();
+      sData.settings = {
+        ...(sData.settings || {}),
+        akkedIntegration: {
+          ...existingAkked,
+          callbackSecret: nextSecret
+        }
+      };
+      await saveConfirmItStoreData(storeId, sData);
+      return c.json({ success: true, callbackSecret: nextSecret }, 200);
+    } catch (err: any) {
+      return c.json({ success: false, error: err?.message || "تعذر إنشاء رمز تحقق أكد" }, 500);
     }
   });
 
@@ -4003,22 +4288,45 @@ async function startServer() {
         const rawStr = typeof parsedBody === "string" ? parsedBody : JSON.stringify(parsedBody || "");
         const lowerStr = rawStr.toLowerCase();
 
-        if (lastStatus === 201 || (lastStatus === 200 && lowerStr.includes("order already exists"))) {
-          const alreadyExists = lastStatus === 200 && lowerStr.includes("order already exists");
+        const isMissingOrderId = lastStatus === 200 && lowerStr.includes("missing order id");
+        const isAlreadyExists = lastStatus === 200 && lowerStr.includes("order already exists");
+        const isSuccess2xx =
+          (lastStatus === 201 ||
+            isAlreadyExists ||
+            (lastStatus >= 200 &&
+              lastStatus < 300 &&
+              !isMissingOrderId &&
+              !isConfirmItLoginOrRedirectResponse(res, lastText) &&
+              !(typeof parsedBody === "object" && parsedBody && (parsedBody.error || parsedBody.detail)))) &&
+          !isMissingOrderId;
+
+        if (isSuccess2xx) {
+          const returnedOrderId =
+            typeof parsedBody === "object" && parsedBody
+              ? (parsedBody.id ?? parsedBody.data?.id ?? parsedBody.order?.id)
+              : undefined;
           const syncRecord = {
-            status: alreadyExists ? ("already_exists" as const) : ("sent" as const),
+            status: isAlreadyExists ? ("already_exists" as const) : ("sent" as const),
             sentAt: new Date().toISOString(),
             orderNumberSent: String(buildRes.payload.order_number),
-            statusCode: lastStatus
+            statusCode: lastStatus,
+            ...(typeof returnedOrderId === "number" ? { confirmItOrderId: returnedOrderId } : {})
           };
 
-          if (params.persistOrderStatus && params.storeId && params.order?.id) {
+          if (params.persistOrderStatus && params.storeId && (params.order?.id || params.order?.orderNumber)) {
             try {
-              const latestStore = storeData || (await loadConfirmItStoreData(params.storeId));
+              const latestStore = await loadConfirmItStoreData(params.storeId);
               if (latestStore && Array.isArray(latestStore.orders)) {
-                const idx = latestStore.orders.findIndex((o: any) => o.id === params.order.id);
+                const idx = latestStore.orders.findIndex(
+                  (o: any) =>
+                    (params.order?.id && o.id === params.order.id) ||
+                    (params.order?.orderNumber && String(o.orderNumber) === String(params.order.orderNumber))
+                );
                 if (idx >= 0) {
-                  latestStore.orders[idx] = { ...latestStore.orders[idx], confirmItSync: syncRecord };
+                  latestStore.orders[idx] = {
+                    ...latestStore.orders[idx],
+                    confirmItSync: { ...(latestStore.orders[idx]?.confirmItSync || {}), ...syncRecord }
+                  };
                   await saveConfirmItStoreData(params.storeId, latestStore);
                 }
               }
@@ -4029,20 +4337,20 @@ async function startServer() {
 
           return {
             success: true,
-            alreadyExists,
+            alreadyExists: isAlreadyExists,
             statusCode: lastStatus,
             durationMs: Date.now() - startTime,
             maskedUrl: resolvedTarget.maskedUrl,
             orderNumberSent: buildRes.payload.order_number,
             provinceResolved: buildRes.provinceResolved,
-            message: alreadyExists
+            message: isAlreadyExists
               ? `الطلب #${buildRes.payload.order_number} مسجل مسبقاً في Confirm It (Order already exists)`
-              : `تم إرسال الطلب #${buildRes.payload.order_number} إلى Confirm It بنجاح (201 Created)`,
+              : `تم إرسال الطلب #${buildRes.payload.order_number} إلى Confirm It بنجاح (${lastStatus})`,
             syncRecord
           };
         }
 
-        if (lastStatus === 200 && lowerStr.includes("missing order id")) {
+        if (isMissingOrderId) {
           lastError = "لم يتم حفظ الطلب في Confirm It: رقم الطلب (order_number) مفقود (Missing order ID).";
           break;
         }
@@ -4366,253 +4674,202 @@ async function startServer() {
   const handleAkkedInboundCallback = async (c: any) => {
     try {
       let body: any = {};
-      try {
-        body = await c.req.json();
-      } catch (e) {
-        body = {};
+      if (c.req.method !== "GET") {
+        try {
+          body = await c.req.json();
+        } catch {
+          body = {};
+        }
       }
 
       console.log("[AKKED-CALLBACK] Received incoming webhook from Akked:", JSON.stringify(body));
 
-      // 1. Extract Order Identifier
-      const orderRef = 
-        body.order_number || 
-        body.orderNumber || 
-        body.order_id || 
-        body.orderId || 
-        body.id || 
-        body.reference || 
-        body.data?.order_number || 
-        body.data?.order_id || 
-        body.metadata?.order_number || 
+      const orderRef =
+        body.order_number ||
+        body.orderNumber ||
+        body.order_id ||
+        body.orderId ||
+        body.id ||
+        body.reference ||
+        body.data?.order_number ||
+        body.data?.order_id ||
+        body.metadata?.order_number ||
         body.metadata?.order_id ||
         c.req.query("order_number") ||
         c.req.query("order_id");
 
-      const rawPhone = 
-        body.customer_phone || 
-        body.phone || 
-        body.customerPhone || 
-        body.from || 
+      const rawPhone =
+        body.customer_phone ||
+        body.phone ||
+        body.customerPhone ||
+        body.from ||
         body.data?.customer_phone ||
         body.data?.phone;
 
-      // 2. Extract Event / Action / Status
-      const rawEvent = (body.event || body.type || body.action || "").toString().toLowerCase();
-      const rawStatus = (body.status || body.order_status || body.data?.status || "").toString().toLowerCase();
-      const newAddress = body.new_address || body.address || body.customer_address || body.data?.address || body.data?.new_address;
-      const newGovernorate = body.new_governorate || body.governorate || body.city || body.data?.governorate;
-      const cancelReason = body.reason || body.cancel_reason || body.cancellation_reason || body.notes || body.data?.reason || "";
-      const customerNotes = body.customer_notes || body.comment || body.notes || "";
-
-      // 3. Locate the Store
-      let storeId = c.req.query("storeId") || c.req.header("X-Store-Id") || "";
-      let authKey = c.req.header("Authorization") || c.req.header("X-API-KEY") || c.req.query("api_key") || "";
+      const storeId = String(c.req.query("storeId") || c.req.header("X-Store-Id") || body.storeId || body.store_id || "").trim();
+      const authHeader = String(c.req.header("Authorization") || "").trim();
+      const bearerToken = /^Bearer\s+/i.test(authHeader) ? authHeader.replace(/^Bearer\s+/i, "").trim() : "";
+      const providedSecret = String(
+        c.req.query("token") ||
+          c.req.query("secret") ||
+          c.req.header("X-Webhook-Secret") ||
+          c.req.header("X-Akked-Secret") ||
+          c.req.header("X-API-KEY") ||
+          c.req.query("api_key") ||
+          bearerToken ||
+          ""
+      ).trim();
 
       let targetStoreDoc: any = null;
-      let targetStoreId: string = "";
+      let targetStoreId = "";
 
       if (storeId) {
-        const sData = await getStoreDataFromD1(cfD1, storeId);
+        const sData = await loadConfirmItStoreData(storeId);
         if (sData) {
           targetStoreDoc = sData;
           targetStoreId = storeId;
         }
       }
 
-      // If storeId not provided, search by API Key if present
-      if (!targetStoreDoc && authKey) {
-        const cleanKey = authKey.replace(/^Bearer\s+/i, "").trim();
+      if (!targetStoreDoc && providedSecret) {
         const storesRes = await cfD1.prepare("SELECT id, settings_json FROM stores_data").all<any>();
         for (const sRow of storesRes.results || []) {
           let sSettings: any = {};
           try { sSettings = JSON.parse(sRow.settings_json || "{}"); } catch {}
-          const apiKeys = sSettings?.storeApiKeys || [];
-          if (apiKeys.some((k: any) => k.key === cleanKey)) {
-            targetStoreDoc = await getStoreDataFromD1(cfD1, sRow.id);
+          const apiKeys = Array.isArray(sSettings?.storeApiKeys) ? sSettings.storeApiKeys : [];
+          const expectedCbSecret = String(sSettings?.akkedIntegration?.callbackSecret || "").trim();
+          if (
+            (expectedCbSecret && timingSafeSecretEqual(expectedCbSecret, providedSecret)) ||
+            apiKeys.some((k: any) => timingSafeSecretEqual(k?.key, providedSecret))
+          ) {
+            targetStoreDoc = await loadConfirmItStoreData(sRow.id);
             targetStoreId = sRow.id;
             break;
           }
         }
       }
 
-      // If still not identified, search across D1 orders/stores for order number or phone
       if (!targetStoreDoc && (orderRef || rawPhone)) {
         const ordRes = await cfD1.prepare("SELECT store_id, id, order_number, customer_phone FROM orders ORDER BY updated_at DESC LIMIT 300").all<any>();
         const foundRow = (ordRes.results || []).find((o: any) => {
-          if (orderRef && (String(o.order_number) === String(orderRef) || String(o.id) === String(orderRef))) {
+          if (orderRef && (String(o.order_number || "").replace(/^#/, "") === String(orderRef).replace(/^#/, "") || String(o.id) === String(orderRef))) {
             return true;
           }
           if (rawPhone && o.customer_phone) {
-            const p1 = String(o.customer_phone).replace(/\D/g, '');
-            const p2 = String(rawPhone).replace(/\D/g, '');
-            return p1 === p2 || p1.endsWith(p2.slice(-9));
+            const p1 = String(o.customer_phone).replace(/\D/g, "");
+            const p2 = String(rawPhone).replace(/\D/g, "");
+            return p1.length >= 9 && p2.length >= 9 && p1.slice(-9) === p2.slice(-9);
           }
           return false;
         });
         if (foundRow?.store_id) {
-          targetStoreDoc = await getStoreDataFromD1(cfD1, foundRow.store_id);
+          targetStoreDoc = await loadConfirmItStoreData(foundRow.store_id);
           targetStoreId = foundRow.store_id;
         }
       }
 
-      if (!targetStoreDoc) {
+      if (!targetStoreDoc || !targetStoreId) {
         return c.json({
           success: false,
-          error: "تعذر العثور على المتجر أو الطلب المرتبط. يرجى تمرير ?storeId=YOUR_STORE_ID أو مفتاح الربط Authorization: Bearer <API_KEY>"
+          error: "تعذر العثور على المتجر أو الطلب المرتبط. يرجى استخدام رابط Webhook الكامل من إعدادات أكد."
         }, 404);
       }
 
-      const orders: any[] = targetStoreDoc.orders || [];
-      const orderIndex = orders.findIndex((o: any) => {
-        if (orderRef && (String(o.orderNumber) === String(orderRef) || o.id === String(orderRef))) {
-          return true;
+      const akkedCfg = resolveAkkedConfigFromSettings(targetStoreDoc.settings);
+      const storeApiKeys = Array.isArray(targetStoreDoc.settings?.storeApiKeys) ? targetStoreDoc.settings.storeApiKeys : [];
+      if (akkedCfg.callbackSecret) {
+        if (!providedSecret) {
+          return c.json({ success: false, error: "مطلوب رمز التحقق (token) الخاص بـ Akked Webhook." }, 401);
         }
-        if (rawPhone && o.customerPhone) {
-          const p1 = o.customerPhone.replace(/\D/g, '');
-          const p2 = String(rawPhone).replace(/\D/g, '');
-          if (p1 === p2 || p1.endsWith(p2.slice(-9)) || p2.endsWith(p1.slice(-9))) {
-            return true;
-          }
+        if (!verifyAkkedWebhookSecret(providedSecret, akkedCfg.callbackSecret, storeApiKeys)) {
+          return c.json({ success: false, error: "رمز التحقق الخاص بـ Akked Webhook غير مطابق." }, 403);
         }
-        return false;
-      });
+      }
+
+      const orders: any[] = Array.isArray(targetStoreDoc.orders) ? [...targetStoreDoc.orders] : [];
+      const extRef = orderRef ? String(orderRef).replace(/^#/, "").trim() : "";
+      let orderIndex = -1;
+      if (extRef) {
+        orderIndex = orders.findIndex((o: any) => {
+          const oNum = String(o.orderNumber || "").replace(/^#/, "").trim();
+          const sentNum = String(o.akkedSync?.orderNumberSent || "").replace(/^#/, "").trim();
+          return oNum === extRef || String(o.id) === extRef || (sentNum && sentNum === extRef);
+        });
+      }
+      if (orderIndex === -1 && rawPhone) {
+        const p2 = String(rawPhone).replace(/\D/g, "");
+        if (p2.length >= 9) {
+          orderIndex = orders.findIndex((o: any) => {
+            const p1 = String(o.customerPhone || "").replace(/\D/g, "");
+            return p1.length >= 9 && p1.slice(-9) === p2.slice(-9);
+          });
+        }
+      }
 
       if (orderIndex === -1) {
         return c.json({
           success: false,
-          error: `لم يتم العثور على الطلب رقم [${orderRef || rawPhone}] في متجرك.`
+          error: `لم يتم العثور على الطلب رقم [${extRef || rawPhone}] في متجرك.`
         }, 404);
       }
 
       const currentOrder = orders[orderIndex];
-      let updatedOrder = { ...currentOrder };
-      let appliedAction = "updated";
       const nowIso = new Date().toISOString();
+      const transition = applyAkkedInboundState(
+        currentOrder,
+        {
+          ...body,
+          event: body.event || body.type || body.action || c.req.query("event") || "",
+          status: body.status || body.order_status || body.data?.status || c.req.query("status") || ""
+        },
+        akkedCfg,
+        nowIso,
+        orderIndex
+      );
 
-      // Determine what action to take:
-      const isConfirm = 
-        rawEvent.includes("confirm") || 
-        rawStatus.includes("confirm") || 
-        rawStatus.includes("مؤكد") || 
-        body.action === "confirm" ||
-        body.confirmed === true;
+      let updatedOrder = transition.updatedOrder;
+      let extraChanged = false;
 
-      const isCancel = 
-        rawEvent.includes("cancel") || 
-        rawStatus.includes("cancel") || 
-        rawStatus.includes("ملغي") || 
-        body.action === "cancel" ||
-        body.cancelled === true;
+      if (transition.shouldAutoCreateBosta) {
+        const createdBosta = await maybeAutoCreateBostaForConfirmIt(updatedOrder, targetStoreDoc.settings, `akked_${orderIndex}`);
+        if (createdBosta) extraChanged = true;
+      }
 
-      const isAddressUpdate = 
-        Boolean(newAddress) || 
-        rawEvent.includes("address") || 
-        rawStatus.includes("address") || 
-        body.action === "edit_address" || 
-        body.action === "address_updated";
-
-      if (isConfirm) {
-        updatedOrder.status = "مؤكد";
-        updatedOrder.confirmedAt = nowIso;
-        updatedOrder.confirmedVia = "Akked WhatsApp";
-        const noteMsg = `تم تأكيد الطلب آلياً بواسطة العميل عبر واتساب (منصة أكد) في ${new Date().toLocaleTimeString('ar-EG')}`;
-        updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\n${noteMsg}` : noteMsg;
-        appliedAction = "order.confirmed";
-      } else if (isCancel) {
-        const hasRealWaybill = [
-          updatedOrder.waybillNumber,
-          updatedOrder.bostaTrackingNumber,
-          updatedOrder.bostaDeliveryId,
-          updatedOrder.turboTrackingNumber,
-          updatedOrder.turboDeliveryId
-        ].some((raw) => {
-          const val = String(raw || "").trim();
-          if (!val) return false;
-          const lower = val.toLowerCase();
-          if (["-", "—", "null", "undefined", "none", "n/a", "na", "بدون"].includes(lower)) return false;
-          if (/^https?:\/\//i.test(val)) return false;
-          return true;
+      if (
+        updatedOrder.status === "ملغي" &&
+        (transition.shouldAutoCancelCarrier || (transition.changed && !hasBostaShipmentBeenPickedUp(currentOrder)))
+      ) {
+        const akkedCancelRes = await cancelPrePickupWaybillAndRefund(updatedOrder, targetStoreDoc, {
+          sourceLabel: "Akked WhatsApp",
+          nowIso,
+          previousStatusBeforeCancel: currentOrder.status,
+          bostaFallbackApiKey: process.env.BOSTA_API_KEY,
+          turboFallbackApiKey: process.env.TURBO_API_KEY,
+          suffix: `akked_${orderIndex}`
         });
-
-        updatedOrder.status = "ملغي";
-        updatedOrder.cancelledAt = nowIso;
-        updatedOrder.cancelledVia = "Akked WhatsApp";
-        const reasonText = cancelReason || "طلب العميل الإلغاء عبر الواتساب";
-        updatedOrder.cancelReason = reasonText;
-        updatedOrder.cancellationReason = updatedOrder.cancellationReason || reasonText;
-        const noteMsg = `تم إلغاء الطلب من قِبل العميل عبر واتساب (منصة أكد): ${reasonText}`;
-        updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\n${noteMsg}` : noteMsg;
-        if (!hasRealWaybill) {
-          updatedOrder.shippingAndInsuranceDeducted = false;
-          updatedOrder.inspectionFeeDeducted = false;
-          updatedOrder.returnFeeDeducted = false;
-          if (targetStoreDoc.wallet && Array.isArray(targetStoreDoc.wallet.transactions)) {
-            const ordIdStr = String(updatedOrder.id || "");
-            const ordNumUpper = String(updatedOrder.orderNumber || "").trim().toUpperCase();
-            let refundDelta = 0;
-            const filteredTxs = targetStoreDoc.wallet.transactions.filter((tx: any) => {
-              if (!tx || tx.type !== "سحب" || tx.status === "cancelled") return true;
-              const txMatches =
-                (ordIdStr && tx.orderId && String(tx.orderId) === ordIdStr) ||
-                (ordNumUpper && tx.orderNumber && String(tx.orderNumber).trim().toUpperCase() === ordNumUpper);
-              if (!txMatches) return true;
-              const txId = String(tx.id || "");
-              const txCat = String(tx.category || "");
-              const isCarrierFee =
-                ["shipping", "insurance", "vat", "inspection", "return", "cod"].includes(txCat) ||
-                /^(ship_|insure_|vat_|insp_expense_|return_|cod_)/.test(txId);
-              if (isCarrierFee) {
-                refundDelta += Number(tx.amount) || 0;
-                return false;
-              }
-              return true;
-            });
-            if (refundDelta > 0) {
-              targetStoreDoc.wallet = {
-                ...targetStoreDoc.wallet,
-                balance: Math.round(((Number(targetStoreDoc.wallet.balance) || 0) + refundDelta) * 100) / 100,
-                transactions: filteredTxs,
-              };
-            }
-          }
+        updatedOrder = akkedCancelRes.order;
+        if (akkedCancelRes.storeMutated || akkedCancelRes.terminated || akkedCancelRes.rejectedAlreadyPickedUp) {
+          extraChanged = true;
         }
-        appliedAction = "order.cancelled";
       }
 
-      if (isAddressUpdate && newAddress) {
-        updatedOrder.customerAddress = newAddress;
-        updatedOrder.address = newAddress;
-        if (newGovernorate) {
-          updatedOrder.governorate = newGovernorate;
-          updatedOrder.city = newGovernorate;
-        }
-        const noteMsg = `تم تعديل عنوان التوصيل عبر واتساب (منصة أكد) إلى: "${newAddress}" ${newGovernorate ? `(${newGovernorate})` : ''}`;
-        updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\n${noteMsg}` : noteMsg;
-        appliedAction = isConfirm ? "order.confirmed_with_address_change" : "order.address_updated";
+      if (transition.changed || extraChanged) {
+        updatedOrder.updatedAt = nowIso;
+        orders[orderIndex] = updatedOrder;
+        targetStoreDoc.orders = cleanUndefined(orders);
+        await saveConfirmItStoreData(targetStoreId, targetStoreDoc);
       }
 
-      if (customerNotes && !isConfirm && !isCancel && !isAddressUpdate) {
-        updatedOrder.notes = updatedOrder.notes ? `${updatedOrder.notes}\nملاحظة العميل من واتساب: ${customerNotes}` : `ملاحظة العميل من واتساب: ${customerNotes}`;
-      }
-
-      updatedOrder.updatedAt = nowIso;
-      orders[orderIndex] = updatedOrder;
-
-      // Save to Cloudflare D1
-      targetStoreDoc.orders = cleanUndefined(orders);
-      await saveStoreDataToD1(cfD1, targetStoreId, targetStoreDoc);
-      storeCache.delete(targetStoreId);
-
-      console.log(`[AKKED-CALLBACK] Order ${updatedOrder.orderNumber} successfully updated to status: ${updatedOrder.status}, action: ${appliedAction}`);
+      console.log(`[AKKED-CALLBACK] Order ${updatedOrder.orderNumber} updated -> status: ${updatedOrder.status}, action: ${transition.appliedAction}`);
 
       return c.json({
         success: true,
         message: `تم تحديث الطلب رقم #${updatedOrder.orderNumber} بنجاح إلى حالة (${updatedOrder.status})`,
-        action: appliedAction,
+        action: transition.appliedAction,
         orderId: updatedOrder.id,
         orderNumber: updatedOrder.orderNumber,
         newStatus: updatedOrder.status,
+        akkedSync: updatedOrder.akkedSync,
         address: updatedOrder.customerAddress || updatedOrder.address,
         updatedAt: nowIso
       });
@@ -4625,6 +4882,8 @@ async function startServer() {
     }
   };
 
+  app.get("/api/v1/akked/callback", handleAkkedInboundCallback);
+  app.get("/api/v1/webhooks/akked", handleAkkedInboundCallback);
   app.post("/api/v1/akked/callback", handleAkkedInboundCallback);
   app.post("/api/v1/webhooks/akked", handleAkkedInboundCallback);
 
@@ -4647,6 +4906,13 @@ async function startServer() {
     waybillNumber: ord.waybillNumber,
     bostaTrackingNumber: ord.bostaTrackingNumber,
     bostaDeliveryId: ord.bostaDeliveryId,
+    turboTrackingNumber: ord.turboTrackingNumber,
+    turboDeliveryId: ord.turboDeliveryId,
+    cancelledWaybillNumber: ord.cancelledWaybillNumber,
+    bostaStatus: ord.bostaStatus,
+    bostaStatusCode: ord.bostaStatusCode,
+    bostaTerminatedAt: ord.bostaTerminatedAt,
+    bostaTerminatedBeforePickup: ord.bostaTerminatedBeforePickup,
     shippingAndInsuranceDeducted: ord.shippingAndInsuranceDeducted,
     inspectionFeeDeducted: ord.inspectionFeeDeducted,
     returnFeeDeducted: ord.returnFeeDeducted,
@@ -4675,7 +4941,13 @@ async function startServer() {
           },
           body: JSON.stringify({
             order: updatedOrder,
-            config: storeSettings.bostaConfig
+            config: {
+              ...storeSettings.bostaConfig,
+              insuranceBasis:
+                (storeSettings?.companySpecificFees?.['بوسطة']?.useCustomFees
+                  ? storeSettings?.companySpecificFees?.['بوسطة']?.insuranceBasis
+                  : undefined) || storeSettings?.insuranceBasis
+            }
           }),
           signal: controller.signal
         });
@@ -4833,29 +5105,44 @@ async function startServer() {
         body.status || body.confirmation_status || body.order_status || body.data?.status || c.req.query("status") || rawEvent || ""
       ).trim();
 
+      const helpInfo = extractConfirmItHelpRequest(body, rawEvent);
+      const extractedCancelReason = extractConfirmItCancellationReason(body);
       const remotePayload = {
         ...(typeof body === "object" && body ? body : {}),
         id: body?.id ?? body?.data?.id ?? currentOrder?.confirmItSync?.confirmItOrderId,
         status: rawStatus,
         responded_at: body?.responded_at || body?.updated_at || new Date().toISOString(),
-        cancellation_reason: body?.cancellation_reason || body?.cancel_reason || body?.reason || body?.data?.reason || "",
-        help_requested: Boolean(
-          body?.help_requested ||
-          body?.support_requested ||
-          body?.needs_support ||
-          rawEvent.toLowerCase().includes("support") ||
-          rawEvent.toLowerCase().includes("help")
-        )
+        cancellation_reason: extractedCancelReason,
+        help_requested: helpInfo.helpRequested,
+        ...(helpInfo.helpRequestedAt ? { help_requested_at: helpInfo.helpRequestedAt } : {}),
+        ...(helpInfo.helpMessage ? { help_message: helpInfo.helpMessage } : {})
       };
 
       const nowIso = new Date().toISOString();
       const extRef = orderRefClean || String(currentOrder.orderNumber || currentOrder.id);
       const transition = applyConfirmItRemoteState(currentOrder, remotePayload, cfg, nowIso, extRef, orderIndex);
-      const updatedOrder = transition.changed ? { ...transition.updatedOrder } : { ...currentOrder };
+      let updatedOrder = transition.changed ? { ...transition.updatedOrder } : { ...currentOrder };
       let extraChanged = false;
 
       if (transition.shouldAutoCreateBosta) {
         await maybeAutoCreateBostaForConfirmIt(updatedOrder, targetStoreDoc.settings, `wh_${orderIndex}`);
+      }
+      if (
+        updatedOrder.status === "ملغي" &&
+        (transition.shouldAutoCancelCarrier || (transition.changed && !hasBostaShipmentBeenPickedUp(currentOrder)))
+      ) {
+        const cancelRes = await cancelPrePickupWaybillAndRefund(updatedOrder, targetStoreDoc, {
+          sourceLabel: "Confirm It Bot",
+          nowIso,
+          previousStatusBeforeCancel: currentOrder.status,
+          bostaFallbackApiKey: process.env.BOSTA_API_KEY,
+          turboFallbackApiKey: process.env.TURBO_API_KEY,
+          suffix: `ci_wh_${orderIndex}`
+        });
+        updatedOrder = cancelRes.order;
+        if (cancelRes.storeMutated || cancelRes.terminated || cancelRes.rejectedAlreadyPickedUp) {
+          extraChanged = true;
+        }
       }
 
       const rawFinancial = String(body.financial_status || body.data?.financial_status || "").toLowerCase();
@@ -5039,31 +5326,72 @@ async function startServer() {
     const updatedOrderPatches: Array<Record<string, any>> = [];
     const syncedOrderSnapshots: Array<Record<string, any>> = [];
 
-    for (const remote of remoteOrders) {
-      const extRef = String(remote?.external_id || remote?.order_number || remote?.reference || "").replace(/^#/, "").trim();
+    const dashboardOrdersMap = await fetchConfirmItDashboardOrdersMap({
+      ordersEndpointUrl: cfg.resolved.url,
+      sessionCookie: cfg.sessionCookie
+    });
+
+    const detailProbeState: ConfirmItDetailProbeState = { mode: "unknown", fetchedCount: 0 };
+    const sortedRemoteOrders = [...remoteOrders].sort((a, b) => {
+      const tA = Date.parse(String(a?.updated_at || a?.responded_at || a?.created_at || "")) || 0;
+      const tB = Date.parse(String(b?.updated_at || b?.responded_at || b?.created_at || "")) || 0;
+      if (tA !== tB) return tB - tA;
+      return (Number(b?.id) || 0) - (Number(a?.id) || 0);
+    });
+
+    for (const rawRemote of sortedRemoteOrders) {
+      const extRef = String(rawRemote?.external_id || rawRemote?.order_number || rawRemote?.reference || "").replace(/^#/, "").trim();
       if (!extRef) continue;
       const idx = orderIndexByRef.get(extRef);
       if (idx === undefined) continue;
 
-      const remoteStatus = normalizeConfirmItStatus(remote?.status);
-      const remoteHelpRequested = Boolean(
-        remote?.help_requested ||
-        remote?.support_requested ||
-        remote?.needs_support ||
-        remoteStatus.includes("help") ||
-        remoteStatus.includes("support") ||
-        String(remote?.support || "").includes("مساعدة")
-      );
-      if (!remoteStatus && !remoteHelpRequested) continue;
+      const dashMatch =
+        (rawRemote?.id !== undefined && rawRemote?.id !== null ? dashboardOrdersMap.byId.get(String(rawRemote.id)) : undefined) ||
+        dashboardOrdersMap.byExternalId.get(extRef);
+      const remote = dashMatch ? { ...rawRemote, ...dashMatch, id: rawRemote.id ?? dashMatch.id } : rawRemote;
 
       const currentOrder = orders[idx];
-      const transition = applyConfirmItRemoteState(currentOrder, remote, cfg, nowIso, extRef, idx);
+      const initialStatus = normalizeConfirmItStatus(remote?.status);
+      const initialHelp = extractConfirmItHelpRequest(remote);
+      const initialCancelReason = extractConfirmItCancellationReason(remote);
+      const listHasEvents = extractConfirmItEventsArray(remote).length > 0;
+      const hasDashboardFields = Boolean(dashMatch);
+      const needsHelpDetail =
+        (!initialStatus || initialStatus === "pending" || initialStatus === "unreachable") &&
+        !initialHelp.helpRequested &&
+        !currentOrder.confirmItSync?.helpRequested &&
+        !listHasEvents &&
+        !hasDashboardFields;
+      const needsCancelReasonDetail =
+        initialStatus === "cancelled" &&
+        !initialCancelReason &&
+        !hasDashboardFields &&
+        isGenericConfirmItCancellationReason(
+          currentOrder.cancellationReason || currentOrder.confirmItSync?.cancellationReason
+        );
+
+      const enrichedRemote =
+        needsHelpDetail || needsCancelReasonDetail
+          ? await enrichConfirmItRemoteOrderDetail({
+              remote,
+              ordersEndpointUrl: cfg.resolved.url,
+              sessionCookie: cfg.sessionCookie,
+              probeState: detailProbeState
+            })
+          : remote;
+
+      const remoteStatus = normalizeConfirmItStatus(enrichedRemote?.status);
+      const remoteHelpInfo = extractConfirmItHelpRequest(enrichedRemote);
+      const remoteCancelReason = extractConfirmItCancellationReason(enrichedRemote);
+      if (!remoteStatus && !remoteHelpInfo.helpRequested && !remoteCancelReason) continue;
+
+      const transition = applyConfirmItRemoteState(currentOrder, enrichedRemote, cfg, nowIso, extRef, idx);
       if (!transition.changed) {
         syncedOrderSnapshots.push(buildConfirmItOrderPatch(currentOrder));
         continue;
       }
 
-      const updatedOrder = transition.updatedOrder;
+      let updatedOrder = transition.updatedOrder;
       confirmedCount += transition.confirmedIncrement;
       cancelledCount += transition.cancelledIncrement;
       unreachableCount += transition.unreachableIncrement;
@@ -5072,6 +5400,20 @@ async function startServer() {
       if (transition.shouldAutoCreateBosta) {
         const created = await maybeAutoCreateBostaForConfirmIt(updatedOrder, targetStoreDoc.settings, idx);
         if (created) bostaAutoCreatedCount++;
+      }
+      if (
+        updatedOrder.status === "ملغي" &&
+        (transition.shouldAutoCancelCarrier || (transition.changed && !hasBostaShipmentBeenPickedUp(currentOrder)))
+      ) {
+        const cancelRes = await cancelPrePickupWaybillAndRefund(updatedOrder, targetStoreDoc, {
+          sourceLabel: "Confirm It Bot",
+          nowIso,
+          previousStatusBeforeCancel: currentOrder.status,
+          bostaFallbackApiKey: process.env.BOSTA_API_KEY,
+          turboFallbackApiKey: process.env.TURBO_API_KEY,
+          suffix: `ci_sync_${idx}`
+        });
+        updatedOrder = cancelRes.order;
       }
 
       orders[idx] = updatedOrder;
@@ -6793,12 +7135,21 @@ async function startServer() {
 
     const orderNumDisplay = matchedOrder.orderNumber || matchedOrder.order_number || matchedOrder.id;
 
+    const waAlreadyPickedUp = hasRealOrderWaybill(matchedOrder) && hasBostaShipmentBeenPickedUp(matchedOrder);
+
     if (isCancel) {
-      updatedStatus = "ملغي";
-      actionName = "إلغاء الطلب";
-      notes = notes.replace(/\[بانتظار_العنوان_الجديد\]/g, "");
-      notes += `\n[واتساب] تم إلغاء الطلب تلقائياً بواسطة العميل عبر الواتساب (${new Date().toLocaleTimeString('ar-EG')}).`;
-      replyMessage = `عزيزي العميل، تم إلغاء طلبك رقم #${orderNumDisplay} بنجاح. ❌ إذا كنت ترغب في إعادة تفعيل الطلب في أي وقت، يسعدنا تواصلك معنا!`;
+      if (waAlreadyPickedUp) {
+        actionName = "طلب إلغاء بعد استلام المندوب";
+        notes = notes.replace(/\[بانتظار_العنوان_الجديد\]/g, "");
+        notes += `\n[واتساب] طلب العميل الإلغاء عبر الواتساب (تم الإبقاء على حالة الشحن ${matchedOrder.status} لأن المندوب استلم الشحنة بالفعل) (${new Date().toLocaleTimeString('ar-EG')}).`;
+        replyMessage = `عزيزي العميل، طلبك رقم #${orderNumDisplay} تم تسليمه بالفعل لشركة الشحن وجارٍ متابعته مع المندوب.`;
+      } else {
+        updatedStatus = "ملغي";
+        actionName = "إلغاء الطلب";
+        notes = notes.replace(/\[بانتظار_العنوان_الجديد\]/g, "");
+        notes += `\n[واتساب] تم إلغاء الطلب تلقائياً بواسطة العميل عبر الواتساب (${new Date().toLocaleTimeString('ar-EG')}).`;
+        replyMessage = `عزيزي العميل، تم إلغاء طلبك رقم #${orderNumDisplay} بنجاح. ❌ إذا كنت ترغب في إعادة تفعيل الطلب في أي وقت، يسعدنا تواصلك معنا!`;
+      }
     } else if (isConfirm) {
       updatedStatus = "قيد_التنفيذ";
       actionName = "تأكيد الطلب";
@@ -6935,19 +7286,38 @@ async function startServer() {
     }
 
     if (matchedStoreDocId && matchedStoreData) {
+      let resolvedOrderPayload: any = {
+        ...matchedOrder,
+        status: updatedStatus,
+        ...(updatedStatus === "ملغي" ? {
+          cancelledAt: matchedOrder.cancelledAt || nowUpdateIso,
+          cancelledVia: matchedOrder.cancelledVia || "WhatsApp Bot",
+        } : {}),
+        customerAddress: customerAddress || matchedOrder.customerAddress,
+        governorate: updatedGovernorate || matchedOrder.governorate,
+        notes: notes,
+        auditLogs: updatedAuditLogs,
+        whatsappLogs: updatedWhatsappLogs,
+        updatedAt: nowUpdateIso
+      };
+
+      if (isCancel && updatedStatus === "ملغي") {
+        const waCancelRes = await cancelPrePickupWaybillAndRefund(resolvedOrderPayload, matchedStoreData, {
+          sourceLabel: "WhatsApp Bot",
+          nowIso: nowUpdateIso,
+          previousStatusBeforeCancel: matchedOrder.status,
+          bostaFallbackApiKey: process.env.BOSTA_API_KEY,
+          turboFallbackApiKey: process.env.TURBO_API_KEY,
+          suffix: "wa_meta"
+        });
+        resolvedOrderPayload = waCancelRes.order;
+        updatedStatus = resolvedOrderPayload.status;
+      }
+
       const orderList = matchedStoreData.orders || [];
       const updatedOrders = orderList.map((o: any) => {
         if (o.id === matchedOrder.id || o.orderNumber === matchedOrder.orderNumber) {
-          return {
-            ...o,
-            status: updatedStatus,
-            customerAddress: customerAddress || o.customerAddress,
-            governorate: updatedGovernorate || o.governorate,
-            notes: notes,
-            auditLogs: updatedAuditLogs,
-            whatsappLogs: updatedWhatsappLogs,
-            updatedAt: nowUpdateIso
-          };
+          return resolvedOrderPayload;
         }
         return o;
       });
@@ -6955,9 +7325,13 @@ async function startServer() {
       await saveStoreDataToD1(cfD1, matchedStoreDocId, matchedStoreData).catch(() => {});
       storeCache.delete(matchedStoreDocId);
     } else {
-      const updatedOrderPayload = {
+      let updatedOrderPayload: any = {
         ...matchedOrder,
         status: updatedStatus,
+        ...(updatedStatus === "ملغي" ? {
+          cancelledAt: matchedOrder.cancelledAt || nowUpdateIso,
+          cancelledVia: matchedOrder.cancelledVia || "WhatsApp Bot",
+        } : {}),
         customerAddress: customerAddress || matchedOrder.customerAddress,
         governorate: updatedGovernorate || matchedOrder.governorate,
         notes,
@@ -6965,6 +7339,23 @@ async function startServer() {
         whatsappLogs: updatedWhatsappLogs,
         updatedAt: nowUpdateIso
       };
+      if (isCancel && updatedStatus === "ملغي") {
+        const fallbackStoreDoc = (sIdTarget ? await getStoreDataFromD1(cfD1, sIdTarget).catch(() => null) : null) || { id: sIdTarget, settings: {}, wallet: { balance: 0, transactions: [] } };
+        const waCancelRes = await cancelPrePickupWaybillAndRefund(updatedOrderPayload, fallbackStoreDoc, {
+          sourceLabel: "WhatsApp Bot",
+          nowIso: nowUpdateIso,
+          previousStatusBeforeCancel: matchedOrder.status,
+          bostaFallbackApiKey: process.env.BOSTA_API_KEY,
+          turboFallbackApiKey: process.env.TURBO_API_KEY,
+          suffix: "wa_meta_fallback"
+        });
+        updatedOrderPayload = waCancelRes.order;
+        updatedStatus = updatedOrderPayload.status;
+        if (waCancelRes.storeMutated && sIdTarget && fallbackStoreDoc) {
+          await saveStoreDataToD1(cfD1, sIdTarget, cleanUndefined(fallbackStoreDoc)).catch(() => {});
+          storeCache.delete(sIdTarget);
+        }
+      }
       await cfD1
         .prepare("UPDATE orders SET status = ?, updated_at = ?, version = version + 1, data_json = ? WHERE id = ?")
         .bind(updatedStatus, nowUpdateIso, JSON.stringify(cleanUndefined(updatedOrderPayload)), matchedOrder.id)
@@ -6993,7 +7384,13 @@ async function startServer() {
              },
              body: JSON.stringify({
                  order: bostaOrderPayload,
-                 config: matchedStoreData.settings.bostaConfig
+                 config: {
+                   ...matchedStoreData.settings.bostaConfig,
+                   insuranceBasis:
+                     (matchedStoreData.settings?.companySpecificFees?.['بوسطة']?.useCustomFees
+                       ? matchedStoreData.settings?.companySpecificFees?.['بوسطة']?.insuranceBasis
+                       : undefined) || matchedStoreData.settings?.insuranceBasis
+                 }
              })
           }).then(res => res.json()).then(async (data) => {
              console.log(`[BOSTA-AUTO] Creation result for #${matchedOrder.orderNumber}:`, data);
@@ -8818,6 +9215,45 @@ Rules:
         return c.json({ success: false, error: "بيانات الطلب غير متوفرة." }, 400);
       }
 
+      // Hard Server-Side Guard: Prevent accidental Bosta shipment to restricted / out-of-coverage areas
+      if (order.allowBostaOutOfCoverageOverride !== true && config?.allowOutOfCoverageOverride !== true) {
+        const addressPayload = {
+          governorate: order.governorate,
+          city: order.city,
+          shippingArea: order.shippingArea,
+          customerAddress: order.customerAddress,
+        };
+        const staticMatches = findBostaOutOfCoverageMatches(addressPayload, config);
+        if (staticMatches.length > 0) {
+          const top = staticMatches[0];
+          return c.json(
+            {
+              success: false,
+              code: "BOSTA_OUT_OF_COVERAGE_BLOCKED",
+              error: `تم منع الشحن تلقائياً عبر بوسطة: العنوان يقع ضمن منطقة محظورة / خارج التغطية (${top.item.governorate} - ${top.item.fullName}). يرجى اختيار شركة شحن بديلة أو تفعيل التخطي اليدوي من نموذج الطلب.`,
+            },
+            400
+          );
+        }
+        if (Array.isArray(cachedDistrictsData) && cachedDistrictsData.length > 0) {
+          const flatUnavail = flattenServerBostaDistrictsList(cachedDistrictsData).filter(
+            (d: any) => d && d.dropOffAvailability === false
+          );
+          const liveMatches = findLiveBostaUnavailableDistrictMatches(addressPayload, flatUnavail);
+          if (liveMatches.length > 0) {
+            const topLive = liveMatches[0];
+            return c.json(
+              {
+                success: false,
+                code: "BOSTA_OUT_OF_COVERAGE_BLOCKED",
+                error: `تم منع الشحن تلقائياً عبر بوسطة: المنطقة (${topLive.governorate} - ${topLive.district}) مصنفة كغير متاحة للتوصيل في API بوسطة.`,
+              },
+              400
+            );
+          }
+        }
+      }
+
       creationKey = `bosta:${String(order.storeId || order.store_id || "unknown")}::${String(order.id || order.orderNumber || "unknown")}`;
       if (activeShipmentCreationKeys.has(creationKey)) {
         return c.json({ success: false, retryable: true, error: "جاري إنشاء شحنة لهذا الطلب بالفعل. انتظر النتيجة الحالية." }, 409);
@@ -9048,10 +9484,22 @@ Rules:
         customerAddressLine = `${customerAddressLine ? customerAddressLine + ' - ' : ''}${specificArea || 'شارع رئيسي - الحي السكني'}`.trim();
       }
 
-      // Automatically attach our webhook URL to the delivery payload as documented in Bosta Webhook How-To
+      // Automatically attach our store-scoped webhook URL to the delivery payload as documented in Bosta Webhook How-To
+      const effectiveStoreId = String(order.storeId || order.store_id || "").trim();
+      const storeDocForWebhook = effectiveStoreId ? await getStoreDataFromD1(cfD1, effectiveStoreId).catch(() => null) : null;
+      const storeBostaCfgForWebhook = storeDocForWebhook?.settings?.bostaConfig || {};
+      const resolvedWebhookHeaderName = (
+        String(config?.webhookHeaderName || storeBostaCfgForWebhook?.webhookHeaderName || "x-bosta-webhook-secret")
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, "") || "x-bosta-webhook-secret"
+      );
+      const resolvedWebhookHeaderValue = String(
+        config?.webhookHeaderValue || storeBostaCfgForWebhook?.webhookHeaderValue || ""
+      ).trim();
+
       const reqUrl = new URL(c.req.url);
       const appOrigin = c.req.header("origin") || `${reqUrl.protocol}//${reqUrl.host}`;
-      const webhookEndpoint = `${appOrigin}/api/webhooks/bosta`;
+      const webhookEndpoint = `${appOrigin}/api/webhooks/bosta${effectiveStoreId ? `?storeId=${encodeURIComponent(effectiveStoreId)}` : ""}`;
 
       const bostaLocationInfo = await resolveBostaDistrictInfo(city, specificArea || savedDistrictName, customerAddressLine);
       const resolvedCityId = isValidBostaReferenceId(bostaLocationInfo.cityId)
@@ -9081,20 +9529,59 @@ Rules:
         }, 400);
       }
 
-      // Calculate total declared goods value for insurance and insurance claims with Bosta
+      // Calculate declared goods value for Bosta insurance (Official Bosta API v2 field: goodsInfo.amount)
+      // Bosta explicitly requires goodsInfo.amount to apply shipment insurance & show "قيمة المنتج" on Bosta Dashboard.
+      const isInsuredOrder = order.isInsured !== false;
       const calculatedItemsValue = (order.items && Array.isArray(order.items) && order.items.length > 0)
-        ? order.items.reduce((sum: number, it: any) => sum + ((Number(it.unitPrice) || Number(it.price) || 0) * (Number(it.quantity) || 1)), 0)
+        ? order.items.reduce((sum: number, it: any) => {
+            const qty = Number(it.quantity) || 1;
+            const unitPrice = Number(it.unitPrice ?? it.price) || 0;
+            const lineDiscount = Number(it.discount) || 0;
+            return sum + Math.max(0, (unitPrice * qty) - lineDiscount);
+          }, 0)
         : 0;
-      
-      const totalGoodsValue = Number(
-        order.insuranceBaseValue ||
-        order.returnProductValue ||
-        order.maintenanceItemValue ||
-        calculatedItemsValue ||
-        order.productPrice ||
-        order.totalPrice ||
-        0
-      );
+      const calculatedItemsCost = (order.items && Array.isArray(order.items) && order.items.length > 0)
+        ? order.items.reduce((sum: number, it: any) => {
+            const qty = Number(it.quantity) || 1;
+            const unitCost = Number(it.cost ?? it.productCost ?? it.purchasePrice) || 0;
+            return sum + (unitCost * qty);
+          }, 0)
+        : 0;
+      const orderProductCost = Number(order.productCost) || calculatedItemsCost || 0;
+      const orderProductPrice = calculatedItemsValue || Number(order.productPrice) || 0;
+
+      const storeSettingsObj = storeDocForWebhook?.settings || {};
+      const companyFeesMap = storeSettingsObj?.companySpecificFees || {};
+      const bostaCompanyFees: any =
+        companyFeesMap['بوسطة'] ||
+        companyFeesMap['Bosta'] ||
+        companyFeesMap['bosta'] ||
+        Object.entries(companyFeesMap).find(([k]) => String(k).toLowerCase().includes('bosta') || String(k).includes('بوسط'))?.[1] ||
+        null;
+      const resolvedInsuranceBasis: string =
+        (config as any)?.insuranceBasis ||
+        (order as any)?.insuranceBasis ||
+        (bostaCompanyFees?.useCustomFees ? bostaCompanyFees?.insuranceBasis : undefined) ||
+        storeSettingsObj?.insuranceBasis ||
+        'price';
+
+      let totalGoodsValue = 0;
+      if (Number(order.insuranceBaseValue) > 0) {
+        totalGoodsValue = Number(order.insuranceBaseValue);
+      } else if ((order.orderType === 'return' || order.shipmentType === 'return') && Number(order.returnProductValue) > 0) {
+        totalGoodsValue = Number(order.returnProductValue);
+      } else if (order.orderType === 'maintenance' && Number(order.maintenanceItemValue) > 0) {
+        totalGoodsValue = Number(order.maintenanceItemValue);
+      } else if (resolvedInsuranceBasis === 'cost' && orderProductCost > 0) {
+        totalGoodsValue = orderProductCost;
+      } else if (resolvedInsuranceBasis === 'total') {
+        const orderShipping = Number(order.shippingFee) || 0;
+        const orderDisc = (order.discountAffectsInsurance ?? true) ? (Number(order.discount) || 0) : 0;
+        totalGoodsValue = Math.max(0, orderProductPrice + orderShipping - orderDisc) || Number(order.totalPrice) || codAmount || 0;
+      } else {
+        totalGoodsValue = orderProductPrice || orderProductCost || Number(order.totalPrice) || codAmount || 0;
+      }
+      totalGoodsValue = Math.max(0, Math.round(totalGoodsValue * 100) / 100);
 
       const bostaPayload: any = {
         type: deliveryType,
@@ -9105,21 +9592,11 @@ Rules:
             itemsCount: itemsCount,
             ...(parcelsCount > 1 ? { parcelsCount, numberOfParcels: parcelsCount } : {}),
             description: description.substring(0, 200),
-            goodsValue: totalGoodsValue,
-            declaredValue: totalGoodsValue,
-            packageValue: totalGoodsValue,
-            items: (order.items && Array.isArray(order.items)) ? order.items.map((it: any) => ({
-              name: String(it.name || it.productName || 'منتج'),
-              price: Number(it.unitPrice || it.price || 0),
-              quantity: Number(it.quantity || 1)
-            })) : []
           },
-          goodsValue: totalGoodsValue,
-          declaredValue: totalGoodsValue
         },
-        goodsValue: totalGoodsValue,
-        declaredValue: totalGoodsValue,
-        packageValue: totalGoodsValue,
+        ...(isInsuredOrder && deliveryType !== 15 && totalGoodsValue > 0
+          ? { goodsInfo: { amount: totalGoodsValue } }
+          : {}),
         cod: codAmount,
         dropOffAddress: (() => {
           const explicitLandmark = String(
@@ -9165,7 +9642,8 @@ Rules:
           return `${multiParcelPrefix}${cleanedNote}`.trim().substring(0, 250);
         })(),
         allowToOpenPackage,
-        webhookUrl: webhookEndpoint
+        webhookUrl: webhookEndpoint,
+        ...(resolvedWebhookHeaderValue ? { webhookCustomHeaders: { [resolvedWebhookHeaderName]: resolvedWebhookHeaderValue } } : {})
       };
 
       // Attach returnSpecs for Exchange (Type 30) and Customer Return Pickup (Type 25)
@@ -9632,10 +10110,51 @@ Rules:
       const isStaging = config?.environment === 'staging';
       const baseUrl = isStaging ? "https://stg-app.bosta.co" : "https://app.bosta.co";
 
+      const bulkStoreId = String(config?.storeId || config?.store_id || c.req.query("storeId") || "").trim();
+      const bulkStoreDoc = bulkStoreId ? await getStoreDataFromD1(cfD1, bulkStoreId).catch(() => null) : null;
+      const bulkStoreCfg = bulkStoreDoc?.settings?.bostaConfig || {};
+      const bulkHeaderName = (
+        String(config?.webhookHeaderName || bulkStoreCfg?.webhookHeaderName || "x-bosta-webhook-secret")
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, "") || "x-bosta-webhook-secret"
+      );
+      const bulkHeaderValue = String(config?.webhookHeaderValue || bulkStoreCfg?.webhookHeaderValue || "").trim();
+      const bulkReqUrl = new URL(c.req.url);
+      const bulkOrigin = c.req.header("origin") || `${bulkReqUrl.protocol}//${bulkReqUrl.host}`;
+      const bulkWebhookUrl = `${bulkOrigin}/api/webhooks/bosta${bulkStoreId ? `?storeId=${encodeURIComponent(bulkStoreId)}` : ""}`;
+      const normalizedDeliveries = Array.isArray(deliveries)
+        ? deliveries.map((d: any) => {
+            const rawGoodsAmount = Number(
+              d?.goodsInfo?.amount ||
+              d?.insuranceBaseValue ||
+              d?.goodsValue ||
+              d?.declaredValue ||
+              d?.productPrice ||
+              d?.cod ||
+              0
+            );
+            const shouldAttachGoodsInfo =
+              d?.isInsured !== false &&
+              Number(d?.type || 10) !== 15 &&
+              rawGoodsAmount > 0 &&
+              !(Number(d?.goodsInfo?.amount) > 0);
+            return {
+              ...d,
+              ...(shouldAttachGoodsInfo
+                ? { goodsInfo: { amount: Math.round(rawGoodsAmount * 100) / 100 } }
+                : {}),
+              webhookUrl: d?.webhookUrl || bulkWebhookUrl,
+              ...(!d?.webhookCustomHeaders && bulkHeaderValue
+                ? { webhookCustomHeaders: { [bulkHeaderName]: bulkHeaderValue } }
+                : {})
+            };
+          })
+        : deliveries;
+
       const resResult = await safeBostaFetch(`${baseUrl}/api/v2/deliveries/bulk?apiVersion=1`, {
         method: "POST",
         headers: { "Authorization": apiKey },
-        body: JSON.stringify({ deliveries })
+        body: JSON.stringify({ deliveries: normalizedDeliveries })
       });
 
       if (!resResult.ok) {
@@ -9954,16 +10473,7 @@ Rules:
           }
         }
 
-        // Method 5: v2 endpoint fallback
-        if (apiKey && !trackingData) {
-          const v2Res = await safeBostaFetch(`${baseUrl}/api/v2/deliveries/${encodeURIComponent(trackingNumber)}`, {
-            headers: authHeaders
-          });
-          if (v2Res.ok && v2Res.data) {
-            trackingData = v2Res.data?.data || v2Res.data?.delivery || v2Res.data;
-            if (trackingData) break;
-          }
-        }
+        // Method 5: removed to avoid 404 on un-provisioned v2 endpoints
       }
 
       if (!trackingData) {
@@ -10316,6 +10826,160 @@ Rules:
       return c.json({ success: false, error: "تعذر تحميل مناطق ومدن بوسطة" }, 500);
     } catch (err: any) {
       return c.json({ success: false, error: err.message }, 500);
+    }
+  });
+
+  // 7.1 Deep Geographic AI Village/Hamlet Coverage Resolver for Bosta Egypt
+  const bostaAiCoverageCache = new Map<string, { ts: number; result: any }>();
+  app.post("/api/bosta/check-coverage-ai", async (c) => {
+    try {
+      const body = await c.req.json();
+      const governorate = String(body?.governorate || body?.shippingArea || "").trim();
+      const city = String(body?.city || "").trim();
+      const customerAddress = String(body?.customerAddress || "").trim();
+      const bostaConfig = body?.bostaConfig || {};
+
+      const fullAddressText = [governorate, city, customerAddress].filter(Boolean).join(" - ").trim();
+      if (fullAddressText.length < 6) {
+        return c.json({ success: false, error: "العنوان قصير جداً للفحص الجغرافي." }, 400);
+      }
+
+      const normGov =
+        resolveCanonicalGovernorate(governorate) || extractCanonicalGovernorateFromText(fullAddressText);
+      const customAreasCount = Array.isArray(bostaConfig?.customOutOfCoverageAreas)
+        ? bostaConfig.customOutOfCoverageAreas.length
+        : 0;
+      const cacheKey = `${normGov}::${normalizeArabicGeoText(city)}::${normalizeArabicGeoText(customerAddress)}::${customAreasCount}`;
+
+      const cached = bostaAiCoverageCache.get(cacheKey);
+      if (cached && Date.now() - cached.ts < 6 * 60 * 60 * 1000) {
+        return c.json({ success: true, cached: true, result: cached.result });
+      }
+
+      // Ensure live Bosta districts cache is populated if possible
+      const now = Date.now();
+      if (!cachedDistrictsData || now - cachedDistrictsTimestamp >= 30 * 60 * 1000) {
+        try {
+          const resResult = await safeBostaFetch(
+            "https://app.bosta.co/api/v2/cities/getAllDistricts?countryId=60e4482c7cb7d4bc4849c4d5"
+          );
+          if (resResult.ok && resResult.data) {
+            cachedDistrictsData = resResult.data?.data?.list || resResult.data?.data || resResult.data;
+            cachedDistrictsTimestamp = now;
+          }
+        } catch {
+          // Non-fatal; continue with static + custom lists
+        }
+      }
+
+      // Build concise restricted list scoped to detected governorate
+      const mergedAreas = mergeBostaCoverageAreas(bostaConfig).filter((a) => !a.isCovered);
+      const govRestrictedSet = new Set<string>();
+      for (const a of mergedAreas) {
+        const aGov = resolveCanonicalGovernorate(a.governorate);
+        if (!normGov || !aGov || aGov === normGov) {
+          govRestrictedSet.add(`${a.governorate} / ${a.fullName}`);
+        }
+      }
+      if (Array.isArray(cachedDistrictsData)) {
+        const flat = flattenServerBostaDistrictsList(cachedDistrictsData);
+        for (const d of flat as any[]) {
+          if (d?.dropOffAvailability !== false) continue;
+          const gLabel = String(d.cityNameAr || d.cityOtherName || d.cityName || "").trim();
+          const dGov = resolveCanonicalGovernorate(gLabel);
+          if (normGov && dGov && dGov !== normGov) continue;
+          const zLabel = String(d.zoneNameAr || d.zoneOtherName || d.zoneName || "").trim();
+          const distLabel = String(d.districtNameAr || d.districtOtherName || d.districtName || "").trim();
+          if (distLabel) {
+            govRestrictedSet.add(`${gLabel} / ${zLabel ? `${zLabel} - ` : ""}${distLabel}`);
+          }
+        }
+      }
+
+      const restrictedSample = Array.from(govRestrictedSet).slice(0, 120);
+
+      const prompt = [
+        "أنت خبير جغرافيا إدارية مصرية وشبكات توصيل شركات الشحن في مصر (وخاصة بوسطة Bosta).",
+        "المطلوب فحص عنوان عميل مصري بدقة شديدة لمعرفة:",
+        "1) المحافظة والمركز/المدينة والقرية أو النجع أو العزبة الحقيقية التي ينتمي إليها العنوان (حتى مع الأخطاء الإملائية).",
+        "2) هل هذه القرية أو النجع أو العزبة تقع فعلياً داخل أو تتبع إدارياً أو جغرافياً أياً من المناطق المحظورة/خارج التغطية المرفقة؟",
+        "3) حتى لو لم يُذكر اسم القرية حرفياً في القائمة: هل العنوان يقع في قرية نائية / عزبة / نجع / ظهير صحراوي / طريق صحراوي / منطقة حدودية أو ريفية بعيدة يصعب على بوسطة التوصيل لها؟",
+        "",
+        "قواعد التصنيف:",
+        "- blocked: القرية/المنطقة تتبع فعلياً أو تطابق منطقة محظورة من القائمة، أو تقع في منطقة حدودية/صحراوية معروفة بخروجها عن تغطية بوسطة (مثل الواحات، شلاتين، حلايب، سيوة، السلوم، براني، شمال سيناء، سانت كاترين، طابا، الظهير الصحراوي، قرى الخريجين/البنجر).",
+        "- caution: قرية ريفية أو نجع أو عزبة صغيرة بعيدة عن قلب المدينة/المركز (مثل القرى الريفية في الصعيد والدلتا كالمحامدة القبلية وغيرها) ولم تظهر كحي مستقل مغطى ببوسطة؛ قد يرفضها المندوب أو تُرجع كخارج نطاق التغطية وتحتاج مراجعة أو شركة شحن بديلة.",
+        "- safe: مدينة رئيسية أو حي حضري معروف داخل نطاق التغطية المعتاد لبوسطة.",
+        "",
+        `بيانات العنوان المدخل:`,
+        `- المحافظة المختارة: ${governorate || "غير محددة"}`,
+        `- المدينة/المنطقة المختارة: ${city || "غير محددة"}`,
+        `- العنوان بالتفصيل: ${customerAddress || "غير محدد"}`,
+        "",
+        restrictedSample.length > 0
+          ? `قائمة المناطق المحظورة / غير المتاحة في بوسطة لهذه المحافظة:\n${restrictedSample.map((s) => `- ${s}`).join("\n")}`
+          : "لا توجد مناطق محظورة مسجلة لهذه المحافظة في القائمة المختصرة.",
+      ].join("\n");
+
+      const aiRes = await generateContentWithRobustRetry({
+        model: "gemini-4-hydrogen",
+        contents: prompt,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          responseMimeType: "application/json",
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              riskLevel: {
+                type: Type.STRING,
+                enum: ["blocked", "caution", "safe"],
+                description: "blocked if definitely inside/matches out-of-coverage, caution if remote rural village/nagaa/ezba that may fail Bosta delivery, safe if standard urban/covered area",
+              },
+              detectedGovernorate: { type: Type.STRING },
+              detectedCenter: { type: Type.STRING },
+              detectedVillage: { type: Type.STRING },
+              matchedRestrictedArea: { type: Type.STRING },
+              reasonAr: { type: Type.STRING },
+              recommendedActionAr: { type: Type.STRING },
+            },
+            required: [
+              "riskLevel",
+              "detectedGovernorate",
+              "detectedCenter",
+              "detectedVillage",
+              "matchedRestrictedArea",
+              "reasonAr",
+              "recommendedActionAr",
+            ],
+          },
+        },
+      });
+
+      const rawText = String(aiRes?.text || "{}").trim();
+      const parsed = JSON.parse(rawText);
+      const result = {
+        riskLevel:
+          parsed.riskLevel === "blocked" || parsed.riskLevel === "caution" ? parsed.riskLevel : "safe",
+        detectedGovernorate: String(parsed.detectedGovernorate || "").trim(),
+        detectedCenter: String(parsed.detectedCenter || "").trim(),
+        detectedVillage: String(parsed.detectedVillage || "").trim(),
+        matchedRestrictedArea: String(parsed.matchedRestrictedArea || "").trim(),
+        reasonAr: String(parsed.reasonAr || "").trim(),
+        recommendedActionAr: String(parsed.recommendedActionAr || "").trim(),
+      };
+
+      if (bostaAiCoverageCache.size > 400) {
+        const firstKey = bostaAiCoverageCache.keys().next().value;
+        if (firstKey) bostaAiCoverageCache.delete(firstKey);
+      }
+      bostaAiCoverageCache.set(cacheKey, { ts: Date.now(), result });
+
+      return c.json({ success: true, cached: false, result });
+    } catch (err: any) {
+      console.error("[BOSTA-AI-COVERAGE-ERROR]", err?.message || err);
+      return c.json(
+        { success: false, error: err?.message || "تعذر إجراء الفحص الجغرافي الذكي حالياً." },
+        500
+      );
     }
   });
 
@@ -11424,6 +12088,67 @@ Rules:
       success: true,
       message: "تم إلغاء وتصفير بيانات الربط بنجاح."
     });
+  });
+
+  // 9.1 Generate or Rotate Store-Scoped Bosta Webhook Secret Header
+  app.post("/api/bosta/webhook-secret", async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const storeId = String(body?.storeId || body?.store_id || "").trim();
+      if (!storeId) {
+        return c.json({ success: false, error: "معرف المتجر مطلوب لإصدار مفتاح أمان الـ Webhook." }, 400);
+      }
+
+      const access = await requireConfirmItStoreAccess(c, storeId);
+      if (!access.ok) {
+        return c.json({ success: false, error: access.error || "غير مصرح" }, (access.status || 401) as any);
+      }
+
+      const storeData = await getStoreDataFromD1(cfD1, storeId).catch(() => null);
+      if (!storeData) {
+        return c.json({ success: false, error: "المتجر غير موجود." }, 404);
+      }
+
+      const existingBostaCfg = storeData?.settings?.bostaConfig || {};
+      const headerName = (
+        String(body?.webhookHeaderName || existingBostaCfg?.webhookHeaderName || "x-bosta-webhook-secret")
+          .trim()
+          .replace(/[^a-zA-Z0-9_-]/g, "") || "x-bosta-webhook-secret"
+      );
+
+      const customSecret = typeof body?.customSecret === "string" ? body.customSecret.trim() : "";
+      const nextSecret = customSecret.length >= 16 ? customSecret : crypto.randomBytes(24).toString("hex");
+      const verifyHeader = body?.webhookVerifyHeader !== undefined
+        ? Boolean(body.webhookVerifyHeader)
+        : (existingBostaCfg?.webhookVerifyHeader !== undefined ? Boolean(existingBostaCfg.webhookVerifyHeader) : true);
+
+      const nextStoreData = cleanUndefined({
+        ...storeData,
+        settings: {
+          ...(storeData.settings || {}),
+          bostaConfig: {
+            ...existingBostaCfg,
+            webhookHeaderName: headerName,
+            webhookHeaderValue: nextSecret,
+            webhookVerifyHeader: verifyHeader
+          }
+        }
+      });
+
+      await saveStoreDataToD1(cfD1, storeId, nextStoreData);
+
+      return c.json({
+        success: true,
+        storeId,
+        webhookHeaderName: headerName,
+        webhookHeaderValue: nextSecret,
+        webhookVerifyHeader: verifyHeader,
+        message: "تم إصدار وحفظ مفتاح أمان Webhook لبوسطة بنجاح."
+      });
+    } catch (err: any) {
+      console.error("[BOSTA-WEBHOOK-SECRET-ERR]", err);
+      return c.json({ success: false, error: err?.message || "تعذر إنشاء مفتاح أمان الـ Webhook." }, 500);
+    }
   });
 
   // ==========================================
@@ -13127,6 +13852,899 @@ Rules:
     return record.count > maxRequests;
   };
 
+  const constantTimeHeaderEqual = (aRaw: string, bRaw: string): boolean => {
+    const a = Buffer.from(String(aRaw || ""), "utf8");
+    const b = Buffer.from(String(bRaw || ""), "utf8");
+    if (a.length === 0 || b.length === 0 || a.length !== b.length) return false;
+    return crypto.timingSafeEqual(a, b);
+  };
+
+  interface ProcessBostaWebhookOptions {
+    storeIdHint?: string;
+    skipAuth?: boolean;
+    bypassDuplicateGuard?: boolean;
+    requestHeaders?: Record<string, string>;
+    isReplay?: boolean;
+    replayLogId?: string;
+    isSimulation?: boolean;
+  }
+
+  const processBostaWebhookPayload = async (body: any, options: ProcessBostaWebhookOptions = {}) => {
+    // Extract tracking number from multiple possible locations in Bosta payload
+    const trackingNumber = body?.trackingNumber ||
+                           body?.data?.trackingNumber ||
+                           body?.delivery?.trackingNumber ||
+                           body?.transitEvents?.[0]?.trackingNumber;
+
+    const businessRef = body?.businessReference ||
+                        body?.data?.businessReference ||
+                        body?.delivery?.businessReference ||
+                        body?.reference;
+
+    const bostaDeliveryId = body?._id ||
+                            body?.data?._id ||
+                            body?.delivery?._id ||
+                            body?.deliveryId;
+
+    const rawDeliveryType =
+      body?.type ??
+      body?.data?.type ??
+      body?.delivery?.type;
+    const deliveryTypeStr = unwrapBostaDeliveryType(rawDeliveryType) || undefined;
+
+    // Extract state object / string
+    const stateObj = body?.state ||
+                     body?.data?.state ||
+                     body?.delivery?.state ||
+                     body?.status ||
+                     body?.data?.status;
+
+    let stateValue = "";
+    let stateCode: number | null = null;
+    let reason =
+      body?.exceptionReason ||
+      body?.latestExceptionReason ||
+      body?.returnReason ||
+      body?.delayReason ||
+      body?.reason ||
+      body?.notes ||
+      body?.data?.exceptionReason ||
+      body?.data?.reason ||
+      body?.delivery?.exceptionReason ||
+      "";
+    let promiseDate =
+      body?.deliveryPromiseDate ||
+      body?.promiseDate ||
+      body?.nextAttemptDate ||
+      body?.scheduledDate ||
+      body?.rescheduledDate ||
+      body?.data?.deliveryPromiseDate ||
+      body?.delivery?.deliveryPromiseDate ||
+      "";
+
+    if (typeof stateObj === "object" && stateObj !== null) {
+      stateValue = stateObj.value || stateObj.status || "";
+      stateCode = typeof stateObj.code === "number" ? stateObj.code : (stateObj.code ? Number(stateObj.code) : null);
+      if (!reason && (stateObj.exceptionReason || stateObj.reason)) {
+        reason = stateObj.exceptionReason || stateObj.reason;
+      }
+      if (!promiseDate && (stateObj.deliveryPromiseDate || stateObj.nextAttemptDate)) {
+        promiseDate = stateObj.deliveryPromiseDate || stateObj.nextAttemptDate;
+      }
+    } else if (typeof stateObj === "string") {
+      stateValue = stateObj;
+    }
+
+    if ((stateCode === null || Number.isNaN(stateCode)) && typeof body?.code === "number") {
+      stateCode = body.code;
+    }
+
+    const rawExceptionCode =
+      body?.exceptionCode ??
+      (typeof stateObj === "object" && stateObj !== null ? stateObj.exceptionCode : undefined) ??
+      body?.data?.exceptionCode ??
+      body?.delivery?.exceptionCode;
+    const exceptionCode =
+      rawExceptionCode !== undefined && rawExceptionCode !== null && String(rawExceptionCode).trim() !== "" && Number.isFinite(Number(rawExceptionCode))
+        ? Number(rawExceptionCode)
+        : null;
+
+    if (!reason && exceptionCode !== null) {
+      const codeTranslation = translateBostaExceptionCode(exceptionCode);
+      if (codeTranslation?.arabic) {
+        reason = codeTranslation.arabic;
+      }
+    }
+
+    const rawConfirmed =
+      body?.isConfirmedDelivery ??
+      body?.data?.isConfirmedDelivery ??
+      body?.delivery?.isConfirmedDelivery ??
+      (typeof stateObj === "object" && stateObj !== null ? stateObj.isConfirmedDelivery : undefined);
+    const isConfirmedDelivery =
+      typeof rawConfirmed === "boolean"
+        ? rawConfirmed
+        : rawConfirmed === "true"
+          ? true
+          : rawConfirmed === "false"
+            ? false
+            : undefined;
+
+    const rawWebhookCod =
+      body?.cod ??
+      body?.data?.cod ??
+      body?.delivery?.cod ??
+      (typeof stateObj === "object" && stateObj !== null ? stateObj.cod : undefined);
+    const parsedWebhookCod =
+      rawWebhookCod !== undefined && rawWebhookCod !== null && String(rawWebhookCod).trim() !== "" && Number.isFinite(Number(rawWebhookCod))
+        ? Number(rawWebhookCod)
+        : undefined;
+
+    const formattedPromiseDate = promiseDate ? formatArabicPromiseDate(promiseDate) : "";
+
+    if (!trackingNumber && !businessRef && !bostaDeliveryId) {
+      return {
+        ok: false,
+        status: 400,
+        payload: { success: false, reason: "No tracking number or order reference provided" }
+      };
+    }
+
+    const storeIdHint = String(options.storeIdHint || "").trim();
+    const mappedStatusBase = mapBostaStatus(stateValue, stateCode, { deliveryType: deliveryTypeStr });
+    const eventAt = getEventAt(body);
+    const receivedAt = new Date().toISOString();
+    const eventKey = buildEventKey({
+      carrier: 'bosta',
+      trackingNumber: trackingNumber ? String(trackingNumber) : undefined,
+      externalId: bostaDeliveryId ? String(bostaDeliveryId) : businessRef ? String(businessRef) : undefined,
+      externalStatus: String(stateValue || ''),
+      externalCode: stateCode,
+      eventAt,
+    });
+
+    if (!options.bypassDuplicateGuard && eventKey && isDuplicateCarrierEvent(eventKey)) {
+      console.log(`[BOSTA-WEBHOOK] Fast-path deduplication: Event ${eventKey} already processed recently.`);
+      return {
+        ok: true,
+        status: 200,
+        payload: { success: true, duplicate: true, message: "Duplicate webhook event skipped" }
+      };
+    }
+
+    // Parameterized D1 lookup (store-scoped first when ?storeId= is supplied, indexed cross-store fallback otherwise)
+    interface MatchedOrderRow {
+      id: string;
+      storeId: string;
+      data: any;
+    }
+    const matchedDocs: MatchedOrderRow[] = [];
+    const seenDocKeys = new Set<string>();
+
+    const tnStr = trackingNumber ? String(trackingNumber).trim() : "";
+    const bIdStr = bostaDeliveryId ? String(bostaDeliveryId).trim() : "";
+    const refStr = businessRef ? String(businessRef).trim() : "";
+    const noMatchSentinel = "__NO_MATCH_SENTINEL__";
+    const tnLike = tnStr ? `%"${tnStr}"%` : noMatchSentinel;
+    const bIdLike = bIdStr ? `%"${bIdStr}"%` : noMatchSentinel;
+    const refLike = refStr ? `%"${refStr}"%` : noMatchSentinel;
+
+    const collectMatchingRows = (rows: any[]) => {
+      for (const row of rows) {
+        let oData: any = {};
+        try { oData = row.data_json ? JSON.parse(row.data_json) : {}; } catch {}
+        if (!oData || typeof oData !== "object") continue;
+
+        const hitTrack = Boolean(tnStr && (
+          String(oData.waybillNumber || "") === tnStr ||
+          String(oData.bostaTrackingNumber || "") === tnStr ||
+          String(oData.trackingNumber || "") === tnStr
+        ));
+        const hitDelivery = Boolean(bIdStr && String(oData.bostaDeliveryId || "") === bIdStr);
+        const hitRef = Boolean(refStr && (
+          String(oData.orderNumber || row.order_number || "") === refStr ||
+          String(row.id) === refStr ||
+          String(oData.id || "") === refStr
+        ));
+
+        if (hitTrack || hitDelivery || hitRef) {
+          const resolvedStore = String(row.store_id || oData.storeId || oData.store_id || storeIdHint || "main_store");
+          const dedupKey = `${resolvedStore}::${String(row.id)}`;
+          if (!seenDocKeys.has(dedupKey)) {
+            seenDocKeys.add(dedupKey);
+            matchedDocs.push({
+              id: String(row.id),
+              storeId: resolvedStore,
+              data: oData
+            });
+          }
+        }
+      }
+    };
+
+    if (storeIdHint) {
+      const scopedRes = await cfD1
+        .prepare(
+          `SELECT store_id, id, order_number, data_json
+           FROM orders
+           WHERE store_id = ?
+             AND (order_number = ? OR id = ? OR data_json LIKE ? OR data_json LIKE ? OR data_json LIKE ? OR data_json LIKE ?)
+           ORDER BY updated_at DESC
+           LIMIT 50`
+        )
+        .bind(storeIdHint, refStr || noMatchSentinel, refStr || noMatchSentinel, tnLike, bIdLike, refLike, noMatchSentinel)
+        .all<any>();
+      collectMatchingRows(scopedRes?.results || []);
+    } else {
+      const crossStoreRes = await cfD1
+        .prepare(
+          `SELECT store_id, id, order_number, data_json
+           FROM orders
+           WHERE (order_number = ? OR id = ? OR data_json LIKE ? OR data_json LIKE ? OR data_json LIKE ?)
+           ORDER BY updated_at DESC
+           LIMIT 100`
+        )
+        .bind(refStr || noMatchSentinel, refStr || noMatchSentinel, tnLike, bIdLike, refLike)
+        .all<any>();
+      collectMatchingRows(crossStoreRes?.results || []);
+    }
+
+    // Verify Custom Webhook Security Header (webhookCustomHeaders / Authorization) if enabled for the store
+    if (!options.skipAuth) {
+      const candidateStoreIds = Array.from(
+        new Set(
+          [
+            storeIdHint,
+            ...matchedDocs.map((m) => m.storeId)
+          ].filter(Boolean)
+        )
+      );
+      const reqHeaders = options.requestHeaders || {};
+
+      for (const candidateStoreId of candidateStoreIds) {
+        const candidateStoreDoc = await getStoreDataFromD1(cfD1, candidateStoreId).catch(() => null);
+        const cfg = candidateStoreDoc?.settings?.bostaConfig;
+        const expectedSecret = String(cfg?.webhookHeaderValue || "").trim();
+        const verifyEnabled = cfg?.webhookVerifyHeader === true || (cfg?.webhookVerifyHeader !== false && Boolean(expectedSecret));
+
+        if (expectedSecret && verifyEnabled) {
+          const configuredHeaderName = String(cfg?.webhookHeaderName || "x-bosta-webhook-secret").trim().toLowerCase();
+          const directHeaderVal = String(reqHeaders[configuredHeaderName] || "").trim();
+          const authHeaderVal = String(reqHeaders["authorization"] || "").trim();
+          const normalizedAuthVal = authHeaderVal.toLowerCase().startsWith("bearer ")
+            ? authHeaderVal.slice(7).trim()
+            : authHeaderVal;
+
+          const matchedDirect = directHeaderVal ? constantTimeHeaderEqual(directHeaderVal, expectedSecret) : false;
+          const matchedAuth = normalizedAuthVal ? constantTimeHeaderEqual(normalizedAuthVal, expectedSecret) : false;
+
+          if (!matchedDirect && !matchedAuth) {
+            const failLogId = `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+            const failAt = new Date().toISOString();
+            const failPayload = {
+              trackingNumber: trackingNumber || businessRef || null,
+              businessReference: businessRef || null,
+              bostaDeliveryId: bostaDeliveryId || null,
+              stateValue: stateValue || null,
+              stateCode: stateCode !== null ? stateCode : null,
+              exceptionCode,
+              deliveryType: deliveryTypeStr || null,
+              authFailed: true,
+              error: "Unauthorized webhook secret header",
+              matchedOrdersCount: 0,
+              rawPayload: body,
+              receivedAt: failAt
+            };
+            await cfD1
+              .prepare(
+                `INSERT INTO webhook_logs (id, store_id, source, event_type, success, status_code, occurred_at, data_json)
+                 VALUES (?, ?, 'bosta', ?, 0, 401, ?, ?)`
+              )
+              .bind(
+                failLogId,
+                candidateStoreId,
+                String(stateValue || "bosta_auth_failed"),
+                failAt,
+                JSON.stringify(failPayload)
+              )
+              .run()
+              .catch(() => {});
+
+            return {
+              ok: false,
+              status: 401,
+              payload: { success: false, error: "Unauthorized Bosta webhook header" }
+            };
+          }
+        }
+      }
+    }
+
+    console.log(`[BOSTA-WEBHOOK] Decoded tracking: ${trackingNumber}, ref: ${businessRef}, storeHint: ${storeIdHint || 'none'}, state: ${stateValue} (code: ${stateCode}), type: ${deliveryTypeStr || 'default'}, exceptionCode: ${exceptionCode ?? 'none'}, isConfirmedDelivery: ${isConfirmedDelivery}, matched: ${matchedDocs.length}`);
+
+    let updatedOrderCount = 0;
+    let lastMappedStatus: string | undefined = mappedStatusBase;
+    let lastCodDiff: number | undefined;
+
+    // Helper to send WhatsApp notification on status change if configured
+    const sendStatusWhatsAppNotification = async (
+      orderData: any,
+      targetStoreId: string,
+      statusTitle: string,
+      trackNum: string,
+      statusReason?: string,
+      promiseText?: string
+    ) => {
+      try {
+        const storeData = await getStoreDataFromD1(cfD1, targetStoreId || "main_store").catch(() => null);
+        const globalRow = await cfD1.prepare("SELECT value_json FROM app_settings WHERE key = 'global'").first<any>().catch(() => null);
+        let globalData: any = null;
+        try { globalData = globalRow?.value_json ? JSON.parse(globalRow.value_json) : null; } catch {}
+        const storeSettings = storeData?.settings || globalData;
+
+        const bostaCfg = storeSettings?.bostaConfig;
+        const waCfg = storeSettings?.whatsappConfig;
+
+        // Check if status update WhatsApp is active
+        if (bostaCfg?.autoSendWhatsAppOnStatusChange && waCfg?.isActive) {
+          const custPhone = orderData.customerPhone || orderData.phone;
+          if (!custPhone) return;
+
+          let cleanPhone = custPhone.toString().replace(/\D/g, "");
+          if (cleanPhone.startsWith("01") && cleanPhone.length === 11) {
+            cleanPhone = "2" + cleanPhone;
+          }
+
+          const storeName = storeSettings?.storeName || "متجرنا";
+          const trackingUrl = `https://bosta.co/tracking-shipment/?track=${encodeURIComponent(trackNum)}`;
+          const codAmount = orderData.totalPrice || (orderData.productPrice || 0) + (orderData.shippingFee || 0) - (orderData.discount || 0);
+          const cleanPromise = String(promiseText || "").trim();
+
+          let message = "";
+          if (bostaCfg.whatsappStatusMessageTemplate && bostaCfg.whatsappStatusMessageTemplate.trim()) {
+            message = bostaCfg.whatsappStatusMessageTemplate
+              .replace(/{customerName}/g, orderData.customerName || "عميلنا العزيز")
+              .replace(/{orderNumber}/g, String(orderData.orderNumber || orderData.id || ""))
+              .replace(/{status}/g, statusTitle)
+              .replace(/{trackingNumber}/g, trackNum)
+              .replace(/{trackingUrl}/g, trackingUrl)
+              .replace(/{totalPrice}/g, String(codAmount))
+              .replace(/{storeName}/g, storeName)
+              .replace(/{shippingCompany}/g, "بوسطة (Bosta)")
+              .replace(/{reason}/g, statusReason || "")
+              .replace(/{promiseDate}/g, cleanPromise)
+              .replace(/{address}/g, orderData.customerAddress || "");
+          } else {
+            let statusLine = `📢 حالة الشحنة الحالية: *${statusTitle}*`;
+            if (statusReason) {
+              statusLine += ` (${statusReason})`;
+            }
+            const promiseLine = cleanPromise ? `📅 *موعد المحاولة القادمة:* ${cleanPromise}\n` : "";
+            message = `مرحباً ${orderData.customerName || "عميلنا العزيز"} 👋،\n` +
+              `تحديث جديد بخصوص طلبك رقم #${orderData.orderNumber || orderData.id} المشحون عبر *بوسطة (Bosta)*:\n\n` +
+              `${statusLine}\n` +
+              `${promiseLine}` +
+              `📋 *رقم البوليصة:* ${trackNum}\n` +
+              `🔗 *رابط التتبع المباشر:*\n${trackingUrl}\n\n` +
+              `نتمنى لك يوماً سعيداً من فريق *${storeName}*! ❤️`;
+          }
+
+          if (waCfg.providerType === "meta_cloud") {
+            const phoneNumberId = waCfg.phoneNumberId || waCfg.instanceId;
+            const accessToken = waCfg.accessToken || waCfg.token;
+            if (phoneNumberId && accessToken) {
+              await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
+                method: "POST",
+                headers: {
+                  "Authorization": `Bearer ${accessToken}`,
+                  "Content-Type": "application/json"
+                },
+                body: JSON.stringify({
+                  messaging_product: "whatsapp",
+                  recipient_type: "individual",
+                  to: cleanPhone,
+                  type: "text",
+                  text: { preview_url: true, body: message }
+                })
+              }).catch(e => console.error("[BOSTA-WA-META-ERR]", e.message));
+            }
+          } else if (waCfg.apiUrl && waCfg.token) {
+            let finalApiUrl = (waCfg.apiUrl || "").trim();
+            if (!finalApiUrl.startsWith("http")) finalApiUrl = "https://" + finalApiUrl;
+            if (finalApiUrl.includes("api.ultramsg.com") && !finalApiUrl.includes("/messages/")) {
+              if (!finalApiUrl.endsWith("/")) finalApiUrl += "/";
+              finalApiUrl += "messages/chat";
+            }
+            await fetch(finalApiUrl, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({
+                token: waCfg.token,
+                to: cleanPhone,
+                body: message,
+                priority: 10
+              })
+            }).catch(e => console.error("[BOSTA-WA-API-ERR]", e.message));
+          }
+          console.log(`[BOSTA-WEBHOOK] Sent status WhatsApp update to ${cleanPhone} for order #${orderData.orderNumber || orderData.id}`);
+        }
+      } catch (waErr: any) {
+        console.error("[BOSTA-WEBHOOK] WhatsApp dispatch error:", waErr.message);
+      }
+    };
+
+    for (const orderDoc of matchedDocs) {
+      const currentData = orderDoc.data;
+      const orderHasPickedUp = hasBostaShipmentBeenPickedUp(currentData);
+      const effectiveDeliveryType = deliveryTypeStr || currentData.bostaDeliveryType;
+      const mappedStatus = mapBostaStatus(stateValue, stateCode, {
+        deliveryType: effectiveDeliveryType,
+        hasPickedUp: orderHasPickedUp,
+      });
+      if (mappedStatus) {
+        lastMappedStatus = mappedStatus;
+      }
+
+      const expectedCod =
+        currentData.paymentStatus === "مدفوع"
+          ? 0
+          : Number(
+              currentData.totalAmountOverride ??
+                currentData.totalPrice ??
+                Math.max(
+                  0,
+                  (Number(currentData.productPrice) || 0) +
+                    (Number(currentData.shippingFee) || 0) +
+                    (Number(currentData.tax) || 0) -
+                    (Number(currentData.discount) || 0) -
+                    (Number(currentData.advancePayment) || 0)
+                )
+            ) || 0;
+      const isDeliveredEvent = stateCode === 45 || mappedStatus === "تم_توصيلها" || mappedStatus === "تم_الاستبدال";
+      const codDiff =
+        isDeliveredEvent && parsedWebhookCod !== undefined
+          ? Number((parsedWebhookCod - expectedCod).toFixed(2))
+          : undefined;
+      if (codDiff !== undefined) {
+        lastCodDiff = codDiff;
+      }
+
+      const shippingUpdate = {
+        carrier: 'bosta',
+        externalStatus: String(stateValue || ''),
+        externalCode: stateCode,
+        internalStatus: mappedStatus,
+        reason: String(reason || ''),
+        eventAt,
+        receivedAt,
+        trackingNumber: trackingNumber ? String(trackingNumber) : undefined,
+        externalId: bostaDeliveryId ? String(bostaDeliveryId) : businessRef ? String(businessRef) : undefined,
+        metadata: {
+          ...(exceptionCode !== null ? { exceptionCode } : {}),
+          ...(isConfirmedDelivery !== undefined ? { isConfirmedDelivery } : {}),
+          ...(effectiveDeliveryType ? { deliveryType: effectiveDeliveryType } : {}),
+          ...(parsedWebhookCod !== undefined && isDeliveredEvent ? { collectedCod: parsedWebhookCod, expectedCod, codDiff } : {}),
+          ...(formattedPromiseDate ? { formattedPromiseDate } : {})
+        },
+        source: 'webhook' as const,
+      };
+      if (!options.bypassDuplicateGuard && !shouldApplyShippingUpdate(currentData, shippingUpdate, eventKey)) {
+        console.log(`[BOSTA-WEBHOOK] Ignoring duplicate or older event for order ${orderDoc.id}`);
+        continue;
+      }
+      const oldStatus = currentData.status;
+      const newStatus = mappedStatus || oldStatus;
+
+      if (newStatus !== oldStatus) {
+        try {
+          const globalRow = await cfD1.prepare("SELECT value_json FROM app_settings WHERE key = 'global'").first<any>().catch(() => null);
+          let currentSettings: any = null;
+          try { currentSettings = globalRow?.value_json ? JSON.parse(globalRow.value_json) : null; } catch {}
+
+          if (currentSettings) {
+            const empId = currentData.assignedEmployeeId || currentData.assignedTo || currentData.createdBy;
+            if (empId && Array.isArray(currentSettings.employees)) {
+              const employees = [...currentSettings.employees];
+              const empIndex = employees.findIndex((e: any) => e.id === empId || e.phone === empId);
+              if (empIndex !== -1) {
+                const employee = employees[empIndex];
+                const commType = employee.commissionType || "fixed";
+                const commValue = employee.commissionValue || 0;
+
+                if (commValue > 0) {
+                  let commissionAmount = 0;
+                  if (commType === "percentage") {
+                    const orderTotal = Number(currentData.productPrice) || 0;
+                    commissionAmount = Number((orderTotal * (commValue / 100)).toFixed(2));
+                  } else {
+                    commissionAmount = Number(commValue);
+                  }
+
+                  const isOldDelivered = ["تم_توصيلها", "تم_التحصيل", "تم_الاستبدال"].includes(oldStatus);
+                  const isNewDelivered = ["تم_توصيلها", "تم_التحصيل", "تم_الاستبدال"].includes(newStatus);
+
+                  if (isOldDelivered !== isNewDelivered) {
+                    const targetEmployee = { ...employee };
+                    const currentBalance = targetEmployee.balance || 0;
+                    const txs = targetEmployee.commissionTransactions ? [...targetEmployee.commissionTransactions] : [];
+
+                    if (isNewDelivered && !isOldDelivered) {
+                      const txId = `comm_add_${orderDoc.id}_${Date.now()}`;
+                      const newTx = {
+                        id: txId,
+                        amount: commissionAmount,
+                        type: "deposit",
+                        orderId: orderDoc.id,
+                        orderNumber: currentData.orderNumber,
+                        date: new Date().toISOString(),
+                        status: "completed",
+                      };
+                      targetEmployee.balance = Number((currentBalance + commissionAmount).toFixed(2));
+                      targetEmployee.commissionTransactions = [newTx, ...txs];
+                    } else if (!isNewDelivered && isOldDelivered) {
+                      const txId = `comm_rev_${orderDoc.id}_${Date.now()}`;
+                      const newTx = {
+                        id: txId,
+                        amount: commissionAmount,
+                        type: "withdrawal",
+                        orderId: orderDoc.id,
+                        orderNumber: currentData.orderNumber,
+                        date: new Date().toISOString(),
+                        status: "completed",
+                      };
+                      targetEmployee.balance = Number((currentBalance - commissionAmount).toFixed(2));
+                      targetEmployee.commissionTransactions = [newTx, ...txs];
+                    }
+
+                    employees[empIndex] = targetEmployee;
+                    const updatedGlobal = { ...currentSettings, employees };
+                    await cfD1
+                      .prepare(
+                        `INSERT INTO app_settings (key, value_json, updated_at)
+                         VALUES ('global', ?, ?)
+                         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
+                      )
+                      .bind(JSON.stringify(updatedGlobal), new Date().toISOString())
+                      .run();
+                    console.log(`[BOSTA-WEBHOOK] Calculated and updated commission for employee ${empId}: Balance ${targetEmployee.balance}`);
+                  }
+                }
+              }
+            }
+          }
+        } catch (commErr: any) {
+          console.error("[BOSTA-WEBHOOK-COMMISSION-ERR]", commErr.message);
+        }
+
+        // Wallet/Financial Reversal for pre-shipping statuses
+        try {
+          const storeId = orderDoc.storeId || currentData.storeId || currentData.store_id || "main_store";
+          const storeData = await getStoreDataFromD1(cfD1, storeId).catch(() => null);
+          if (storeData) {
+            const wallet = storeData.wallet || { balance: 0, transactions: [] };
+
+            const preShippingStatuses = [
+              "في_انتظار_المكالمة",
+              "جاري_المراجعة",
+              "قيد_التنفيذ",
+              "مؤجل",
+              "مجدول",
+            ];
+
+            const wasDeducted = currentData.shippingAndInsuranceDeducted;
+            const isGoingPreShipping = preShippingStatuses.includes(newStatus) || (stateCode === 49 && !orderHasPickedUp);
+
+            if (wasDeducted && isGoingPreShipping) {
+              const refundTransactions: any[] = [];
+              let totalRefund = 0;
+
+              // 1. Refund shipping fee
+              const shippingFee = Number(currentData.shippingFee) || 0;
+              if (shippingFee > 0) {
+                refundTransactions.push({
+                  id: `revert_ship_${orderDoc.id}_${Date.now()}`,
+                  type: "إيداع",
+                  amount: shippingFee,
+                  date: new Date().toISOString(),
+                  note: `إعادة مصاريف شحن أوردر #${currentData.orderNumber} (تغيير الحالة تلقائياً إلى ${newStatus})`,
+                  category: "shipping",
+                  status: "completed",
+                  orderId: orderDoc.id,
+                  orderNumber: currentData.orderNumber,
+                });
+                totalRefund += shippingFee;
+              }
+
+              // 2. Refund VAT
+              const bostaVatAmount = Number(currentData.bostaVatAmount ?? currentData.vatValue) || 0;
+              if (bostaVatAmount > 0) {
+                refundTransactions.push({
+                  id: `revert_vat_${orderDoc.id}_${Date.now()}`,
+                  type: "إيداع",
+                  amount: bostaVatAmount,
+                  date: new Date().toISOString(),
+                  note: `إعادة ضريبة القيمة المضافة لأوردر #${currentData.orderNumber} (تغيير الحالة تلقائياً)`,
+                  category: "vat",
+                  status: "completed",
+                  orderId: orderDoc.id,
+                  orderNumber: currentData.orderNumber,
+                });
+                totalRefund += bostaVatAmount;
+              }
+
+              // 3. Refund Insurance fee
+              const insuranceFee = Number(currentData.insuranceFee) || 0;
+              if (insuranceFee > 0) {
+                refundTransactions.push({
+                  id: `revert_insure_${orderDoc.id}_${Date.now()}`,
+                  type: "إيداع",
+                  amount: insuranceFee,
+                  date: new Date().toISOString(),
+                  note: `إعادة رسوم تأمين أوردر #${currentData.orderNumber} (تغيير الحالة تلقائياً)`,
+                  category: "insurance",
+                  status: "completed",
+                  orderId: orderDoc.id,
+                  orderNumber: currentData.orderNumber,
+                });
+                totalRefund += insuranceFee;
+              }
+
+              // 4. Refund Inspection fee
+              const inspectionFee = Number(currentData.inspectionFee) || 0;
+              if (currentData.inspectionFeeDeducted && inspectionFee > 0) {
+                refundTransactions.push({
+                  id: `revert_insp_${orderDoc.id}_${Date.now()}`,
+                  type: "إيداع",
+                  amount: inspectionFee,
+                  date: new Date().toISOString(),
+                  note: `إعادة رسوم معاينة أوردر #${currentData.orderNumber} (تغيير الحالة تلقائياً)`,
+                  category: "inspection",
+                  status: "completed",
+                  orderId: orderDoc.id,
+                  orderNumber: currentData.orderNumber,
+                });
+                totalRefund += inspectionFee;
+              }
+
+              if (refundTransactions.length > 0) {
+                const currentBalance = Number(wallet.balance) || 0;
+                const updatedWallet = {
+                  balance: Number((currentBalance + totalRefund).toFixed(2)),
+                  transactions: [...refundTransactions, ...(wallet.transactions || [])]
+                };
+
+                await saveStoreDataToD1(cfD1, storeId, cleanUndefined({ ...storeData, wallet: updatedWallet }));
+                currentData.shippingAndInsuranceDeducted = false;
+                currentData.inspectionFeeDeducted = false;
+                console.log(`[BOSTA-WEBHOOK] Automatically refunded shipping fees to store ${storeId} wallet: Total ${totalRefund}`);
+              }
+            }
+          }
+        } catch (finErr: any) {
+          console.error("[BOSTA-WEBHOOK-FINANCIALS-ERR]", finErr.message);
+        }
+      }
+
+      const nowIso = new Date().toISOString();
+      const nextTimeline = appendShippingTimeline(currentData, shippingUpdate, eventKey);
+      const explicitBostaAttempts =
+        body?.deliveryAttemptsCount ??
+        body?.attemptsCount ??
+        body?.numberOfAttempts ??
+        body?.data?.deliveryAttemptsCount ??
+        body?.data?.attemptsCount ??
+        body?.delivery?.deliveryAttemptsCount;
+      const nextDeliveryAttempts = deriveDeliveryAttemptsCount({
+        explicitCount: explicitBostaAttempts,
+        timeline: nextTimeline,
+        status: mappedStatus || currentData.status,
+        stateCode,
+        stateValue,
+        previousCount: currentData.deliveryAttempts,
+      });
+      const updatePayload: any = {
+        shippingAndInsuranceDeducted: currentData.shippingAndInsuranceDeducted || false,
+        inspectionFeeDeducted: currentData.inspectionFeeDeducted || false,
+        bostaStatus: stateValue || currentData.bostaStatus || "",
+        bostaStatusCode: stateCode !== null ? stateCode : (currentData.bostaStatusCode || null),
+        bostaReason: reason || currentData.bostaReason || "",
+        bostaPromiseDate: promiseDate || currentData.bostaPromiseDate || "",
+        bostaLastWebhookAt: nowIso,
+        lastShippingEventAt: eventAt,
+        lastShippingEventKey: eventKey,
+        shipmentTimeline: nextTimeline,
+        deliveryAttempts: nextDeliveryAttempts,
+        updatedAt: nowIso
+      };
+
+      if (effectiveDeliveryType) {
+        updatePayload.bostaDeliveryType = effectiveDeliveryType;
+        if (isExchangeDeliveryType(effectiveDeliveryType)) {
+          updatePayload.shipmentType = 'exchange';
+          updatePayload.orderType = 'exchange';
+        } else if (isCustomerReturnPickupType(effectiveDeliveryType)) {
+          updatePayload.shipmentType =
+            currentData.shipmentType === 'maintenance_pickup' || currentData.orderType === 'maintenance'
+              ? 'maintenance_pickup'
+              : 'return';
+        }
+      }
+      if (exceptionCode !== null) {
+        updatePayload.bostaExceptionCode = exceptionCode;
+      }
+      if (isConfirmedDelivery !== undefined) {
+        updatePayload.bostaIsConfirmedDelivery = isConfirmedDelivery;
+      }
+      if (isDeliveredEvent && parsedWebhookCod !== undefined) {
+        updatePayload.bostaWebhookCollectedCod = parsedWebhookCod;
+        updatePayload.bostaWebhookCodDiff = codDiff;
+      }
+
+      if (mappedStatus) {
+        updatePayload.status = mappedStatus;
+      }
+
+      if (trackingNumber && !currentData.waybillNumber) {
+        updatePayload.waybillNumber = String(trackingNumber);
+        updatePayload.bostaTrackingNumber = String(trackingNumber);
+      }
+
+      const stateArabic = stateCode === 45
+        ? (mappedStatus === "تم_الاستبدال"
+            ? "تم استبدال الشحنة بنجاح"
+            : mappedStatus === "مرتجع"
+              ? "تم استلام المرتجع من العميل"
+              : isConfirmedDelivery
+                ? "تم التوصيل بنجاح (تسليم مؤكد بـ OTP)"
+                : "تم التوصيل بنجاح واستلام المبلغ")
+        : stateCode === 49
+          ? (!orderHasPickedUp ? "ملغي قبل استلام المندوب للشحنة" : "تم إلغاء الشحنة / تعذر الإتمام")
+          : stateCode === 46 ? "مرتجع للمتجر"
+          : stateCode === 40 ? "جاري التوصيل مع المندوب"
+          : stateCode === 21 ? "تم استلام الشحنة من المتجر"
+          : stateValue;
+
+      const codNoteSuffix = isDeliveredEvent && codDiff !== undefined && Math.abs(codDiff) >= 1
+        ? ` [تنبيه فرق تحصيل: المسجل ${expectedCod} ج.م والمُحصّل من بوسطة ${parsedWebhookCod} ج.م (فارق ${codDiff > 0 ? `+${codDiff}` : codDiff} ج.م)]`
+        : "";
+      const logNote = `\n[تحديث بوسطة تلقائي ${new Date().toLocaleTimeString('ar-EG')}]: ${stateArabic} ${reason ? `(${reason})` : ''}${codNoteSuffix}`;
+      updatePayload.notes = (currentData.notes || "") + logNote;
+
+      const mergedOrder = cleanUndefined({ ...currentData, ...updatePayload });
+      await cfD1
+        .prepare("UPDATE orders SET status = ?, updated_at = ?, version = version + 1, data_json = ? WHERE store_id = ? AND id = ?")
+        .bind(mergedOrder.status || oldStatus || "", nowIso, JSON.stringify(mergedOrder), orderDoc.storeId, orderDoc.id)
+        .run();
+
+      // Keep stores_data snapshot synchronized as well
+      try {
+        const latestStore = await getStoreDataFromD1(cfD1, orderDoc.storeId);
+        if (latestStore && Array.isArray(latestStore.orders)) {
+          const idx = latestStore.orders.findIndex((o: any) => String(o.id) === orderDoc.id);
+          if (idx !== -1) {
+            latestStore.orders[idx] = mergedOrder;
+            await saveStoreDataToD1(cfD1, orderDoc.storeId, cleanUndefined(latestStore));
+          }
+        }
+      } catch {}
+
+      console.log(`[BOSTA-WEBHOOK] Successfully updated order #${currentData.orderNumber || orderDoc.id} to ${mappedStatus || currentData.status}`);
+      updatedOrderCount++;
+
+      // Invoke Atomic Carrier Event & Settlement Service for Merchant Orders
+      if (currentData.merchantId) {
+        try {
+          const storeId = orderDoc.storeId || currentData.storeId || currentData.store_id || "main_store";
+          const isDelivered = newStatus === "تم_توصيلها" || newStatus === "تم_الاستبدال" || (stateCode === 45 && newStatus !== "مرتجع");
+          const isReturned = newStatus === "مرتجع" || stateCode === 46;
+          if (isDelivered || isReturned) {
+            await processCarrierEventOrSettlementAtomic(null, {
+              storeId,
+              orderId: orderDoc.id,
+              eventType: isReturned ? 'return' : 'delivered',
+              netAmount: Number(currentData.totalPrice || currentData.productPrice || 0),
+              idempotencyKey: `carrier_event_${orderDoc.id}_${stateCode || newStatus}`
+            });
+          }
+        } catch (carrierErr: any) {
+          console.warn("[BOSTA-WEBHOOK-CARRIER-ERR]", carrierErr.message);
+        }
+      }
+
+      // Trigger Admin Alerts for Deliveries, COD Discrepancies, and Returns
+      const storeIdForAlerts = orderDoc.storeId || currentData.storeId || currentData.store_id || "main_store";
+      if (newStatus !== oldStatus) {
+        if (newStatus === "تم_توصيلها" || newStatus === "تم_الاستبدال") {
+          const collectedLabel = parsedWebhookCod !== undefined ? `${parsedWebhookCod} ج.م` : `${expectedCod} ج.م`;
+          const otpSuffix = isConfirmedDelivery ? "\n🔐 *التسليم:* مؤكد برمز OTP" : "";
+          const diffWarn = codDiff !== undefined && Math.abs(codDiff) >= 1
+            ? `\n🚨 *تنبيه فرق COD:* المسجل ${expectedCod} ج.م والمُحصّل في بوسطة ${parsedWebhookCod} ج.م (فارق ${codDiff > 0 ? `+${codDiff}` : codDiff} ج.م)`
+            : "";
+          sendAdminAlert(storeIdForAlerts, "orderDelivered", `✅ *تم توصيل شحنة بنجاح (بوسطة)*\nالطلب: #${currentData.orderNumber || orderDoc.id}\nرقم التتبع: ${trackingNumber}\nالعميل: ${currentData.customerName || currentData.phone}\nالمبلغ المُحصل: ${collectedLabel}${otpSuffix}${diffWarn}`).catch(() => {});
+        } else if (newStatus === "مرتجع") {
+          sendAdminAlert(storeIdForAlerts, "orderReturned", `⚠️ *شحنة مرتجعة (بوسطة)*\nالطلب: #${currentData.orderNumber || orderDoc.id}\nرقم التتبع: ${trackingNumber}\nالسبب: ${reason || "غير موضح"}`).catch(() => {});
+        }
+      }
+
+      if (codDiff !== undefined && Math.abs(codDiff) >= 1 && currentData.bostaWebhookCodDiff !== codDiff) {
+        sendAdminAlert(
+          storeIdForAlerts,
+          "webhookFailure",
+          `🚨 *تنبيه فرق تحصيل COD من بوسطة*\nالطلب: #${currentData.orderNumber || orderDoc.id}\nرقم التتبع: ${trackingNumber || "—"}\nالمبلغ المتوقع بالطلب: ${expectedCod} ج.م\nالمبلغ المُحصّل في بوسطة: ${parsedWebhookCod} ج.م\nالفارق: ${codDiff > 0 ? `+${codDiff}` : codDiff} ج.م`
+        ).catch(() => {});
+      }
+
+      // Trigger automatic WhatsApp status update to customer
+      const effectiveTrackNum = String(trackingNumber || currentData.waybillNumber || currentData.bostaTrackingNumber || businessRef || "");
+      sendStatusWhatsAppNotification(currentData, orderDoc.storeId, stateArabic, effectiveTrackNum, reason, formattedPromiseDate);
+    }
+
+    // Save incoming webhook log into Cloudflare D1 webhook_logs table (unless this was already a replay updating original log)
+    const targetLogStoreId = matchedDocs[0]?.storeId || storeIdHint || "main_store";
+    const logPayload = {
+      trackingNumber: trackingNumber || businessRef || null,
+      businessReference: businessRef || null,
+      bostaDeliveryId: bostaDeliveryId || null,
+      stateValue: stateValue || null,
+      stateCode: stateCode !== null ? stateCode : null,
+      exceptionCode,
+      isConfirmedDelivery: isConfirmedDelivery ?? null,
+      collectedCod: parsedWebhookCod ?? null,
+      codDiff: lastCodDiff ?? null,
+      deliveryType: deliveryTypeStr || null,
+      promiseDate: formattedPromiseDate || promiseDate || null,
+      reason: reason || null,
+      mappedStatus: lastMappedStatus || null,
+      matchedOrdersCount: updatedOrderCount,
+      isSimulation: options.isSimulation || false,
+      replayedFromLogId: options.replayLogId || null,
+      rawPayload: body,
+      receivedAt: new Date().toISOString()
+    };
+
+    if (!options.isReplay) {
+      const logId = `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
+      const logSuccess = matchedDocs.length > 0 ? 1 : 0;
+      await cfD1
+        .prepare(
+          `INSERT INTO webhook_logs (id, store_id, source, event_type, success, status_code, occurred_at, data_json)
+           VALUES (?, ?, 'bosta', ?, ?, ?, ?, ?)`
+        )
+        .bind(
+          logId,
+          targetLogStoreId,
+          String(stateValue || lastMappedStatus || "bosta_event"),
+          logSuccess,
+          200,
+          logPayload.receivedAt,
+          JSON.stringify(logPayload)
+        )
+        .run();
+    }
+
+    return {
+      ok: true,
+      status: 200,
+      payload: {
+        success: true,
+        processed: true,
+        trackingNumber: trackingNumber || businessRef,
+        state: stateValue,
+        stateCode: stateCode,
+        exceptionCode,
+        isConfirmedDelivery,
+        collectedCod: parsedWebhookCod,
+        codDiff: lastCodDiff,
+        deliveryType: deliveryTypeStr,
+        promiseDate: formattedPromiseDate || promiseDate || undefined,
+        mappedStatus: lastMappedStatus,
+        updatedOrders: updatedOrderCount,
+        matchedOrdersCount: matchedDocs.length,
+        timestamp: new Date().toISOString()
+      }
+    };
+  };
+
   // 6. Bosta Status Webhook Receiver (Fully compliant with docs.bosta.co/docs/how-to/get-delivery-status-via-webhook/)
   const handleBostaWebhook = async (c: any) => {
     try {
@@ -13138,583 +14756,28 @@ Rules:
       const body = await c.req.json().catch(() => ({}));
       console.log("[BOSTA-WEBHOOK] Received webhook payload:", JSON.stringify(body));
 
-      // Extract tracking number from multiple possible locations in Bosta payload
-      const trackingNumber = body?.trackingNumber || 
-                             body?.data?.trackingNumber || 
-                             body?.delivery?.trackingNumber || 
-                             body?.transitEvents?.[0]?.trackingNumber;
-
-      const businessRef = body?.businessReference || 
-                          body?.data?.businessReference || 
-                          body?.delivery?.businessReference || 
-                          body?.reference;
-
-      const bostaDeliveryId = body?._id || 
-                              body?.data?._id || 
-                              body?.delivery?._id || 
-                              body?.deliveryId;
-
-      // Extract state object / string
-      const stateObj = body?.state || 
-                       body?.data?.state || 
-                       body?.delivery?.state || 
-                       body?.status || 
-                       body?.data?.status;
-
-      let stateValue = "";
-      let stateCode: number | null = null;
-      let reason =
-        body?.exceptionReason ||
-        body?.latestExceptionReason ||
-        body?.returnReason ||
-        body?.delayReason ||
-        body?.reason ||
-        body?.notes ||
-        body?.data?.exceptionReason ||
-        body?.data?.reason ||
-        body?.delivery?.exceptionReason ||
-        "";
-      let promiseDate =
-        body?.deliveryPromiseDate ||
-        body?.promiseDate ||
-        body?.nextAttemptDate ||
-        body?.scheduledDate ||
-        body?.rescheduledDate ||
-        body?.data?.deliveryPromiseDate ||
-        body?.delivery?.deliveryPromiseDate ||
-        "";
-
-      if (typeof stateObj === "object" && stateObj !== null) {
-        stateValue = stateObj.value || stateObj.status || "";
-        stateCode = typeof stateObj.code === "number" ? stateObj.code : (stateObj.code ? Number(stateObj.code) : null);
-        if (!reason && (stateObj.exceptionReason || stateObj.reason)) {
-          reason = stateObj.exceptionReason || stateObj.reason;
-        }
-        if (!promiseDate && (stateObj.deliveryPromiseDate || stateObj.nextAttemptDate)) {
-          promiseDate = stateObj.deliveryPromiseDate || stateObj.nextAttemptDate;
-        }
-      } else if (typeof stateObj === "string") {
-        stateValue = stateObj;
-      }
-
-      if (!stateCode && typeof body?.code === "number") {
-        stateCode = body.code;
-      }
-
-      if (!trackingNumber && !businessRef && !bostaDeliveryId) {
-        return c.json({ success: false, reason: "No tracking number or order reference provided" }, 400);
-      }
-
-      const mappedStatus = mapBostaStatus(stateValue, stateCode);
-      const eventAt = getEventAt(body);
-      const receivedAt = new Date().toISOString();
-      const eventKey = buildEventKey({
-        carrier: 'bosta',
-        trackingNumber: trackingNumber ? String(trackingNumber) : undefined,
-        externalId: bostaDeliveryId ? String(bostaDeliveryId) : businessRef ? String(businessRef) : undefined,
-        externalStatus: String(stateValue || ''),
-        externalCode: stateCode,
-        eventAt,
-      });
-
-      if (eventKey && isDuplicateCarrierEvent(eventKey)) {
-        console.log(`[BOSTA-WEBHOOK] Fast-path deduplication: Event ${eventKey} already processed recently.`);
-        return c.json({ success: true, duplicate: true, message: "Duplicate webhook event skipped" });
-      }
-
-      console.log(`[BOSTA-WEBHOOK] Decoded tracking: ${trackingNumber}, ref: ${businessRef}, state: ${stateValue} (code: ${stateCode}), mappedTo: ${mappedStatus}`);
-
-      let updatedOrderCount = 0;
-
-      // Update in Cloudflare D1
+      const storeIdHint = String(c.req.query?.("storeId") || c.req.query?.("store_id") || "").trim();
+      const requestHeaders: Record<string, string> = {};
       try {
-        interface MatchedOrderRow {
-          id: string;
-          storeId: string;
-          data: any;
-        }
-        const matchedDocs: MatchedOrderRow[] = [];
-        const allOrdersRes = await cfD1
-          .prepare("SELECT store_id, id, order_number, data_json FROM orders ORDER BY updated_at DESC LIMIT 2000")
-          .all<any>();
-        const allOrderRows = allOrdersRes?.results || [];
-
-        const tnStr = trackingNumber ? String(trackingNumber) : "";
-        const bIdStr = bostaDeliveryId ? String(bostaDeliveryId) : "";
-        const refStr = businessRef ? String(businessRef) : "";
-
-        for (const row of allOrderRows) {
-          let oData: any = {};
-          try { oData = row.data_json ? JSON.parse(row.data_json) : {}; } catch {}
-          if (!oData || typeof oData !== "object") continue;
-
-          const hitTrack = tnStr && (String(oData.waybillNumber || "") === tnStr || String(oData.bostaTrackingNumber || "") === tnStr || String(oData.trackingNumber || "") === tnStr);
-          const hitDelivery = bIdStr && String(oData.bostaDeliveryId || "") === bIdStr;
-          const hitRef = refStr && (String(oData.orderNumber || row.order_number || "") === refStr || String(row.id) === refStr || String(oData.id || "") === refStr);
-
-          if (hitTrack || hitDelivery || hitRef) {
-            matchedDocs.push({
-              id: String(row.id),
-              storeId: String(row.store_id || oData.storeId || oData.store_id || "main_store"),
-              data: oData
-            });
-          }
-        }
-
-        // Helper to send WhatsApp notification on status change if configured
-        const sendStatusWhatsAppNotification = async (orderData: any, targetStoreId: string, statusTitle: string, trackNum: string, statusReason?: string) => {
-          try {
-            const storeData = await getStoreDataFromD1(cfD1, targetStoreId || "main_store").catch(() => null);
-            const globalRow = await cfD1.prepare("SELECT value_json FROM app_settings WHERE key = 'global'").first<any>().catch(() => null);
-            let globalData: any = null;
-            try { globalData = globalRow?.value_json ? JSON.parse(globalRow.value_json) : null; } catch {}
-            const storeSettings = storeData?.settings || globalData;
-
-            const bostaCfg = storeSettings?.bostaConfig;
-            const waCfg = storeSettings?.whatsappConfig;
-
-            // Check if status update WhatsApp is active
-            if (bostaCfg?.autoSendWhatsAppOnStatusChange && waCfg?.isActive) {
-              const custPhone = orderData.customerPhone || orderData.phone;
-              if (!custPhone) return;
-
-              let cleanPhone = custPhone.toString().replace(/\D/g, "");
-              if (cleanPhone.startsWith("01") && cleanPhone.length === 11) {
-                cleanPhone = "2" + cleanPhone;
-              }
-
-              const storeName = storeSettings?.storeName || "متجرنا";
-              const trackingUrl = `https://bosta.co/tracking-shipment/?track=${encodeURIComponent(trackNum)}`;
-              const codAmount = orderData.totalPrice || (orderData.productPrice || 0) + (orderData.shippingFee || 0) - (orderData.discount || 0);
-
-              let message = "";
-              if (bostaCfg.whatsappStatusMessageTemplate && bostaCfg.whatsappStatusMessageTemplate.trim()) {
-                message = bostaCfg.whatsappStatusMessageTemplate
-                  .replace(/{customerName}/g, orderData.customerName || "عميلنا العزيز")
-                  .replace(/{orderNumber}/g, String(orderData.orderNumber || orderData.id || ""))
-                  .replace(/{status}/g, statusTitle)
-                  .replace(/{trackingNumber}/g, trackNum)
-                  .replace(/{trackingUrl}/g, trackingUrl)
-                  .replace(/{totalPrice}/g, String(codAmount))
-                  .replace(/{storeName}/g, storeName)
-                  .replace(/{shippingCompany}/g, "بوسطة (Bosta)")
-                  .replace(/{reason}/g, statusReason || "")
-                  .replace(/{address}/g, orderData.customerAddress || "");
-              } else {
-                let statusLine = `📢 حالة الشحنة الحالية: *${statusTitle}*`;
-                if (statusReason) {
-                  statusLine += ` (${statusReason})`;
-                }
-                message = `مرحباً ${orderData.customerName || "عميلنا العزيز"} 👋،\n` +
-                  `تحديث جديد بخصوص طلبك رقم #${orderData.orderNumber || orderData.id} المشحون عبر *بوسطة (Bosta)*:\n\n` +
-                  `${statusLine}\n` +
-                  `📋 *رقم البوليصة:* ${trackNum}\n` +
-                  `🔗 *رابط التتبع المباشر:*\n${trackingUrl}\n\n` +
-                  `نتمنى لك يوماً سعيداً من فريق *${storeName}*! ❤️`;
-              }
-
-              if (waCfg.providerType === "meta_cloud") {
-                const phoneNumberId = waCfg.phoneNumberId || waCfg.instanceId;
-                const accessToken = waCfg.accessToken || waCfg.token;
-                if (phoneNumberId && accessToken) {
-                  await fetch(`https://graph.facebook.com/v21.0/${phoneNumberId}/messages`, {
-                    method: "POST",
-                    headers: {
-                      "Authorization": `Bearer ${accessToken}`,
-                      "Content-Type": "application/json"
-                    },
-                    body: JSON.stringify({
-                      messaging_product: "whatsapp",
-                      recipient_type: "individual",
-                      to: cleanPhone,
-                      type: "text",
-                      text: { preview_url: true, body: message }
-                    })
-                  }).catch(e => console.error("[BOSTA-WA-META-ERR]", e.message));
-                }
-              } else if (waCfg.apiUrl && waCfg.token) {
-                let finalApiUrl = (waCfg.apiUrl || "").trim();
-                if (!finalApiUrl.startsWith("http")) finalApiUrl = "https://" + finalApiUrl;
-                if (finalApiUrl.includes("api.ultramsg.com") && !finalApiUrl.includes("/messages/")) {
-                  if (!finalApiUrl.endsWith("/")) finalApiUrl += "/";
-                  finalApiUrl += "messages/chat";
-                }
-                await fetch(finalApiUrl, {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  body: JSON.stringify({
-                    token: waCfg.token,
-                    to: cleanPhone,
-                    body: message,
-                    priority: 10
-                  })
-                }).catch(e => console.error("[BOSTA-WA-API-ERR]", e.message));
-              }
-              console.log(`[BOSTA-WEBHOOK] Sent status WhatsApp update to ${cleanPhone} for order #${orderData.orderNumber || orderData.id}`);
-            }
-          } catch (waErr: any) {
-            console.error("[BOSTA-WEBHOOK] WhatsApp dispatch error:", waErr.message);
-          }
-        };
-
-        for (const orderDoc of matchedDocs) {
-          const currentData = orderDoc.data;
-          const shippingUpdate = {
-            carrier: 'bosta',
-            externalStatus: String(stateValue || ''),
-            externalCode: stateCode,
-            internalStatus: mappedStatus,
-            reason: String(reason || ''),
-            eventAt,
-            receivedAt,
-            trackingNumber: trackingNumber ? String(trackingNumber) : undefined,
-            externalId: bostaDeliveryId ? String(bostaDeliveryId) : businessRef ? String(businessRef) : undefined,
-            source: 'webhook' as const,
-          };
-          if (!shouldApplyShippingUpdate(currentData, shippingUpdate, eventKey)) {
-            console.log(`[BOSTA-WEBHOOK] Ignoring duplicate or older event for order ${orderDoc.id}`);
-            continue;
-          }
-          const oldStatus = currentData.status;
-          const newStatus = mappedStatus || oldStatus;
-
-          if (newStatus !== oldStatus) {
-            try {
-              const globalRow = await cfD1.prepare("SELECT value_json FROM app_settings WHERE key = 'global'").first<any>().catch(() => null);
-              let currentSettings: any = null;
-              try { currentSettings = globalRow?.value_json ? JSON.parse(globalRow.value_json) : null; } catch {}
-
-              if (currentSettings) {
-                const empId = currentData.assignedEmployeeId || currentData.assignedTo || currentData.createdBy;
-                if (empId && Array.isArray(currentSettings.employees)) {
-                  const employees = [...currentSettings.employees];
-                  const empIndex = employees.findIndex((e: any) => e.id === empId || e.phone === empId);
-                  if (empIndex !== -1) {
-                    const employee = employees[empIndex];
-                    const commType = employee.commissionType || "fixed";
-                    const commValue = employee.commissionValue || 0;
-
-                    if (commValue > 0) {
-                      let commissionAmount = 0;
-                      if (commType === "percentage") {
-                        const orderTotal = Number(currentData.productPrice) || 0;
-                        commissionAmount = Number((orderTotal * (commValue / 100)).toFixed(2));
-                      } else {
-                        commissionAmount = Number(commValue);
-                      }
-
-                      const isOldDelivered = ["تم_توصيلها", "تم_التحصيل", "تم_الاستبدال"].includes(oldStatus);
-                      const isNewDelivered = ["تم_توصيلها", "تم_التحصيل", "تم_الاستبدال"].includes(newStatus);
-
-                      if (isOldDelivered !== isNewDelivered) {
-                        const targetEmployee = { ...employee };
-                        const currentBalance = targetEmployee.balance || 0;
-                        const txs = targetEmployee.commissionTransactions ? [...targetEmployee.commissionTransactions] : [];
-
-                        if (isNewDelivered && !isOldDelivered) {
-                          const txId = `comm_add_${orderDoc.id}_${Date.now()}`;
-                          const newTx = {
-                            id: txId,
-                            amount: commissionAmount,
-                            type: "deposit",
-                            orderId: orderDoc.id,
-                            orderNumber: currentData.orderNumber,
-                            date: new Date().toISOString(),
-                            status: "completed",
-                          };
-                          targetEmployee.balance = Number((currentBalance + commissionAmount).toFixed(2));
-                          targetEmployee.commissionTransactions = [newTx, ...txs];
-                        } else if (!isNewDelivered && isOldDelivered) {
-                          const txId = `comm_rev_${orderDoc.id}_${Date.now()}`;
-                          const newTx = {
-                            id: txId,
-                            amount: commissionAmount,
-                            type: "withdrawal",
-                            orderId: orderDoc.id,
-                            orderNumber: currentData.orderNumber,
-                            date: new Date().toISOString(),
-                            status: "completed",
-                          };
-                          targetEmployee.balance = Number((currentBalance - commissionAmount).toFixed(2));
-                          targetEmployee.commissionTransactions = [newTx, ...txs];
-                        }
-
-                        employees[empIndex] = targetEmployee;
-                        const updatedGlobal = { ...currentSettings, employees };
-                        await cfD1
-                          .prepare(
-                            `INSERT INTO app_settings (key, value_json, updated_at)
-                             VALUES ('global', ?, ?)
-                             ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at`
-                          )
-                          .bind(JSON.stringify(updatedGlobal), new Date().toISOString())
-                          .run();
-                        console.log(`[BOSTA-WEBHOOK] Calculated and updated commission for employee ${empId}: Balance ${targetEmployee.balance}`);
-                      }
-                    }
-                  }
-                }
-              }
-            } catch (commErr: any) {
-              console.error("[BOSTA-WEBHOOK-COMMISSION-ERR]", commErr.message);
-            }
-
-            // Wallet/Financial Reversal for pre-shipping statuses
-            try {
-              const storeId = orderDoc.storeId || currentData.storeId || currentData.store_id || "main_store";
-              const storeData = await getStoreDataFromD1(cfD1, storeId).catch(() => null);
-              if (storeData) {
-                const wallet = storeData.wallet || { balance: 0, transactions: [] };
-
-                const preShippingStatuses = [
-                  "في_انتظار_المكالمة",
-                  "جاري_المراجعة",
-                  "قيد_التنفيذ",
-                  "مؤجل",
-                  "مجدول",
-                ];
-
-                const wasDeducted = currentData.shippingAndInsuranceDeducted;
-                const isGoingPreShipping = preShippingStatuses.includes(newStatus);
-
-                if (wasDeducted && isGoingPreShipping) {
-                  const refundTransactions: any[] = [];
-                  let totalRefund = 0;
-
-                  // 1. Refund shipping fee
-                  const shippingFee = Number(currentData.shippingFee) || 0;
-                  if (shippingFee > 0) {
-                    refundTransactions.push({
-                      id: `revert_ship_${orderDoc.id}_${Date.now()}`,
-                      type: "إيداع",
-                      amount: shippingFee,
-                      date: new Date().toISOString(),
-                      note: `إعادة مصاريف شحن أوردر #${currentData.orderNumber} (تغيير الحالة تلقائياً إلى ${newStatus})`,
-                      category: "shipping",
-                      status: "completed",
-                      orderId: orderDoc.id,
-                      orderNumber: currentData.orderNumber,
-                    });
-                    totalRefund += shippingFee;
-                  }
-
-                  // 2. Refund VAT
-                  const bostaVatAmount = Number(currentData.bostaVatAmount ?? currentData.vatValue) || 0;
-                  if (bostaVatAmount > 0) {
-                    refundTransactions.push({
-                      id: `revert_vat_${orderDoc.id}_${Date.now()}`,
-                      type: "إيداع",
-                      amount: bostaVatAmount,
-                      date: new Date().toISOString(),
-                      note: `إعادة ضريبة القيمة المضافة لأوردر #${currentData.orderNumber} (تغيير الحالة تلقائياً)`,
-                      category: "vat",
-                      status: "completed",
-                      orderId: orderDoc.id,
-                      orderNumber: currentData.orderNumber,
-                    });
-                    totalRefund += bostaVatAmount;
-                  }
-
-                  // 3. Refund Insurance fee
-                  const insuranceFee = Number(currentData.insuranceFee) || 0;
-                  if (insuranceFee > 0) {
-                    refundTransactions.push({
-                      id: `revert_insure_${orderDoc.id}_${Date.now()}`,
-                      type: "إيداع",
-                      amount: insuranceFee,
-                      date: new Date().toISOString(),
-                      note: `إعادة رسوم تأمين أوردر #${currentData.orderNumber} (تغيير الحالة تلقائياً)`,
-                      category: "insurance",
-                      status: "completed",
-                      orderId: orderDoc.id,
-                      orderNumber: currentData.orderNumber,
-                    });
-                    totalRefund += insuranceFee;
-                  }
-
-                  // 4. Refund Inspection fee
-                  const inspectionFee = Number(currentData.inspectionFee) || 0;
-                  if (currentData.inspectionFeeDeducted && inspectionFee > 0) {
-                    refundTransactions.push({
-                      id: `revert_insp_${orderDoc.id}_${Date.now()}`,
-                      type: "إيداع",
-                      amount: inspectionFee,
-                      date: new Date().toISOString(),
-                      note: `إعادة رسوم معاينة أوردر #${currentData.orderNumber} (تغيير الحالة تلقائياً)`,
-                      category: "inspection",
-                      status: "completed",
-                      orderId: orderDoc.id,
-                      orderNumber: currentData.orderNumber,
-                    });
-                    totalRefund += inspectionFee;
-                  }
-
-                  if (refundTransactions.length > 0) {
-                    const currentBalance = Number(wallet.balance) || 0;
-                    const updatedWallet = {
-                      balance: Number((currentBalance + totalRefund).toFixed(2)),
-                      transactions: [...refundTransactions, ...(wallet.transactions || [])]
-                    };
-
-                    await saveStoreDataToD1(cfD1, storeId, cleanUndefined({ ...storeData, wallet: updatedWallet }));
-                    currentData.shippingAndInsuranceDeducted = false;
-                    currentData.inspectionFeeDeducted = false;
-                    console.log(`[BOSTA-WEBHOOK] Automatically refunded shipping fees to store ${storeId} wallet: Total ${totalRefund}`);
-                  }
-                }
-              }
-            } catch (finErr: any) {
-              console.error("[BOSTA-WEBHOOK-FINANCIALS-ERR]", finErr.message);
-            }
-          }
-
-          const nowIso = new Date().toISOString();
-          const nextTimeline = appendShippingTimeline(currentData, shippingUpdate, eventKey);
-          const explicitBostaAttempts =
-            body?.deliveryAttemptsCount ??
-            body?.attemptsCount ??
-            body?.numberOfAttempts ??
-            body?.data?.deliveryAttemptsCount ??
-            body?.data?.attemptsCount ??
-            body?.delivery?.deliveryAttemptsCount;
-          const nextDeliveryAttempts = deriveDeliveryAttemptsCount({
-            explicitCount: explicitBostaAttempts,
-            timeline: nextTimeline,
-            status: mappedStatus || currentData.status,
-            stateCode,
-            stateValue,
-            previousCount: currentData.deliveryAttempts,
+        const rawHeaders = c.req.raw?.headers;
+        if (rawHeaders && typeof rawHeaders.forEach === "function") {
+          rawHeaders.forEach((value: string, key: string) => {
+            requestHeaders[String(key).toLowerCase()] = String(value);
           });
-          const updatePayload: any = {
-            shippingAndInsuranceDeducted: currentData.shippingAndInsuranceDeducted || false,
-            inspectionFeeDeducted: currentData.inspectionFeeDeducted || false,
-            bostaStatus: stateValue || currentData.bostaStatus || "",
-            bostaStatusCode: stateCode !== null ? stateCode : (currentData.bostaStatusCode || null),
-            bostaReason: reason || currentData.bostaReason || "",
-            bostaPromiseDate: promiseDate || currentData.bostaPromiseDate || "",
-            bostaLastWebhookAt: nowIso,
-            lastShippingEventAt: eventAt,
-            lastShippingEventKey: eventKey,
-            shipmentTimeline: nextTimeline,
-            deliveryAttempts: nextDeliveryAttempts,
-            updatedAt: nowIso
-          };
-
-          if (mappedStatus) {
-            updatePayload.status = mappedStatus;
+        } else if (typeof c.req.header === "function") {
+          for (const h of ["x-bosta-webhook-secret", "authorization", "x-webhook-secret"]) {
+            const v = c.req.header(h);
+            if (v) requestHeaders[h] = String(v);
           }
-
-          if (trackingNumber && !currentData.waybillNumber) {
-            updatePayload.waybillNumber = String(trackingNumber);
-            updatePayload.bostaTrackingNumber = String(trackingNumber);
-          }
-
-          const stateArabic = stateCode === 45 ? "تم التوصيل بنجاح واستلام المبلغ"
-            : stateCode === 46 ? "مرتجع للمتجر"
-            : stateCode === 40 ? "جاري التوصيل مع المندوب"
-            : stateCode === 21 ? "تم استلام الشحنة من المتجر"
-            : stateValue;
-
-          const logNote = `\n[تحديث بوسطة تلقائي ${new Date().toLocaleTimeString('ar-EG')}]: ${stateArabic} ${reason ? `(${reason})` : ''}`;
-          updatePayload.notes = (currentData.notes || "") + logNote;
-
-          const mergedOrder = cleanUndefined({ ...currentData, ...updatePayload });
-          await cfD1
-            .prepare("UPDATE orders SET status = ?, updated_at = ?, version = version + 1, data_json = ? WHERE store_id = ? AND id = ?")
-            .bind(mergedOrder.status || oldStatus || "", nowIso, JSON.stringify(mergedOrder), orderDoc.storeId, orderDoc.id)
-            .run();
-
-          // Keep stores_data snapshot synchronized as well
-          try {
-            const latestStore = await getStoreDataFromD1(cfD1, orderDoc.storeId);
-            if (latestStore && Array.isArray(latestStore.orders)) {
-              const idx = latestStore.orders.findIndex((o: any) => String(o.id) === orderDoc.id);
-              if (idx !== -1) {
-                latestStore.orders[idx] = mergedOrder;
-                await saveStoreDataToD1(cfD1, orderDoc.storeId, cleanUndefined(latestStore));
-              }
-            }
-          } catch {}
-
-          console.log(`[BOSTA-WEBHOOK] Successfully updated order #${currentData.orderNumber || orderDoc.id} to ${mappedStatus || currentData.status}`);
-          updatedOrderCount++;
-
-          // Invoke Atomic Carrier Event & Settlement Service for Merchant Orders
-          if (currentData.merchantId) {
-            try {
-              const storeId = orderDoc.storeId || currentData.storeId || currentData.store_id || "main_store";
-              const isDelivered = newStatus === "تم_توصيلها" || stateCode === 45;
-              const isReturned = newStatus === "مرتجع" || stateCode === 46;
-              if (isDelivered || isReturned) {
-                await processCarrierEventOrSettlementAtomic(null, {
-                  storeId,
-                  orderId: orderDoc.id,
-                  eventType: isReturned ? 'return' : 'delivered',
-                  netAmount: Number(currentData.totalPrice || currentData.productPrice || 0),
-                  idempotencyKey: `carrier_event_${orderDoc.id}_${stateCode || newStatus}`
-                });
-              }
-            } catch (carrierErr: any) {
-              console.warn("[BOSTA-WEBHOOK-CARRIER-ERR]", carrierErr.message);
-            }
-          }
-
-          // Trigger Admin Alerts for Deliveries and Returns
-          if (newStatus !== oldStatus) {
-            const storeId = orderDoc.storeId || currentData.storeId || currentData.store_id || "main_store";
-            if (newStatus === "تم_توصيلها") {
-              sendAdminAlert(storeId, "orderDelivered", `✅ *تم توصيل شحنة بنجاح (بوسطة)*\nالطلب: #${currentData.orderNumber || orderDoc.id}\nرقم التتبع: ${trackingNumber}\nالعميل: ${currentData.customerName || currentData.phone}\nالمبلغ المُحصل: ${currentData.totalPrice || currentData.productPrice} ج.م`).catch(() => {});
-            } else if (newStatus === "مرتجع") {
-              sendAdminAlert(storeId, "orderReturned", `⚠️ *شحنة مرتجعة (بوسطة)*\nالطلب: #${currentData.orderNumber || orderDoc.id}\nرقم التتبع: ${trackingNumber}\nالسبب: ${reason || "غير موضح"}`).catch(() => {});
-            }
-          }
-
-          // Trigger automatic WhatsApp status update to customer
-          const effectiveTrackNum = String(trackingNumber || currentData.waybillNumber || currentData.bostaTrackingNumber || businessRef || "");
-          sendStatusWhatsAppNotification(currentData, orderDoc.storeId, stateArabic, effectiveTrackNum, reason);
         }
+      } catch {}
 
-        // Save incoming webhook log into Cloudflare D1 webhook_logs table
-        const logId = `log_${Date.now()}_${Math.random().toString(36).substring(2, 7)}`;
-        const logPayload = {
-          trackingNumber: trackingNumber || businessRef || null,
-          businessReference: businessRef || null,
-          bostaDeliveryId: bostaDeliveryId || null,
-          stateValue: stateValue || null,
-          stateCode: stateCode !== null ? stateCode : null,
-          reason: reason || null,
-          mappedStatus: mappedStatus || null,
-          matchedOrdersCount: updatedOrderCount,
-          rawPayload: body,
-          receivedAt: new Date().toISOString()
-        };
-        await cfD1
-          .prepare(
-            `INSERT INTO webhook_logs (id, store_id, source, event_type, success, status_code, occurred_at, data_json)
-             VALUES (?, ?, 'bosta', ?, 1, 200, ?, ?)`
-          )
-          .bind(
-            logId,
-            matchedDocs[0]?.storeId || "main_store",
-            String(stateValue || mappedStatus || "bosta_event"),
-            logPayload.receivedAt,
-            JSON.stringify(logPayload)
-          )
-          .run();
-      } catch (dbErr: any) {
-        console.error("[BOSTA-WEBHOOK] D1 update warning:", dbErr.message);
-      }
-
-      return c.json({
-        success: true,
-        processed: true,
-        trackingNumber: trackingNumber || businessRef,
-        state: stateValue,
-        stateCode: stateCode,
-        mappedStatus: mappedStatus,
-        updatedOrders: updatedOrderCount,
-        timestamp: new Date().toISOString()
+      const result = await processBostaWebhookPayload(body, {
+        storeIdHint: storeIdHint || undefined,
+        requestHeaders
       });
+
+      return c.json(result.payload, result.status as any);
     } catch (err: any) {
       console.error("[BOSTA-WEBHOOK-ERROR]", err);
       return c.json({ success: false, error: err.message }, 500);
@@ -13741,13 +14804,29 @@ Rules:
     });
   });
 
-  // Fetch recent webhook logs from Cloudflare D1
+  // Fetch recent webhook logs from Cloudflare D1 (supports storeId & onlyUnmatched filter)
   app.get("/api/webhooks/bosta/logs", async (c) => {
     try {
-      const res = await cfD1
-        .prepare("SELECT id, store_id, source, event_type, occurred_at, data_json FROM webhook_logs WHERE source = 'bosta' ORDER BY occurred_at DESC LIMIT 30")
-        .all<any>();
-      const logs = (res?.results || []).map((row: any) => {
+      const storeId = String(c.req.query("storeId") || "").trim();
+      const onlyUnmatched = c.req.query("onlyUnmatched") === "1" || c.req.query("onlyUnmatched") === "true";
+
+      if (storeId && c.req.header("Authorization")) {
+        const access = await requireConfirmItStoreAccess(c, storeId);
+        if (!access.ok) {
+          return c.json({ success: false, error: access.error || "غير مصرح", logs: [] }, (access.status || 401) as any);
+        }
+      }
+
+      const res = storeId
+        ? await cfD1
+            .prepare("SELECT id, store_id, source, event_type, success, status_code, occurred_at, data_json FROM webhook_logs WHERE source = 'bosta' AND store_id = ? ORDER BY occurred_at DESC LIMIT 50")
+            .bind(storeId)
+            .all<any>()
+        : await cfD1
+            .prepare("SELECT id, store_id, source, event_type, success, status_code, occurred_at, data_json FROM webhook_logs WHERE source = 'bosta' ORDER BY occurred_at DESC LIMIT 50")
+            .all<any>();
+
+      let logs = (res?.results || []).map((row: any) => {
         let parsed: any = {};
         try { parsed = row.data_json ? JSON.parse(row.data_json) : {}; } catch {}
         return {
@@ -13755,13 +14834,99 @@ Rules:
           store_id: row.store_id,
           source: row.source,
           event_type: row.event_type,
+          success: Boolean(row.success),
+          status_code: row.status_code,
           receivedAt: row.occurred_at,
+          occurred_at: row.occurred_at,
           ...parsed
         };
       });
+
+      if (onlyUnmatched) {
+        logs = logs.filter((l: any) => Number(l.matchedOrdersCount || 0) === 0 || !l.success);
+      }
+
       return c.json({ success: true, logs });
     } catch (err: any) {
       return c.json({ success: false, error: err.message, logs: [] });
+    }
+  });
+
+  // Replay an existing Bosta webhook log entry from webhook_logs (requires authenticated store access)
+  app.post("/api/webhooks/bosta/replay", async (c) => {
+    try {
+      const body = await c.req.json().catch(() => ({}));
+      const logId = String(body?.logId || body?.id || "").trim();
+      const requestedStoreId = String(body?.storeId || body?.store_id || "").trim();
+
+      if (!logId) {
+        return c.json({ success: false, error: "معرف سجل الـ Webhook مطلوب لإعادة التشغيل." }, 400);
+      }
+
+      const logRow = await cfD1
+        .prepare("SELECT id, store_id, source, event_type, success, status_code, occurred_at, data_json FROM webhook_logs WHERE id = ? LIMIT 1")
+        .bind(logId)
+        .first<any>();
+
+      if (!logRow) {
+        return c.json({ success: false, error: "سجل الـ Webhook غير موجود." }, 404);
+      }
+
+      const targetStoreId = requestedStoreId || String(logRow.store_id || "main_store");
+      const access = await requireConfirmItStoreAccess(c, targetStoreId);
+      if (!access.ok) {
+        return c.json({ success: false, error: access.error || "غير مصرح" }, (access.status || 401) as any);
+      }
+
+      if (requestedStoreId && logRow.store_id && String(logRow.store_id) !== "main_store" && String(logRow.store_id) !== requestedStoreId) {
+        return c.json({ success: false, error: "لا يمكنك إعادة تشغيل سجل يخص متجراً آخر." }, 403);
+      }
+
+      let parsedLog: any = {};
+      try { parsedLog = logRow.data_json ? JSON.parse(logRow.data_json) : {}; } catch {}
+
+      const rawPayload = parsedLog?.rawPayload;
+      if (!rawPayload || typeof rawPayload !== "object") {
+        return c.json({ success: false, error: "بيانات الـ Payload الأصلية غير متوفرة في السجل." }, 400);
+      }
+
+      const replayResult = await processBostaWebhookPayload(rawPayload, {
+        storeIdHint: targetStoreId,
+        skipAuth: true,
+        bypassDuplicateGuard: true,
+        isReplay: true,
+        replayLogId: logId
+      });
+
+      const replayedAt = new Date().toISOString();
+      const updatedOrdersCount = Number(replayResult.payload?.updatedOrders || 0);
+      const updatedLogJson = {
+        ...parsedLog,
+        matchedOrdersCount: updatedOrdersCount || Number(replayResult.payload?.matchedOrdersCount || 0) || parsedLog?.matchedOrdersCount || 0,
+        replayedAt,
+        lastReplayResult: replayResult.payload
+      };
+
+      await cfD1
+        .prepare("UPDATE webhook_logs SET success = ?, status_code = ?, data_json = ? WHERE id = ?")
+        .bind(
+          updatedOrdersCount > 0 ? 1 : (logRow.success ? 1 : 0),
+          replayResult.status,
+          JSON.stringify(updatedLogJson),
+          logId
+        )
+        .run();
+
+      return c.json({
+        success: true,
+        replayed: true,
+        logId,
+        replayedAt,
+        ...replayResult.payload
+      });
+    } catch (err: any) {
+      console.error("[BOSTA-WEBHOOK-REPLAY-ERR]", err);
+      return c.json({ success: false, error: err?.message || "تعذر إعادة تشغيل حدث الـ Webhook." }, 500);
     }
   });
 
@@ -13801,9 +14966,22 @@ Rules:
   // Webhook Simulator for Testing
   app.post("/api/webhooks/bosta/simulate", async (c) => {
     try {
-      const { trackingNumber, businessReference, stateCode = 45, stateValue = "Delivered", reason = "Delivered to receiver" } = await c.req.json();
-      
-      const mockPayload = {
+      const {
+        trackingNumber,
+        businessReference,
+        storeId,
+        stateCode = 45,
+        stateValue = "Delivered",
+        reason = "Delivered to receiver",
+        exceptionCode,
+        isConfirmedDelivery,
+        cod,
+        type = "SEND",
+        deliveryPromiseDate,
+        timeStamp
+      } = await c.req.json();
+
+      const mockPayload: any = {
         _id: "sim_" + Date.now(),
         trackingNumber: trackingNumber || "12345678",
         businessReference: businessReference || "",
@@ -13819,20 +14997,31 @@ Rules:
             code: stateCode
           }
         },
+        timeStamp: timeStamp ?? Date.now(),
         updatedAt: new Date().toISOString(),
-        type: "DELIVERY"
+        type
       };
+      if (exceptionCode !== undefined && exceptionCode !== null && exceptionCode !== "") {
+        mockPayload.exceptionCode = Number(exceptionCode);
+      }
+      if (typeof isConfirmedDelivery === "boolean") {
+        mockPayload.isConfirmedDelivery = isConfirmedDelivery;
+      }
+      if (cod !== undefined && cod !== null && cod !== "") {
+        mockPayload.cod = Number(cod);
+      }
+      if (deliveryPromiseDate) {
+        mockPayload.deliveryPromiseDate = deliveryPromiseDate;
+      }
 
-      // Call the webhook handler directly
-      const reqMock = {
-        json: async () => mockPayload
-      };
-      const contextMock = {
-        req: reqMock,
-        json: (data: any, status = 200) => c.json(data, status as any)
-      };
+      const result = await processBostaWebhookPayload(mockPayload, {
+        storeIdHint: storeId ? String(storeId).trim() : undefined,
+        skipAuth: true,
+        bypassDuplicateGuard: true,
+        isSimulation: true
+      });
 
-      return await handleBostaWebhook(contextMock);
+      return c.json(result.payload, result.status as any);
     } catch (err: any) {
       return c.json({ success: false, error: err.message }, 500);
     }

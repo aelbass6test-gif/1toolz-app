@@ -1,4 +1,5 @@
 import { Order, Settings } from '../types';
+import { hasBostaShipmentBeenPickedUp, hasRealOrderWaybill } from './shippingStatus';
 
 /**
  * Exact accepted governorates list from Confirm It Order API documentation (Section 3).
@@ -72,13 +73,52 @@ export function isConfirmItTerminalOrderStatus(status: unknown): boolean {
   return CONFIRMIT_TERMINAL_ORDER_STATUSES.has(String(status || ""));
 }
 
-export function hasPendingConfirmItOrders(orders: unknown): boolean {
+export const CONFIRMIT_GENERIC_CANCEL_REASON = 'ألغى العميل الطلب عبر واتساب (Confirm It)';
+
+export function isGenericConfirmItCancellationReason(reason: unknown): boolean {
+  const cleaned = String(reason || '').trim();
+  if (!cleaned) return true;
+  if (cleaned === CONFIRMIT_GENERIC_CANCEL_REASON) return true;
+  const normalized = cleaned
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return (
+    normalized === 'الغى العميل الطلب عبر واتساب (confirm it)' ||
+    normalized === 'الغي العميل الطلب عبر واتساب (confirm it)' ||
+    normalized === 'الغاء الي عبر confirm it' ||
+    normalized === 'cancelled' ||
+    normalized === 'canceled' ||
+    normalized === 'cancel' ||
+    normalized === 'اتلغى' ||
+    normalized === 'اتلغي' ||
+    normalized === 'تم الالغاء' ||
+    normalized === 'ملغي'
+  );
+}
+
+const CONFIRMIT_LATE_CANCEL_REASON_WINDOW_MS = 20 * 60_000;
+
+export function hasPendingConfirmItOrders(orders: unknown, now = Date.now()): boolean {
   if (!Array.isArray(orders)) return false;
   return orders.some((order: any) => {
     const sync = order?.confirmItSync;
     if (!sync) return false;
     const normalizedRemote = normalizeConfirmItStatus(sync.remoteStatus);
     if (normalizedRemote === 'pending') return true;
+    // Keep polling briefly after a fresh cancellation if the customer hasn't submitted their WhatsApp reason yet.
+    if (normalizedRemote === 'cancelled' && isGenericConfirmItCancellationReason(order?.cancellationReason || sync.cancellationReason)) {
+      const tsRaw = sync.remoteUpdatedAt || order?.cancelledAt;
+      if (tsRaw) {
+        const ts = Date.parse(String(tsRaw));
+        if (Number.isFinite(ts) && now - ts >= 0 && now - ts <= CONFIRMIT_LATE_CANCEL_REASON_WINDOW_MS) {
+          return true;
+        }
+      }
+    }
     if (!['sent', 'already_exists'].includes(String(sync.status || ''))) return false;
     return !['confirmed', 'cancelled', 'unreachable'].includes(normalizedRemote);
   });
@@ -443,6 +483,21 @@ export function isConfirmItEnabled(settings?: Partial<Settings> | null): boolean
     const resolved = resolveConfirmItTarget(platCfg.apiKey || platCfg.shopUrl || platCfg.shopId);
     if (resolved.valid) return true;
   }
+  const connectedPlatforms = settings.connectedPlatforms || [];
+  if (
+    connectedPlatforms.includes('confirmit') &&
+    cfg?.isActive !== false &&
+    platCfg?.isActive !== false &&
+    Boolean(
+      cfg?.storeKey?.trim() ||
+      cfg?.endpointUrl?.trim() ||
+      cfg?.sessionConnected ||
+      cfg?.sessionConnectedEmail ||
+      platCfg?.shopId === 'secured-on-server'
+    )
+  ) {
+    return true;
+  }
   return false;
 }
 
@@ -452,14 +507,14 @@ export function isWhatsAppApiEnabled(settings?: Partial<Settings> | null): boole
   if (platWa?.isActive === false) return false;
 
   const wa = settings.whatsappConfig;
-  const waHasCredentials = Boolean(
-    wa?.accessToken?.trim() ||
-    wa?.token?.trim() ||
-    wa?.phoneNumberId?.trim() ||
-    wa?.instanceId?.trim() ||
-    wa?.isConnected
-  );
-  if (wa?.isActive === true && waHasCredentials) {
+  const isDirectWebOnly = wa?.providerType === 'direct_web';
+  const waHasApiCredentials =
+    !isDirectWebOnly &&
+    Boolean(
+      (wa?.accessToken?.trim() && wa?.phoneNumberId?.trim()) ||
+      (wa?.token?.trim() && wa?.instanceId?.trim())
+    );
+  if (wa?.isActive === true && waHasApiCredentials) {
     return true;
   }
 
@@ -473,7 +528,11 @@ export function isWhatsAppApiEnabled(settings?: Partial<Settings> | null): boole
   if (
     connectedPlatforms.includes('whatsapp') &&
     platWa?.isActive !== false &&
-    Boolean(platWa?.apiKey?.trim() || metaHasCredentials || waHasCredentials)
+    Boolean(
+      (platWa?.apiKey?.trim() && platWa?.shopId?.trim()) ||
+      metaHasCredentials ||
+      waHasApiCredentials
+    )
   ) {
     return true;
   }
@@ -481,31 +540,50 @@ export function isWhatsAppApiEnabled(settings?: Partial<Settings> | null): boole
   return false;
 }
 
+export function isAkkedProviderEnabled(settings?: Partial<Settings> | null): boolean {
+  if (!settings) return false;
+  const akkedInt = settings.akkedIntegration;
+  const platAkked = (settings as any).platformConfigs?.akked;
+  if (akkedInt?.isActive === false && platAkked?.isActive === false) return false;
+
+  const connectedPlatforms = settings.connectedPlatforms || [];
+  const hasExplicitKey = Boolean(
+    String(akkedInt?.apiKey || platAkked?.apiKey || '').trim()
+  );
+  if (akkedInt?.isActive === true && hasExplicitKey) return true;
+  if (
+    connectedPlatforms.includes('akked') &&
+    platAkked?.isActive !== false &&
+    hasExplicitKey
+  ) {
+    return true;
+  }
+  return Boolean(
+    akkedInt?.isActive !== false &&
+      platAkked?.isActive !== false &&
+      (settings.storeWebhooks || []).some(
+        (webhook: any) =>
+          webhook?.isActive !== false &&
+          String(webhook?.url || '').toLowerCase().includes('akked.app')
+      )
+  );
+}
+
+export function getEnabledConfirmationProviders(
+  settings?: Partial<Settings> | null
+): Array<'Confirm It' | 'Akked' | 'WhatsApp API'> {
+  if (!settings) return [];
+  const enabled: Array<'Confirm It' | 'Akked' | 'WhatsApp API'> = [];
+  if (isConfirmItEnabled(settings)) enabled.push('Confirm It');
+  if (isAkkedProviderEnabled(settings)) enabled.push('Akked');
+  if (isWhatsAppApiEnabled(settings)) enabled.push('WhatsApp API');
+  return enabled;
+}
+
 export function getActiveConfirmationProvider(
   settings?: Partial<Settings> | null
 ): 'Confirm It' | 'Akked' | 'WhatsApp API' | null {
-  if (!settings) return null;
-  if (isConfirmItEnabled(settings)) return 'Confirm It';
-
-  const connectedPlatforms = settings.connectedPlatforms || [];
-  const platformConfigs = (settings as any).platformConfigs || {};
-  const akkedLinked =
-    Boolean(settings.akkedIntegration?.isActive && settings.akkedIntegration?.apiKey) ||
-    Boolean(
-      connectedPlatforms.includes('akked') &&
-      platformConfigs.akked?.isActive !== false &&
-      Boolean(platformConfigs.akked?.apiKey)
-    ) ||
-    Boolean(
-      (settings.storeWebhooks || []).some(
-        (webhook: any) =>
-          webhook?.isActive !== false && String(webhook?.url || '').toLowerCase().includes('akked')
-      )
-    );
-  if (akkedLinked) return 'Akked';
-
-  if (isWhatsAppApiEnabled(settings)) return 'WhatsApp API';
-  return null;
+  return getEnabledConfirmationProviders(settings)[0] || null;
 }
 
 export interface ResolvedConfirmItWorkflowConfig {
@@ -922,13 +1000,619 @@ export interface ConfirmItRemoteTransitionResult {
   unreachableIncrement: number;
   preservedCarrierIncrement: number;
   shouldAutoCreateBosta: boolean;
+  shouldAutoCancelCarrier: boolean;
+}
+
+function normalizeConfirmItSignalText(value: unknown): string {
+  return String(value ?? '')
+    .normalize('NFKC')
+    .toLowerCase()
+    .replace(/[أإآ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/[\u064B-\u065F]/g, '')
+    .replace(/[ـ]/g, '')
+    .replace(/[_-]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function isTruthyConfirmItFlag(value: unknown): boolean {
+  if (value === true || value === 1) return true;
+  if (value === false || value === 0 || value === null || value === undefined) return false;
+  if (typeof value === 'string') {
+    const v = value.trim().toLowerCase();
+    if (!v || ['false', '0', 'no', 'off', 'null', 'undefined', 'none', 'n/a'].includes(v)) return false;
+    return true;
+  }
+  return Boolean(value);
+}
+
+function readBoundedText(value: unknown, maxLen = 500): string {
+  if (value === null || value === undefined) return '';
+  if (typeof value === 'string' || typeof value === 'number') {
+    return String(value).replace(/\s+/g, ' ').trim().slice(0, maxLen);
+  }
+  if (typeof value === 'object' && !Array.isArray(value)) {
+    const obj = value as Record<string, any>;
+    for (const key of ['reason', 'label', 'title', 'text', 'message', 'name', 'ar', 'en', 'description', 'value']) {
+      if (typeof obj[key] === 'string' && obj[key].trim()) {
+        return obj[key].replace(/\s+/g, ' ').trim().slice(0, maxLen);
+      }
+    }
+  }
+  return '';
+}
+
+export function extractConfirmItEventsArray(remote: any): any[] {
+  if (!remote || typeof remote !== 'object') return [];
+  const containers = [remote, remote.data, remote.order, remote.journey, remote.data?.journey].filter(
+    (c) => c && typeof c === 'object'
+  );
+  const keys = [
+    'events',
+    'timeline',
+    'logs',
+    'history',
+    'activities',
+    'activity',
+    'status_history',
+    'whatsapp_events',
+    'messages',
+    'audit_logs',
+    'updates',
+    'notifications'
+  ];
+  const out: any[] = [];
+  for (const container of containers) {
+    for (const key of keys) {
+      if (Array.isArray(container[key])) {
+        out.push(...container[key]);
+      }
+    }
+  }
+  return out;
+}
+
+const HELP_SIGNAL_REGEX =
+  /\b(?:help|support|assist|assistance|need\s+help|needs\s+help|requested\s+help|help\s+requested|customer\s+support|agent|human)\b|مساعد|طلب\s*مساعد|يحتاج\s*مساعد|دعم\s*فني|تواصل\s*مع\s*الدعم|خدمه\s*العملاء|استفسار/;
+
+export interface ConfirmItHelpRequestInfo {
+  helpRequested: boolean;
+  helpRequestedAt?: string;
+  helpMessage?: string;
+}
+
+export function extractConfirmItHelpRequest(remote: any, rawEvent = ''): ConfirmItHelpRequestInfo {
+  if (!remote || typeof remote !== 'object') {
+    const normEv = normalizeConfirmItSignalText(rawEvent);
+    return { helpRequested: Boolean(normEv && HELP_SIGNAL_REGEX.test(normEv)) };
+  }
+
+  const containers = [remote, remote.data, remote.order].filter((c) => c && typeof c === 'object');
+  const flagKeys = [
+    'help_requested',
+    'requested_help',
+    'needs_help',
+    'need_help',
+    'help_needed',
+    'customer_requested_help',
+    'customer_needs_help',
+    'customer_help',
+    'support_requested',
+    'requested_support',
+    'needs_support',
+    'need_support',
+    'requires_support',
+    'has_help_request',
+    'has_support_request',
+    'is_help_requested',
+    'is_support_requested',
+    'whatsapp_help_requested',
+    'help_request',
+    'support_request',
+    'needs_attention',
+    'attention_needed',
+    'requires_attention',
+    'escalated',
+    'is_escalated',
+    'asked_for_help',
+    'help_clicked',
+    'support_clicked'
+  ];
+  const timestampKeys = ['help_requested_at', 'support_requested_at', 'requested_help_at', 'help_at'];
+  const textKeys = [
+    'support',
+    'help',
+    'support_status',
+    'support_state',
+    'help_status',
+    'help_state',
+    'help_message',
+    'support_message',
+    'help_reason',
+    'whatsapp_status',
+    'last_event',
+    'latest_event',
+    'last_action',
+    'customer_action',
+    'last_message_type',
+    'status_display',
+    'sub_status',
+    'event',
+    'event_type',
+    'type',
+    'action'
+  ];
+
+  let helpRequested = false;
+  let helpRequestedAt: string | undefined;
+  let helpMessage: string | undefined;
+
+  const normalizedStatus = normalizeConfirmItSignalText(remote.status || remote.data?.status || '');
+  const normalizedRawEvent = normalizeConfirmItSignalText(rawEvent);
+  if (HELP_SIGNAL_REGEX.test(normalizedStatus) || HELP_SIGNAL_REGEX.test(normalizedRawEvent)) {
+    helpRequested = true;
+  }
+
+  for (const container of containers) {
+    for (const key of flagKeys) {
+      const val = container[key];
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        if (
+          isTruthyConfirmItFlag(val.requested) ||
+          isTruthyConfirmItFlag(val.active) ||
+          isTruthyConfirmItFlag(val.needed) ||
+          HELP_SIGNAL_REGEX.test(normalizeConfirmItSignalText(readBoundedText(val, 300)))
+        ) {
+          helpRequested = true;
+        }
+      } else if (isTruthyConfirmItFlag(val)) {
+        helpRequested = true;
+      }
+    }
+    for (const key of timestampKeys) {
+      const ts = readBoundedText(container[key], 64);
+      if (ts) {
+        helpRequested = true;
+        if (!helpRequestedAt) helpRequestedAt = ts;
+      }
+    }
+    for (const key of textKeys) {
+      const val = container[key];
+      if ((key === 'help' || key === 'support') && typeof val === 'boolean') {
+        if (val) helpRequested = true;
+        continue;
+      }
+      if ((key === 'help' || key === 'support') && val && typeof val === 'object' && !Array.isArray(val)) {
+        if (isTruthyConfirmItFlag(val.requested) || isTruthyConfirmItFlag(val.needed) || isTruthyConfirmItFlag(val.active)) {
+          helpRequested = true;
+        }
+      }
+      const rawText = readBoundedText(val, 300);
+      if (!rawText) continue;
+      if (key === 'help_message' || key === 'support_message' || key === 'help_reason') {
+        helpRequested = true;
+        if (!helpMessage) helpMessage = rawText;
+      } else if (HELP_SIGNAL_REGEX.test(normalizeConfirmItSignalText(rawText))) {
+        helpRequested = true;
+        if (!helpMessage && !/^(help|support|help_requested|support_requested)$/i.test(rawText)) {
+          helpMessage = rawText;
+        }
+      }
+    }
+    for (const arrKey of ['tags', 'flags', 'labels']) {
+      const arr = container[arrKey];
+      if (Array.isArray(arr)) {
+        for (const entry of arr) {
+          const entryText = readBoundedText(entry, 120);
+          if (entryText && HELP_SIGNAL_REGEX.test(normalizeConfirmItSignalText(entryText))) {
+            helpRequested = true;
+            if (!helpMessage) helpMessage = entryText;
+          }
+        }
+      }
+    }
+  }
+
+  const events = extractConfirmItEventsArray(remote);
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev || typeof ev !== 'object') {
+      const s = readBoundedText(ev, 300);
+      if (s && HELP_SIGNAL_REGEX.test(normalizeConfirmItSignalText(s))) {
+        helpRequested = true;
+        if (!helpMessage) helpMessage = s;
+      }
+      continue;
+    }
+    const evFields = [
+      ev.type,
+      ev.event,
+      ev.event_type,
+      ev.action,
+      ev.kind,
+      ev.code,
+      ev.status,
+      ev.title,
+      ev.label,
+      ev.name,
+      ev.message,
+      ev.description,
+      ev.text,
+      ev.body,
+      ev.details
+    ]
+      .map((v) => readBoundedText(v, 300))
+      .filter(Boolean);
+
+    const matched = evFields.some((f) => HELP_SIGNAL_REGEX.test(normalizeConfirmItSignalText(f)));
+    if (matched) {
+      helpRequested = true;
+      if (!helpRequestedAt) {
+        helpRequestedAt =
+          readBoundedText(ev.created_at || ev.timestamp || ev.at || ev.date || ev.time, 64) || undefined;
+      }
+      if (!helpMessage) {
+        helpMessage =
+          readBoundedText(ev.message || ev.description || ev.details || ev.title || ev.label || ev.text, 300) ||
+          undefined;
+      }
+      break;
+    }
+  }
+
+  return {
+    helpRequested,
+    ...(helpRequestedAt ? { helpRequestedAt } : {}),
+    ...(helpMessage ? { helpMessage } : {})
+  };
+}
+
+export function extractConfirmItCancellationReason(remote: any): string {
+  if (!remote || typeof remote !== 'object') return '';
+  const containers = [remote, remote.data, remote.order, remote.cancellation, remote.data?.cancellation].filter(
+    (c) => c && typeof c === 'object'
+  );
+  const directKeys = [
+    'cancellation_reason',
+    'cancel_reason',
+    'cancelled_reason',
+    'canceled_reason',
+    'cancellation_reason_display',
+    'cancel_reason_display',
+    'cancellation_reason_text',
+    'cancel_reason_text',
+    'cancellation_reason_ar',
+    'cancel_reason_ar',
+    'customer_cancellation_reason',
+    'customer_cancel_reason',
+    'whatsapp_cancel_reason',
+    'cancellation_note',
+    'cancel_note',
+    'cancellation_comment',
+    'cancel_comment',
+    'cancellation_details',
+    'cancel_details',
+    'cancellation_message',
+    'cancel_message',
+    'decline_reason',
+    'rejection_reason',
+    'customer_reason',
+    'reason_text',
+    'reason_label',
+    'reason',
+    'cancel_feedback',
+    'cancellation_feedback',
+    'feedback',
+    'customer_reply',
+    'whatsapp_reply',
+    'last_reply'
+  ];
+
+  for (const container of containers) {
+    for (const key of directKeys) {
+      const candidate = readBoundedText(container[key], 500);
+      if (candidate && !isGenericConfirmItCancellationReason(candidate)) {
+        return candidate;
+      }
+    }
+  }
+
+  if (normalizeConfirmItStatus(remote?.status || remote?.data?.status) === 'cancelled') {
+    for (const container of containers) {
+      for (const key of ['customer_note', 'customer_notes', 'customer_message', 'comment', 'reply']) {
+        const candidate = readBoundedText(container[key], 500);
+        if (candidate && !isGenericConfirmItCancellationReason(candidate)) {
+          return candidate;
+        }
+      }
+    }
+  }
+
+  // Fallback: inspect order timeline/events for customer cancellation reason entries
+  const events = extractConfirmItEventsArray(remote);
+  const cancelEventRegex = /cancel|declin|reject|reason|الغاء|سبب|اتلغ|ملغ|لغي|رفض/;
+  for (let i = events.length - 1; i >= 0; i--) {
+    const ev = events[i];
+    if (!ev || typeof ev !== 'object') continue;
+    const header = normalizeConfirmItSignalText(
+      [ev.type, ev.event, ev.event_type, ev.action, ev.title, ev.label, ev.status].filter(Boolean).join(' ')
+    );
+    const bodyText = readBoundedText(ev.message || ev.description || ev.details || ev.text || ev.body, 500);
+    const isCancelOrReasonEvent =
+      cancelEventRegex.test(header) || cancelEventRegex.test(normalizeConfirmItSignalText(bodyText));
+    if (!isCancelOrReasonEvent) continue;
+
+    for (const key of [
+      'cancellation_reason',
+      'cancel_reason',
+      'reason',
+      'note',
+      'comment',
+      'feedback',
+      'details'
+    ]) {
+      const directEvVal =
+        readBoundedText(ev[key], 500) ||
+        readBoundedText(ev.metadata?.[key], 500) ||
+        readBoundedText(ev.data?.[key], 500) ||
+        readBoundedText(ev.payload?.[key], 500);
+      if (directEvVal && !isGenericConfirmItCancellationReason(directEvVal)) {
+        return directEvVal;
+      }
+    }
+
+    if (bodyText) {
+      const colonMatch = bodyText.match(/(?:سبب(?:\s+الإلغاء|\s+الالغاء)?|reason)\s*[:：\-—]\s*(.+)$/i);
+      if (colonMatch?.[1]) {
+        const extracted = colonMatch[1].trim().slice(0, 500);
+        if (extracted && !isGenericConfirmItCancellationReason(extracted)) {
+          return extracted;
+        }
+      }
+    }
+  }
+
+  return '';
+}
+
+export interface ConfirmItDetailProbeState {
+  mode: 'unknown' | 'dashboard_detail' | 'brand_order' | 'global_order' | 'unsupported';
+  fetchedCount: number;
+}
+
+/**
+ * Fetches Confirm It's authenticated dashboard orders list (`/api/dashboard/orders/`)
+ * which includes `support_requested` and `cancellation_reason` fields omitted by `/api/brands/:key/orders/`.
+ * Returns lookup maps by Confirm It numeric order ID and normalized external_id.
+ */
+export async function fetchConfirmItDashboardOrdersMap(params: {
+  ordersEndpointUrl: string;
+  sessionCookie?: string;
+  maxPages?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<{
+  byId: Map<string, Record<string, any>>;
+  byExternalId: Map<string, Record<string, any>>;
+}> {
+  const byId = new Map<string, Record<string, any>>();
+  const byExternalId = new Map<string, Record<string, any>>();
+  if (!params.sessionCookie) return { byId, byExternalId };
+
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(params.ordersEndpointUrl);
+  } catch {
+    return { byId, byExternalId };
+  }
+  if (baseUrl.protocol !== 'https:' || !CONFIRMIT_HOSTS.has(baseUrl.hostname.toLowerCase())) {
+    return { byId, byExternalId };
+  }
+
+  const doFetch = params.fetchImpl || fetch;
+  const maxPages = params.maxPages ?? 10;
+  let offset = 0;
+
+  for (let page = 0; page < maxPages; page++) {
+    const pageUrl = `${baseUrl.origin}/api/dashboard/orders/?offset=${offset}`;
+    let parsedPageUrl: URL;
+    try {
+      parsedPageUrl = new URL(pageUrl);
+    } catch {
+      break;
+    }
+    if (parsedPageUrl.protocol !== 'https:' || !CONFIRMIT_HOSTS.has(parsedPageUrl.hostname.toLowerCase())) {
+      break;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 10000);
+    try {
+      const res = await doFetch(parsedPageUrl.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: 'application/json',
+          Cookie: params.sessionCookie
+        },
+        signal: controller.signal
+      });
+      const text = await res.text().catch(() => '');
+      if (!res.ok || isConfirmItLoginOrRedirectResponse(res, text)) break;
+
+      let parsed: any = null;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        break;
+      }
+      const rows: any[] = Array.isArray(parsed)
+        ? parsed
+        : Array.isArray(parsed?.orders)
+        ? parsed.orders
+        : Array.isArray(parsed?.results)
+        ? parsed.results
+        : Array.isArray(parsed?.data)
+        ? parsed.data
+        : [];
+      if (rows.length === 0) break;
+
+      for (const row of rows) {
+        if (!row || typeof row !== 'object') continue;
+        if (row.id !== undefined && row.id !== null) {
+          byId.set(String(row.id), row);
+        }
+        const ext = String(row.external_id || row.order_number || row.number || '')
+          .replace(/^#/, '')
+          .trim();
+        if (ext && !byExternalId.has(ext)) {
+          byExternalId.set(ext, row);
+        }
+      }
+
+      if (!parsed?.has_more) break;
+      offset += rows.length;
+    } catch {
+      break;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  return { byId, byExternalId };
+}
+
+/**
+ * Safely enriches a Confirm It list item from Confirm It's detail endpoint
+ * (`/api/dashboard/orders/:id/detail/` first, then brand/global fallbacks)
+ * when timeline/events, help status, or cancellation reason are absent in the list payload.
+ * Enforces strict host allowlisting (www.confirmit-eg.com / confirmit-eg.com) and safe ID validation.
+ */
+export async function enrichConfirmItRemoteOrderDetail(params: {
+  remote: Record<string, any>;
+  ordersEndpointUrl: string;
+  sessionCookie?: string;
+  probeState: ConfirmItDetailProbeState;
+  maxDetailsPerSync?: number;
+  fetchImpl?: typeof fetch;
+}): Promise<Record<string, any>> {
+  const { remote, ordersEndpointUrl, sessionCookie, probeState } = params;
+  const maxDetails = params.maxDetailsPerSync ?? 30;
+  if (!remote || typeof remote !== 'object') return remote;
+  if (probeState.mode === 'unsupported' || probeState.fetchedCount >= maxDetails) return remote;
+
+  const rawId = remote.id ?? remote.order_id;
+  const remoteId = rawId !== undefined && rawId !== null ? String(rawId).trim() : '';
+  if (!remoteId || !/^[a-zA-Z0-9_-]{1,64}$/.test(remoteId)) return remote;
+
+  let baseUrl: URL;
+  try {
+    baseUrl = new URL(ordersEndpointUrl);
+  } catch {
+    return remote;
+  }
+  if (baseUrl.protocol !== 'https:' || !CONFIRMIT_HOSTS.has(baseUrl.hostname.toLowerCase())) {
+    return remote;
+  }
+
+  const normalizedBasePath = baseUrl.pathname.endsWith('/') ? baseUrl.pathname : `${baseUrl.pathname}/`;
+  const dashboardDetailUrl = `${baseUrl.origin}/api/dashboard/orders/${encodeURIComponent(remoteId)}/detail/`;
+  const brandOrderUrl = `${baseUrl.origin}${normalizedBasePath}${encodeURIComponent(remoteId)}/`;
+  const globalOrderUrl = `${baseUrl.origin}/api/orders/${encodeURIComponent(remoteId)}/`;
+
+  const candidateUrls: Array<{ mode: 'dashboard_detail' | 'brand_order' | 'global_order'; url: string }> =
+    probeState.mode === 'dashboard_detail'
+      ? [{ mode: 'dashboard_detail', url: dashboardDetailUrl }]
+      : probeState.mode === 'brand_order'
+      ? [{ mode: 'brand_order', url: brandOrderUrl }]
+      : probeState.mode === 'global_order'
+      ? [{ mode: 'global_order', url: globalOrderUrl }]
+      : [
+          { mode: 'dashboard_detail', url: dashboardDetailUrl },
+          { mode: 'brand_order', url: brandOrderUrl },
+          { mode: 'global_order', url: globalOrderUrl }
+        ];
+
+  const doFetch = params.fetchImpl || fetch;
+  let sawUnsupportedStatus = false;
+
+  for (const candidate of candidateUrls) {
+    let parsedCandidate: URL;
+    try {
+      parsedCandidate = new URL(candidate.url);
+    } catch {
+      continue;
+    }
+    if (parsedCandidate.protocol !== 'https:' || !CONFIRMIT_HOSTS.has(parsedCandidate.hostname.toLowerCase())) {
+      continue;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    try {
+      const res = await doFetch(parsedCandidate.toString(), {
+        method: 'GET',
+        redirect: 'manual',
+        headers: {
+          Accept: 'application/json',
+          ...(sessionCookie ? { Cookie: sessionCookie } : {})
+        },
+        signal: controller.signal
+      });
+      const text = await res.text().catch(() => '');
+      if (isConfirmItLoginOrRedirectResponse(res, text)) {
+        probeState.mode = 'unsupported';
+        return remote;
+      }
+      if (res.status === 404 || res.status === 405) {
+        sawUnsupportedStatus = true;
+        continue;
+      }
+      if (!res.ok) continue;
+
+      let detail: any = null;
+      try {
+        detail = JSON.parse(text);
+      } catch {
+        continue;
+      }
+      if (!detail || typeof detail !== 'object' || Array.isArray(detail)) continue;
+
+      const unwrapped =
+        detail.order && typeof detail.order === 'object' && !Array.isArray(detail.order)
+          ? { ...detail, ...detail.order }
+          : detail.data && typeof detail.data === 'object' && !Array.isArray(detail.data)
+          ? { ...detail, ...detail.data }
+          : detail;
+
+      probeState.mode = candidate.mode;
+      probeState.fetchedCount += 1;
+      return {
+        ...remote,
+        ...unwrapped,
+        id: remote.id ?? unwrapped.id,
+        responded_at: unwrapped.responded_at || detail.journey?.outcome?.at || remote.responded_at
+      };
+    } catch {
+      // Non-fatal: fall back to list payload on network timeout/error.
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  if (sawUnsupportedStatus && probeState.mode === 'unknown') {
+    probeState.mode = 'unsupported';
+  }
+  return remote;
 }
 
 /**
  * Applies a Confirm It customer reply (confirmed / cancelled / unreachable / helpRequested)
  * to a store order using the same automation workflow as Meta WhatsApp API:
  * configurable target status, notes + internalNotes, auditLogs, confirmationLogs,
- * cancellation reason, and optional auto-creation of Bosta shipment on confirm.
+ * cancellation reason (including late-arriving WhatsApp reasons), optional auto-creation
+ * of Bosta shipment on confirm, and auto-termination of un-picked-up carrier waybills on pre-pickup cancel.
  */
 export function applyConfirmItRemoteState(
   currentOrder: Record<string, any>,
@@ -939,20 +1623,49 @@ export function applyConfirmItRemoteState(
   logSuffix: string | number = ''
 ): ConfirmItRemoteTransitionResult {
   const remoteStatus = normalizeConfirmItStatus(remote?.status);
-  const remoteHelpRequested = Boolean(
-    remote?.help_requested ||
-    remote?.support_requested ||
-    remote?.needs_support ||
-    remoteStatus.includes('help') ||
-    remoteStatus.includes('support') ||
-    String(remote?.support || '').includes('مساعدة')
-  );
+  const helpInfo = extractConfirmItHelpRequest(remote);
+  const remoteHelpRequested = helpInfo.helpRequested;
+  const extractedCancelReason = extractConfirmItCancellationReason(remote);
+
+  const hasCarrierWaybill = hasRealOrderWaybill(currentOrder);
+  const currentStatusStr = String(currentOrder.status || '');
+  const hasPickedUpByCarrier = hasCarrierWaybill && hasBostaShipmentBeenPickedUp(currentOrder);
+  const alreadyWithCarrier =
+    hasPickedUpByCarrier ||
+    (CONFIRMIT_CARRIER_DISPATCHED_STATUSES.has(currentStatusStr) && !hasCarrierWaybill);
+  const preserveLocalStatus = alreadyWithCarrier || isConfirmItTerminalOrderStatus(currentStatusStr);
 
   const prevSync = currentOrder.confirmItSync || {};
+  const needsCancelledRepair =
+    remoteStatus === 'cancelled' &&
+    !preserveLocalStatus &&
+    workflow.cancelledStatus !== 'keep' &&
+    currentStatusStr !== workflow.cancelledStatus &&
+    !currentOrder.cancelledAt &&
+    !currentOrder.cancelledVia;
+
+  const currentCancelReasonTrimmed = String(currentOrder.cancellationReason || '').trim();
+  const prevSyncCancelReasonTrimmed = String(prevSync.cancellationReason || '').trim();
+  const canUpdateCancelReason =
+    Boolean(extractedCancelReason) &&
+    (extractedCancelReason !== prevSyncCancelReasonTrimmed ||
+      ((!currentCancelReasonTrimmed ||
+        isGenericConfirmItCancellationReason(currentCancelReasonTrimmed) ||
+        currentCancelReasonTrimmed === prevSyncCancelReasonTrimmed) &&
+        extractedCancelReason !== currentCancelReasonTrimmed));
+
+  const hasNewHelpMessage =
+    remoteHelpRequested &&
+    Boolean(helpInfo.helpMessage) &&
+    helpInfo.helpMessage !== String(prevSync.helpMessage || '').trim();
+
   const remoteChanged =
     prevSync.remoteStatus !== remoteStatus ||
     Boolean(prevSync.helpRequested) !== remoteHelpRequested ||
-    prevSync.confirmItOrderId !== remote?.id;
+    hasNewHelpMessage ||
+    canUpdateCancelReason ||
+    (remote?.id !== undefined && prevSync.confirmItOrderId !== remote?.id) ||
+    needsCancelledRepair;
 
   if (!remoteChanged) {
     return {
@@ -962,7 +1675,8 @@ export function applyConfirmItRemoteState(
       cancelledIncrement: 0,
       unreachableIncrement: 0,
       preservedCarrierIncrement: 0,
-      shouldAutoCreateBosta: false
+      shouldAutoCreateBosta: false,
+      shouldAutoCancelCarrier: false
     };
   }
 
@@ -991,35 +1705,18 @@ export function applyConfirmItRemoteState(
     });
   };
 
-  const hasCarrierWaybill = [
-    currentOrder.waybillNumber,
-    currentOrder.bostaTrackingNumber,
-    currentOrder.bostaDeliveryId,
-    currentOrder.turboTrackingNumber,
-    currentOrder.turboDeliveryId
-  ].some((raw) => {
-    const val = String(raw || '').trim();
-    if (!val) return false;
-    const lower = val.toLowerCase();
-    if (['-', '—', 'null', 'undefined', 'none', 'n/a', 'na', 'بدون'].includes(lower)) return false;
-    if (/^https?:\/\//i.test(val)) return false;
-    return true;
-  });
-  const currentStatusStr = String(currentOrder.status || '');
-  const alreadyWithCarrier =
-    CONFIRMIT_CARRIER_DISPATCHED_STATUSES.has(currentStatusStr) ||
-    (currentStatusStr === 'قيد_التنفيذ' && hasCarrierWaybill);
-  const preserveLocalStatus = alreadyWithCarrier || isConfirmItTerminalOrderStatus(currentStatusStr);
-
   let confirmedIncrement = 0;
   let cancelledIncrement = 0;
   let unreachableIncrement = 0;
   let preservedCarrierIncrement = 0;
   let shouldAutoCreateBosta = false;
+  let shouldAutoCancelCarrier = false;
+  let cancelReasonLoggedInTransition = false;
 
-  if (prevSync.remoteStatus !== remoteStatus) {
+  if (prevSync.remoteStatus !== remoteStatus || needsCancelledRepair) {
     if (remoteStatus === 'confirmed') {
-      if (!preserveLocalStatus) {
+      const preserveOnConfirm = preserveLocalStatus || (currentStatusStr === 'تم_الارسال' && hasCarrierWaybill);
+      if (!preserveOnConfirm) {
         const targetStatus = workflow.confirmedStatus === 'keep' ? currentStatusStr : workflow.confirmedStatus;
         if (targetStatus && updatedOrder.status !== targetStatus) {
           updatedOrder.status = targetStatus;
@@ -1042,40 +1739,48 @@ export function applyConfirmItRemoteState(
         if (workflow.autoCreateBostaOnConfirm && !hasCarrierWaybill) {
           shouldAutoCreateBosta = true;
         }
-      } else if (alreadyWithCarrier) {
+      } else if (alreadyWithCarrier || (currentStatusStr === 'تم_الارسال' && hasCarrierWaybill)) {
         preservedCarrierIncrement = 1;
         appendNote(`[Confirm It] أكد العميل الطلب عبر Confirm It (تم الإبقاء على حالة الشحن الحالية: ${currentStatusStr})`);
         pushAudit('رد Confirm It', `أكد العميل الطلب عبر Confirm It مع الإبقاء على حالة الشحن الحالية (${currentStatusStr})`);
       }
     } else if (remoteStatus === 'cancelled') {
-      const cancelReason = String(
-        remote?.cancellation_reason ||
-        remote?.cancel_reason ||
-        remote?.reason ||
-        ''
-      ).trim();
-      const effectiveReason = cancelReason || 'ألغى العميل الطلب عبر واتساب (Confirm It)';
+      const cancelReason = extractedCancelReason;
+      const effectiveReason = cancelReason || CONFIRMIT_GENERIC_CANCEL_REASON;
 
       if (!preserveLocalStatus) {
         const targetStatus = workflow.cancelledStatus === 'keep' ? currentStatusStr : workflow.cancelledStatus;
         if (targetStatus && updatedOrder.status !== targetStatus) {
           updatedOrder.status = targetStatus;
         }
-        if (updatedOrder.status === 'ملغي' && !hasCarrierWaybill) {
-          updatedOrder.shippingAndInsuranceDeducted = false;
-          updatedOrder.inspectionFeeDeducted = false;
-          updatedOrder.returnFeeDeducted = false;
-          if (
-            (updatedOrder.shippingBillingMode === 'shipping_points' || updatedOrder.payWithBostaPoints) &&
-            Number(updatedOrder.shippingPointsDeducted || 0) > 0 &&
-            !updatedOrder.shippingPointsRefundedAt
-          ) {
-            updatedOrder.shippingPointsRefundedAt = nowIso;
+        if (updatedOrder.status === 'ملغي') {
+          if (hasCarrierWaybill) {
+            shouldAutoCancelCarrier = true;
+          } else {
+            updatedOrder.shippingAndInsuranceDeducted = false;
+            updatedOrder.inspectionFeeDeducted = false;
+            updatedOrder.returnFeeDeducted = false;
+            if (
+              (updatedOrder.shippingBillingMode === 'shipping_points' || updatedOrder.payWithBostaPoints) &&
+              Number(updatedOrder.shippingPointsDeducted || 0) > 0 &&
+              !updatedOrder.shippingPointsRefundedAt
+            ) {
+              updatedOrder.shippingPointsRefundedAt = nowIso;
+            }
           }
         }
         updatedOrder.cancelledAt = remote?.responded_at || nowIso;
         updatedOrder.cancelledVia = 'Confirm It';
-        updatedOrder.cancellationReason = updatedOrder.cancellationReason || effectiveReason;
+        if (
+          cancelReason &&
+          (!currentCancelReasonTrimmed ||
+            isGenericConfirmItCancellationReason(currentCancelReasonTrimmed) ||
+            currentCancelReasonTrimmed === prevSyncCancelReasonTrimmed)
+        ) {
+          updatedOrder.cancellationReason = cancelReason;
+        } else {
+          updatedOrder.cancellationReason = updatedOrder.cancellationReason || effectiveReason;
+        }
         appendNote(`[Confirm It] تم إلغاء الطلب تلقائياً بواسطة العميل عبر واتساب (${timeLabel})${cancelReason ? ` — السبب: ${cancelReason}` : ''}`);
         pushAudit(
           'إلغاء تلقائي عبر Confirm It',
@@ -1089,18 +1794,26 @@ export function applyConfirmItRemoteState(
           performedBy: 'Confirm It'
         });
         cancelledIncrement = 1;
+        if (cancelReason) cancelReasonLoggedInTransition = true;
       } else if (alreadyWithCarrier) {
-        appendNote(`[Confirm It] ألغى العميل الطلب عبر Confirm It (تم الإبقاء على حالة الشحن الحالية: ${currentStatusStr})`);
-        pushAudit('رد Confirm It (إلغاء بعد الشحن)', `ألغى العميل الطلب عبر Confirm It مع الإبقاء على حالة الشحن الحالية (${currentStatusStr})`);
+        if (cancelReason && (!currentCancelReasonTrimmed || isGenericConfirmItCancellationReason(currentCancelReasonTrimmed))) {
+          updatedOrder.cancellationReason = cancelReason;
+        }
+        appendNote(`[Confirm It] ألغى العميل الطلب عبر Confirm It (تم الإبقاء على حالة الشحن الحالية: ${currentStatusStr})${cancelReason ? ` — السبب: ${cancelReason}` : ''}`);
+        pushAudit(
+          'رد Confirm It (إلغاء بعد الشحن)',
+          `ألغى العميل الطلب عبر Confirm It مع الإبقاء على حالة الشحن الحالية (${currentStatusStr})${cancelReason ? ` — السبب: ${cancelReason}` : ''}`
+        );
         existingLogs.push({
           id: `ci_sync_${Date.now()}_${logSuffix}`,
           timestamp: remote?.responded_at || nowIso,
           action: 'cancelled',
-          note: 'ألغى العميل الطلب عبر Confirm It بعد الشحن',
+          note: cancelReason ? `ألغى العميل الطلب عبر Confirm It بعد الشحن: ${cancelReason}` : 'ألغى العميل الطلب عبر Confirm It بعد الشحن',
           performedBy: 'Confirm It'
         });
         cancelledIncrement = 1;
         preservedCarrierIncrement = 1;
+        if (cancelReason) cancelReasonLoggedInTransition = true;
       }
     } else if (remoteStatus === 'unreachable') {
       if (!preserveLocalStatus && CONFIRMIT_PRE_CONFIRM_STATUSES.has(currentStatusStr)) {
@@ -1125,23 +1838,54 @@ export function applyConfirmItRemoteState(
     }
   }
 
+  // Capture late-arriving customer cancellation reason sent on WhatsApp after the initial cancel action
+  if (canUpdateCancelReason && extractedCancelReason && !cancelReasonLoggedInTransition) {
+    if (
+      !currentCancelReasonTrimmed ||
+      isGenericConfirmItCancellationReason(currentCancelReasonTrimmed) ||
+      currentCancelReasonTrimmed === prevSyncCancelReasonTrimmed
+    ) {
+      updatedOrder.cancellationReason = extractedCancelReason;
+    }
+    appendNote(`[Confirm It] سبب إلغاء العميل عبر واتساب (${timeLabel}): ${extractedCancelReason}`);
+    pushAudit(
+      'سبب إلغاء العميل (Confirm It)',
+      `أدخل العميل سبب الإلغاء عبر واتساب Confirm It: ${extractedCancelReason}`
+    );
+    existingLogs.push({
+      id: `ci_sync_reason_${Date.now()}_${logSuffix}`,
+      timestamp: remote?.responded_at || nowIso,
+      action: 'cancelled',
+      note: `سبب الإلغاء عبر Confirm It: ${extractedCancelReason}`,
+      performedBy: 'Confirm It'
+    });
+  }
+
   if (remoteHelpRequested && !prevSync.helpRequested) {
     if (!preserveLocalStatus && workflow.helpRequestedStatus !== 'keep') {
       updatedOrder.status = workflow.helpRequestedStatus;
     }
-    appendNote(`[Confirm It] طلب العميل المساعدة / تعديل البيانات عبر واتساب (${timeLabel})`);
+    const helpDetailSuffix = helpInfo.helpMessage ? ` — ${helpInfo.helpMessage}` : '';
+    appendNote(`[Confirm It] طلب العميل المساعدة / تعديل البيانات عبر واتساب (${timeLabel})${helpDetailSuffix}`);
     pushAudit(
       'طلب مساعدة عبر Confirm It',
-      `ضغط العميل طلب الدعم/المساعدة عبر Confirm It -> الحالة: ${updatedOrder.status}`
+      `ضغط العميل طلب الدعم/المساعدة عبر Confirm It -> الحالة: ${updatedOrder.status}${helpDetailSuffix}`
     );
     existingLogs.push({
       id: `ci_sync_sup_${Date.now()}_${logSuffix}`,
-      timestamp: nowIso,
+      timestamp: helpInfo.helpRequestedAt || nowIso,
       action: 'support_requested',
-      note: 'طلب العميل مساعدة / تواصل مع الدعم عبر Confirm It',
+      note: helpInfo.helpMessage
+        ? `طلب العميل مساعدة عبر Confirm It: ${helpInfo.helpMessage}`
+        : 'طلب العميل مساعدة / تواصل مع الدعم عبر Confirm It',
       performedBy: 'Confirm It'
     });
   }
+
+  const nextHelpRequested = remoteHelpRequested || Boolean(prevSync.helpRequested);
+  const nextHelpRequestedAt = helpInfo.helpRequestedAt || prevSync.helpRequestedAt || (nextHelpRequested ? nowIso : undefined);
+  const nextHelpMessage = helpInfo.helpMessage || prevSync.helpMessage;
+  const nextSyncCancelReason = extractedCancelReason || prevSync.cancellationReason;
 
   updatedOrder.confirmationLogs = existingLogs;
   updatedOrder.auditLogs = existingAuditLogs;
@@ -1150,10 +1894,13 @@ export function applyConfirmItRemoteState(
     sentAt: prevSync.sentAt || remote?.created_at || nowIso,
     orderNumberSent: prevSync.orderNumberSent || extRef,
     statusCode: prevSync.statusCode || 201,
-    remoteStatus,
+    remoteStatus: remoteStatus || prevSync.remoteStatus || 'pending',
     remoteUpdatedAt: remote?.responded_at || nowIso,
     confirmItOrderId: typeof remote?.id === 'number' ? remote.id : prevSync.confirmItOrderId,
-    helpRequested: remoteHelpRequested || Boolean(prevSync.helpRequested)
+    helpRequested: nextHelpRequested,
+    ...(nextHelpRequestedAt ? { helpRequestedAt: nextHelpRequestedAt } : {}),
+    ...(nextHelpMessage ? { helpMessage: nextHelpMessage } : {}),
+    ...(nextSyncCancelReason ? { cancellationReason: nextSyncCancelReason } : {})
   };
   updatedOrder.updatedAt = nowIso;
 
@@ -1164,7 +1911,8 @@ export function applyConfirmItRemoteState(
     cancelledIncrement,
     unreachableIncrement,
     preservedCarrierIncrement,
-    shouldAutoCreateBosta
+    shouldAutoCreateBosta,
+    shouldAutoCancelCarrier
   };
 }
 
@@ -1349,3 +2097,295 @@ export function buildConfirmItOrderPayload(
 
   return { ok: true, payload, provinceResolved: province };
 }
+
+export type OrderConfirmationResolutionStatus =
+  | 'confirmed'
+  | 'cancelled'
+  | 'help_requested'
+  | 'waiting'
+  | 'unreachable'
+  | 'pending';
+
+export interface ResolvedOrderConfirmationState {
+  status: OrderConfirmationResolutionStatus;
+  provider: string | null;
+  label: string;
+  sublabel: string | null;
+  isConfirmed: boolean;
+  isCancelled: boolean;
+  helpRequested: boolean;
+  helpMessage: string | null;
+  cancellationReason: string | null;
+  hasCustomCancelReason: boolean;
+  automatedSendsCount: number;
+}
+
+const CONFIRMED_PROGRESSION_STATUSES = new Set([
+  'مؤكد',
+  'تم_الارسال',
+  'قيد_الشحن',
+  'تم_توصيلها',
+  'تم_التوصيل',
+  'تم_التحصيل',
+  'مدفوعة',
+]);
+
+function normalizeAkkedStatusInline(raw?: string | null): 'confirmed' | 'cancelled' | 'pending' | '' {
+  const s = String(raw || '').trim().toLowerCase();
+  if (!s) return '';
+  if (s === 'confirmed' || s === 'approved' || s === 'accepted' || s.includes('confirm')) return 'confirmed';
+  if (s === 'cancelled' || s === 'canceled' || s === 'rejected' || s.includes('cancel')) return 'cancelled';
+  return 'pending';
+}
+
+function isExplicitConfirmationAuditEntry(actionRaw?: string | null, detailsRaw?: string | null): boolean {
+  const act = String(actionRaw || '').trim();
+  const det = String(detailsRaw || '').trim();
+  const combined = `${act} ${det}`;
+  const lower = combined.toLowerCase();
+
+  // Exclude sends, cancellations, help requests, failures, and pending notices
+  if (
+    act.includes('إرسال') ||
+    act.includes('ارسال') ||
+    act.includes('إلغاء') ||
+    act.includes('الغاء') ||
+    act.includes('ملغي') ||
+    act.includes('طلب مساعدة') ||
+    act.includes('لم يرد') ||
+    act.includes('تعذر') ||
+    act.includes('فشل') ||
+    act.includes('بانتظار') ||
+    lower.includes('cancel') ||
+    lower.includes('help') ||
+    lower.includes('support')
+  ) {
+    return false;
+  }
+
+  return (
+    act.includes('تأكيد تلقائي') ||
+    act.includes('تأكيد الطلب') ||
+    act.includes('تم التأكيد') ||
+    act.includes('تم تأكيد') ||
+    det.includes('قام العميل بتأكيد') ||
+    det.includes('تأكيد الطلب تلقائياً') ||
+    lower.includes('confirmed by customer')
+  );
+}
+
+/**
+ * Single source of truth for resolving an order's customer-confirmation milestone state
+ * across OrderDetailsModal, 360° Operations Dossier, and Audit Trails.
+ */
+export function resolveOrderConfirmationState(
+  order?: Partial<Order> | null,
+  effectiveWaybillNumber?: string | null
+): ResolvedOrderConfirmationState {
+  if (!order) {
+    return {
+      status: 'pending',
+      provider: null,
+      label: 'بانتظار المراجعة والتأكيد',
+      sublabel: null,
+      isConfirmed: false,
+      isCancelled: false,
+      helpRequested: false,
+      helpMessage: null,
+      cancellationReason: null,
+      hasCustomCancelReason: false,
+      automatedSendsCount: 0,
+    };
+  }
+
+  const confirmItRemote = normalizeConfirmItStatus(order.confirmItSync?.remoteStatus);
+  const akkedRemote = normalizeAkkedStatusInline(order.akkedSync?.remoteStatus);
+  const helpRequested = Boolean(order.confirmItSync?.helpRequested);
+  const helpMessage = String(order.confirmItSync?.helpMessage || '').trim() || null;
+  const cancellationReason =
+    String(order.cancellationReason || order.confirmItSync?.cancellationReason || '').trim() || null;
+  const hasCustomCancelReason = Boolean(
+    cancellationReason && !isGenericConfirmItCancellationReason(cancellationReason)
+  );
+
+  const waybill = String(
+    effectiveWaybillNumber ||
+      order.bostaTrackingNumber ||
+      order.waybillNumber ||
+      order.turboTrackingNumber ||
+      ''
+  ).trim();
+
+  const confirmItSent = Boolean(
+    order.confirmItSync?.sentAt ||
+      ['sent', 'already_exists'].includes(String(order.confirmItSync?.status || ''))
+  );
+  const akkedSent = Boolean(
+    order.akkedSync?.sentAt || order.akkedSync?.status === 'sent'
+  );
+  const automatedSendsCount = (confirmItSent ? 1 : 0) + (akkedSent ? 1 : 0);
+
+  const isStatusConfirmedProgression = CONFIRMED_PROGRESSION_STATUSES.has(String(order.status || ''));
+  const confirmedViaRaw = String((order as any).confirmedVia || '').trim();
+  const cancelledViaRaw = String((order as any).cancelledVia || '').trim();
+
+  // Check if order is actively confirmed/shipped (overrides stale remote cancel if admin manually re-confirmed)
+  const isOverriddenActiveConfirmed =
+    order.status !== 'ملغي' && (isStatusConfirmedProgression || Boolean(waybill));
+
+  // 1. Cancelled state takes precedence whenever order is cancelled or remote-cancelled without active re-confirmation
+  if (
+    !isOverriddenActiveConfirmed &&
+    (order.status === 'ملغي' || confirmItRemote === 'cancelled' || akkedRemote === 'cancelled')
+  ) {
+    const provider =
+      confirmItRemote === 'cancelled' || cancelledViaRaw.toLowerCase().includes('confirm')
+        ? 'Confirm It'
+        : akkedRemote === 'cancelled' ||
+          cancelledViaRaw.toLowerCase().includes('akked') ||
+          cancelledViaRaw.includes('أكد')
+        ? 'أكد (Akked)'
+        : cancelledViaRaw || null;
+
+    const label = provider ? `✕ ملغي عبر ${provider}` : '✕ تم إلغاء الطلب';
+
+    let sublabel: string | null = null;
+    if (helpRequested && hasCustomCancelReason && cancellationReason) {
+      sublabel = `طلب مساعدة ثم ألغى — ${cancellationReason}`;
+    } else if (helpRequested) {
+      sublabel = 'طلب مساعدة على واتساب ثم ألغى';
+    } else if (hasCustomCancelReason && cancellationReason) {
+      sublabel = `السبب: ${cancellationReason}`;
+    } else if (confirmItSent && provider === 'Confirm It') {
+      sublabel = 'تم إرسال رسالة التأكيد وألغى العميل';
+    }
+
+    return {
+      status: 'cancelled',
+      provider,
+      label,
+      sublabel,
+      isConfirmed: false,
+      isCancelled: true,
+      helpRequested,
+      helpMessage,
+      cancellationReason,
+      hasCustomCancelReason,
+      automatedSendsCount,
+    };
+  }
+
+  // 2. Confirmed state — ONLY when genuinely confirmed, NEVER from "Confirm It" substring in send/cancel logs
+  const confirmAuditEntry = (order.auditLogs || []).find((l) =>
+    isExplicitConfirmationAuditEntry(l.action, l.details)
+  );
+  const isConfirmed = Boolean(
+    confirmItRemote === 'confirmed' ||
+      akkedRemote === 'confirmed' ||
+      order.confirmedAt ||
+      confirmedViaRaw ||
+      waybill ||
+      isStatusConfirmedProgression ||
+      confirmAuditEntry
+  );
+
+  if (isConfirmed) {
+    const confirmAuditText = confirmAuditEntry
+      ? `${confirmAuditEntry.action || ''} ${confirmAuditEntry.details || ''}`
+      : '';
+    const provider =
+      confirmItRemote === 'confirmed' ||
+      confirmedViaRaw.toLowerCase().includes('confirm') ||
+      confirmAuditText.includes('Confirm It')
+        ? 'Confirm It'
+        : akkedRemote === 'confirmed' ||
+          confirmedViaRaw.toLowerCase().includes('akked') ||
+          confirmedViaRaw.includes('أكد') ||
+          confirmAuditText.includes('Akked') ||
+          confirmAuditText.includes('أكد')
+        ? 'أكد (Akked)'
+        : confirmedViaRaw || null;
+
+    return {
+      status: 'confirmed',
+      provider,
+      label: provider ? `✓ مؤكد عبر ${provider}` : '✓ تم تأكيد العنوان والمنتجات',
+      sublabel: helpRequested ? 'تمت معالجة طلب المساعدة وتأكيد الطلب' : null,
+      isConfirmed: true,
+      isCancelled: false,
+      helpRequested,
+      helpMessage,
+      cancellationReason,
+      hasCustomCancelReason,
+      automatedSendsCount,
+    };
+  }
+
+  // 3. Active Help Request (customer asked for help on WhatsApp and hasn't confirmed or cancelled yet)
+  if (helpRequested) {
+    return {
+      status: 'help_requested',
+      provider: 'Confirm It',
+      label: 'العميل طلب مساعدة (Confirm It)',
+      sublabel: helpMessage || 'تم إرسال التأكيد وطلب العميل التواصل على واتساب',
+      isConfirmed: false,
+      isCancelled: false,
+      helpRequested: true,
+      helpMessage,
+      cancellationReason,
+      hasCustomCancelReason,
+      automatedSendsCount,
+    };
+  }
+
+  // 4. Unreachable on Confirm It
+  if (confirmItRemote === 'unreachable') {
+    return {
+      status: 'unreachable',
+      provider: 'Confirm It',
+      label: 'لم يرد العميل (Confirm It)',
+      sublabel: 'تم إرسال رسالة التأكيد ولم يتم الرد',
+      isConfirmed: false,
+      isCancelled: false,
+      helpRequested: false,
+      helpMessage,
+      cancellationReason,
+      hasCustomCancelReason,
+      automatedSendsCount,
+    };
+  }
+
+  // 5. Sent & Waiting for customer reply
+  if (confirmItSent || akkedSent) {
+    const provider = confirmItSent ? 'Confirm It' : 'أكد (Akked)';
+    return {
+      status: 'waiting',
+      provider,
+      label: `بانتظار رد العميل (${provider})`,
+      sublabel: 'تم إرسال رسالة التأكيد على واتساب',
+      isConfirmed: false,
+      isCancelled: false,
+      helpRequested: false,
+      helpMessage,
+      cancellationReason,
+      hasCustomCancelReason,
+      automatedSendsCount,
+    };
+  }
+
+  // 6. Pending review
+  return {
+    status: 'pending',
+    provider: null,
+    label: 'بانتظار المراجعة والتأكيد',
+    sublabel: null,
+    isConfirmed: false,
+    isCancelled: false,
+    helpRequested: false,
+    helpMessage,
+    cancellationReason,
+    hasCustomCancelReason,
+    automatedSendsCount,
+  };
+}
+

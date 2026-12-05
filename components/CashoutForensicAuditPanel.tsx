@@ -1076,6 +1076,11 @@ export const CashoutForensicAuditPanel: React.FC<CashoutForensicAuditPanelProps>
                               {c.linkedOrderCount} بوليصة ({formatEgp(c.linkedNetTotal)})
                             </button>
                             <div className="mt-0.5 text-[10px] text-slate-500 dark:text-slate-400">
+                              {c.linkedBrandNames && c.linkedBrandNames.length > 0 && (
+                                <span className="font-semibold text-slate-600 dark:text-slate-300">
+                                  {c.linkedBrandNames.join('، ')} ·{' '}
+                                </span>
+                              )}
                               {c.linkedAdjustmentsTotal !== 0 &&
                                 `تسويات: ${c.linkedAdjustmentsTotal > 0 ? '+' : ''}${formatEgp(
                                   c.linkedAdjustmentsTotal
@@ -1121,7 +1126,7 @@ export const CashoutForensicAuditPanel: React.FC<CashoutForensicAuditPanelProps>
                               </span>
                             </div>
                           </td>
-                          <td className="py-3 px-3 align-middle min-w-[140px] max-w-[190px]">
+                          <td className="py-3 px-3 align-middle min-w-[160px] max-w-[230px]">
                             <div>{renderVerdictBadge(c)}</div>
                             <div
                               className="mt-1 text-[10px] text-slate-500 dark:text-slate-400 leading-snug line-clamp-2"
@@ -1131,6 +1136,17 @@ export const CashoutForensicAuditPanel: React.FC<CashoutForensicAuditPanelProps>
                                 ? 'مطابق لصافي البوالص والتسويات والرسوم'
                                 : c.reasonSummary}
                             </div>
+                            {(c.verdict === 'surplus_or_partial_cycles' ||
+                              c.verdict === 'unlinked_no_cycles') && (
+                              <button
+                                type="button"
+                                onClick={onUploadBankStatement}
+                                className="mt-1 inline-flex items-center gap-1 text-[10px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline cursor-pointer"
+                              >
+                                <Upload className="w-2.5 h-2.5" />
+                                <span>رفع باقي شيت Cash Cycles</span>
+                              </button>
+                            )}
                           </td>
                           <td className="py-3 px-3 align-middle whitespace-nowrap">
                             {renderBankStatusBadge(c)}

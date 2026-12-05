@@ -295,6 +295,8 @@ export function reconcileDualOrderSources(
           o?.statusUpdatedAt,
           o?.confirmItSync?.remoteUpdatedAt,
           o?.confirmItSync?.sentAt,
+          o?.akkedSync?.remoteUpdatedAt,
+          o?.akkedSync?.sentAt,
           o?.confirmedAt,
           o?.cancelledAt,
           o?.date,
@@ -308,7 +310,7 @@ export function reconcileDualOrderSources(
         return maxTs;
       };
 
-      const pickFresherConfirmItSync = (localSync: any, cloudSync: any) => {
+      const pickFresherRemoteSync = (localSync: any, cloudSync: any) => {
         if (!localSync) return cloudSync;
         if (!cloudSync) return localSync;
         const localHasRemote = Boolean(localSync.remoteStatus && localSync.remoteStatus !== 'pending');
@@ -326,15 +328,19 @@ export function reconcileDualOrderSources(
       const embVer = Number(emb.version || 0);
       const colVer = Number(col.version || 0);
 
-      // Prefer cloud when version & timestamp are tied so server-side updates (e.g. Confirm It sync) are never overwritten by stale local cache.
+      // Prefer cloud when version & timestamp are tied so server-side updates (e.g. Confirm It / Akked sync) are never overwritten by stale local cache.
       const baseMerged =
         embVer > colVer || (embVer === colVer && embTime > colTime)
           ? { ...col, ...emb, id }
           : { ...emb, ...col, id };
 
-      const mergedConfirmItSync = pickFresherConfirmItSync(emb.confirmItSync, col.confirmItSync);
+      const mergedConfirmItSync = pickFresherRemoteSync(emb.confirmItSync, col.confirmItSync);
       if (mergedConfirmItSync) {
         baseMerged.confirmItSync = mergedConfirmItSync;
+      }
+      const mergedAkkedSync = pickFresherRemoteSync(emb.akkedSync, col.akkedSync);
+      if (mergedAkkedSync) {
+        baseMerged.akkedSync = mergedAkkedSync;
       }
       mergedMap.set(id, baseMerged);
     }

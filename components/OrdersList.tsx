@@ -2,11 +2,20 @@ import React, { useState, useMemo, useEffect, useRef } from "react";
 import { parseSafeDate } from "../utils/dateUtils";
 import { isOrderDeliveredStatus, isOrderPosOrPrepaid } from "../utils/codReconciliation";
 import {
+  isCustomerReturnPickupType,
+  isExchangeDeliveryType,
+  isExchangedStatusText,
+  isPickAndChooseDeliveryType,
+  mapBostaStatus,
+  unwrapBostaDeliveryType,
+} from "../utils/shippingStatus";
+import {
   applyShippingPointsDeltaToSettings,
   canRefundShippingPointsOnCancel,
   getEffectivePrepaidShippingPoints,
   isShippingPointsPaidOrder
 } from "../utils/shippingPointsWallet";
+import { resolveUnifiedBostaRoutingForOrder } from "../utils/fulfillmentMapping";
 import { useNavigate, useLocation, useParams } from "react-router-dom";
 import {
   Plus,
@@ -146,14 +155,17 @@ import { generateOrdersReportHTML } from "../utils/reportGenerator";
 import { triggerWebhooks } from "../utils/webhook";
 import {
   isConfirmItEnabled,
+  isAkkedProviderEnabled,
   isWhatsAppApiEnabled,
   getActiveConfirmationProvider,
   normalizeConfirmItStatus,
   maskConfirmItTarget,
   buildConfirmItOrderPayload,
   hasPendingConfirmItOrders,
+  isGenericConfirmItCancellationReason,
   withConfirmItAutoSyncLock
 } from "../utils/confirmit";
+import { buildAkkedPayload, normalizeAkkedRemoteStatus } from "../utils/akked";
 import {
   shouldShowConfirmationBadge,
   canSendOrderConfirmation,
@@ -226,14 +238,19 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
   label: string;
   className: string;
   title: string;
+  reason?: string;
 } => {
   const provider = getConfirmationProvider(settings) || 'Confirm It';
   const sync = order.confirmItSync;
+  const akkedSync = order.akkedSync;
   const orderAny = order as any;
   const confirmedVia = String(orderAny.confirmedVia || '').toLowerCase();
   const cancelledVia = String(orderAny.cancelledVia || '').toLowerCase();
   const providerKey = provider.toLowerCase();
   const normalizedRemote = normalizeConfirmItStatus(sync?.remoteStatus);
+  const normalizedAkkedRemote = normalizeAkkedRemoteStatus(akkedSync?.remoteStatus);
+  const rawCancelReason = String(order.cancellationReason || sync?.cancellationReason || '').trim();
+  const customCancelReason = rawCancelReason && !isGenericConfirmItCancellationReason(rawCancelReason) ? rawCancelReason : '';
   const whatsappLogs = Array.isArray(orderAny.whatsappLogs)
     ? orderAny.whatsappLogs
     : Array.isArray(orderAny.whatsapp_logs)
@@ -241,35 +258,60 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
     : [];
   const lastWhatsAppLog = whatsappLogs[whatsappLogs.length - 1];
 
-  if (provider === 'Confirm It' && sync?.helpRequested) {
-    return {
-      key: 'help',
-      provider,
-      label: 'يحتاج مساعدة',
-      className: 'bg-amber-100 text-amber-800 border-amber-300 dark:bg-amber-950/60 dark:text-amber-300 dark:border-amber-700',
-      title: 'العميل طلب المساعدة عبر Confirm It',
-    };
-  }
-  if (confirmedVia.includes(providerKey) || (provider === 'Confirm It' && normalizedRemote === 'confirmed')) {
+  if (
+    confirmedVia.includes(providerKey) ||
+    (provider === 'Confirm It' && normalizedRemote === 'confirmed') ||
+    (provider === 'Akked' && normalizedAkkedRemote === 'confirmed')
+  ) {
     return {
       key: 'confirmed',
       provider,
       label: 'تم التأكيد',
       className: 'bg-emerald-100 text-emerald-800 border-emerald-300 dark:bg-emerald-950/60 dark:text-emerald-300 dark:border-emerald-700',
-      title: `تم تأكيد الطلب عبر ${provider}`,
+      title: `تم تأكيد الطلب عبر ${provider === 'Akked' ? 'أكد (Akked)' : provider}`,
     };
   }
-  if (cancelledVia.includes(providerKey) || (provider === 'Confirm It' && normalizedRemote === 'cancelled')) {
+  if (
+    cancelledVia.includes(providerKey) ||
+    (provider === 'Confirm It' && normalizedRemote === 'cancelled') ||
+    (provider === 'Akked' && normalizedAkkedRemote === 'cancelled')
+  ) {
     return {
       key: 'cancelled',
       provider,
       label: 'تم الإلغاء',
       className: 'bg-rose-100 text-rose-800 border-rose-300 dark:bg-rose-950/60 dark:text-rose-300 dark:border-rose-700',
-      title: `تم إلغاء الطلب عبر ${provider}`,
+      title: customCancelReason
+        ? `تم إلغاء الطلب عبر ${provider === 'Akked' ? 'أكد (Akked)' : provider} — السبب: ${customCancelReason}`
+        : `تم إلغاء الطلب عبر ${provider === 'Akked' ? 'أكد (Akked)' : provider}`,
+      ...(customCancelReason ? { reason: customCancelReason } : {}),
+    };
+  }
+  if (provider === 'Confirm It' && sync?.helpRequested) {
+    const helpMsg = String(sync.helpMessage || '').trim();
+    return {
+      key: 'help',
+      provider,
+      label: 'طلب مساعدة',
+      className: 'bg-amber-100 text-amber-900 border-amber-400 dark:bg-amber-950/70 dark:text-amber-300 dark:border-amber-600 shadow-xs',
+      title: helpMsg
+        ? `العميل طلب المساعدة عبر Confirm It: ${helpMsg}`
+        : 'العميل طلب المساعدة على واتساب عبر Confirm It',
+      ...(helpMsg ? { reason: helpMsg } : {}),
+    };
+  }
+  if (provider === 'Akked' && normalizedAkkedRemote === 'address_updated') {
+    return {
+      key: 'pending',
+      provider,
+      label: 'تم تحديث العنوان',
+      className: 'bg-indigo-100 text-indigo-800 border-indigo-300 dark:bg-indigo-950/60 dark:text-indigo-300 dark:border-indigo-700',
+      title: 'طلب العميل تعديل العنوان عبر أكد (Akked)',
     };
   }
   if (
     (provider === 'Confirm It' && (sync?.status === 'failed' || normalizedRemote === 'unreachable')) ||
+    (provider === 'Akked' && akkedSync?.status === 'failed') ||
     (provider === 'WhatsApp API' && lastWhatsAppLog?.status === 'failed')
   ) {
     return {
@@ -277,11 +319,19 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
       provider,
       label: 'تعذر الوصول',
       className: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800',
-      title: sync?.error || `تعذر إرسال أو مزامنة حالة الطلب مع ${provider}`,
+      title:
+        (provider === 'Akked' ? akkedSync?.error : sync?.error) ||
+        `تعذر إرسال أو مزامنة حالة الطلب مع ${provider === 'Akked' ? 'أكد (Akked)' : provider}`,
     };
   }
   if (
-    (provider === 'Confirm It' && (sync?.status === 'sent' || sync?.status === 'already_exists' || normalizedRemote === 'pending')) ||
+    (provider === 'Confirm It' &&
+      (sync?.status === 'sent' ||
+        sync?.status === 'already_exists' ||
+        normalizedRemote === 'pending' ||
+        Boolean(sync?.confirmItOrderId) ||
+        Boolean(sync?.sentAt && sync?.status !== 'failed'))) ||
+    (provider === 'Akked' && (akkedSync?.status === 'sent' || normalizedAkkedRemote === 'pending' || Boolean(akkedSync?.sentAt && akkedSync?.status !== 'failed'))) ||
     (provider === 'WhatsApp API' && lastWhatsAppLog?.status === 'sent')
   ) {
     if (order.status === 'ملغي') {
@@ -290,7 +340,10 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
         provider,
         label: 'ملغي يدوياً (بانتظار الرد سابقاً)',
         className: 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
-        title: `أُرسل الطلب إلى ${provider} ثم أُلغي يدوياً قبل رد العميل`,
+        title: customCancelReason
+          ? `أُرسل الطلب إلى ${provider === 'Akked' ? 'أكد (Akked)' : provider} ثم أُلغي — السبب: ${customCancelReason}`
+          : `أُرسل الطلب إلى ${provider === 'Akked' ? 'أكد (Akked)' : provider} ثم أُلغي يدوياً قبل رد العميل`,
+        ...(customCancelReason ? { reason: customCancelReason } : {}),
       };
     }
     return {
@@ -298,7 +351,7 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
       provider,
       label: 'بانتظار التأكيد',
       className: 'bg-sky-100 text-sky-800 border-sky-300 dark:bg-sky-950/60 dark:text-sky-300 dark:border-sky-700',
-      title: `تم إرسال الطلب إلى ${provider} وبانتظار رد العميل`,
+      title: `تم إرسال الطلب إلى ${provider === 'Akked' ? 'أكد (Akked)' : provider} وبانتظار رد العميل`,
     };
   }
   if (order.status === 'مؤكد') {
@@ -316,7 +369,7 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
       provider: 'التأكيد',
       label: 'ملغي قبل التأكيد',
       className: 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
-      title: `تم إلغاء الطلب قبل الشحن ولم يُؤكَّد عبر ${provider}`,
+      title: `تم إلغاء الطلب قبل الشحن ولم يُؤكَّد عبر ${provider === 'Akked' ? 'أكد (Akked)' : provider}`,
     };
   }
   return {
@@ -324,7 +377,7 @@ const getConfirmationStatusMeta = (order: Order, settings: Settings): {
     provider,
     label: 'لم يُرسل للتأكيد',
     className: 'bg-slate-100 text-slate-700 border-slate-300 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
-    title: `لم يتم إرسال الطلب إلى ${provider} بعد`,
+    title: `لم يتم إرسال الطلب إلى ${provider === 'Akked' ? 'أكد (Akked)' : provider} بعد`,
   };
 };
 
@@ -753,10 +806,21 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
       return b.orders.length - a.orders.length;
     });
   }, [orders]);
+  const confirmItNeedsReasonBackfill = useMemo(
+    () =>
+      orders.some((o) => {
+        const sync = o.confirmItSync;
+        if (!sync) return false;
+        const norm = normalizeConfirmItStatus(sync.remoteStatus);
+        return norm === 'cancelled' && isGenericConfirmItCancellationReason(o.cancellationReason || sync.cancellationReason);
+      }),
+    [orders]
+  );
   useEffect(() => {
     const storeId = activeStore?.id;
     const token = getCfAuthToken();
-    if (!storeId || !token || !confirmItAutoSyncEnabled || !confirmItHasPendingOrders) return;
+    const shouldRunOnce = confirmItForceSyncRef.current || confirmItNeedsReasonBackfill;
+    if (!storeId || !token || !confirmItAutoSyncEnabled || (!confirmItHasPendingOrders && !shouldRunOnce)) return;
 
     const runConfirmItSync = async (options: { force?: boolean; cooldownMs?: number } = {}) => {
       if (typeof navigator !== "undefined" && !navigator.onLine) return;
@@ -796,23 +860,39 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
             : [];
           if (patches.length > 0) {
             const patchById = new Map(patches.map((p: any) => [String(p.id), p]));
+            let shouldRefreshStore = false;
             setOrdersRef.current((prev) => {
               let anyChanged = false;
               const next = prev.map((order) => {
                 const patch = patchById.get(String(order.id));
                 if (!patch) return order;
+                const orderAny = order as any;
                 const sameRemote =
                   order.confirmItSync?.remoteStatus === patch.confirmItSync?.remoteStatus &&
                   Boolean(order.confirmItSync?.helpRequested) === Boolean(patch.confirmItSync?.helpRequested) &&
+                  String(order.confirmItSync?.helpMessage || "") === String(patch.confirmItSync?.helpMessage ?? order.confirmItSync?.helpMessage ?? "") &&
+                  String(order.confirmItSync?.cancellationReason || "") === String(patch.confirmItSync?.cancellationReason ?? order.confirmItSync?.cancellationReason ?? "") &&
+                  String(order.cancellationReason || "") === String(patch.cancellationReason ?? order.cancellationReason ?? "") &&
                   order.status === (patch.status ?? order.status) &&
                   order.waybillNumber === (patch.waybillNumber ?? order.waybillNumber) &&
                   order.bostaTrackingNumber === (patch.bostaTrackingNumber ?? order.bostaTrackingNumber) &&
+                  order.bostaDeliveryId === (patch.bostaDeliveryId ?? order.bostaDeliveryId) &&
+                  order.turboTrackingNumber === (patch.turboTrackingNumber ?? order.turboTrackingNumber) &&
+                  orderAny.bostaTerminatedAt === (patch.bostaTerminatedAt ?? orderAny.bostaTerminatedAt) &&
                   (patch.shippingAndInsuranceDeducted === undefined || order.shippingAndInsuranceDeducted === patch.shippingAndInsuranceDeducted) &&
                   (patch.inspectionFeeDeducted === undefined || order.inspectionFeeDeducted === patch.inspectionFeeDeducted) &&
-                  (patch.returnFeeDeducted === undefined || order.returnFeeDeducted === patch.returnFeeDeducted);
+                  (patch.returnFeeDeducted === undefined || order.returnFeeDeducted === patch.returnFeeDeducted) &&
+                  (patch.shippingPointsRefundedAt === undefined || order.shippingPointsRefundedAt === patch.shippingPointsRefundedAt);
                 if (sameRemote) return order;
                 anyChanged = true;
-                const orderAny = order as any;
+                if (
+                  (patch.bostaTerminatedAt && !orderAny.bostaTerminatedAt) ||
+                  (patch.shippingPointsRefundedAt && !order.shippingPointsRefundedAt) ||
+                  (patch.shippingAndInsuranceDeducted === false && order.shippingAndInsuranceDeducted === true) ||
+                  (patch.inspectionFeeDeducted === false && order.inspectionFeeDeducted === true)
+                ) {
+                  shouldRefreshStore = true;
+                }
                 return {
                   ...order,
                   status: patch.status ?? order.status,
@@ -829,6 +909,13 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                   waybillNumber: patch.waybillNumber ?? order.waybillNumber,
                   bostaTrackingNumber: patch.bostaTrackingNumber ?? order.bostaTrackingNumber,
                   bostaDeliveryId: patch.bostaDeliveryId ?? order.bostaDeliveryId,
+                  ...(patch.turboTrackingNumber !== undefined ? { turboTrackingNumber: patch.turboTrackingNumber } : {}),
+                  ...(patch.turboDeliveryId !== undefined ? { turboDeliveryId: patch.turboDeliveryId } : {}),
+                  ...(patch.cancelledWaybillNumber !== undefined ? { cancelledWaybillNumber: patch.cancelledWaybillNumber } : {}),
+                  ...(patch.bostaStatus !== undefined ? { bostaStatus: patch.bostaStatus } : {}),
+                  ...(patch.bostaStatusCode !== undefined ? { bostaStatusCode: patch.bostaStatusCode } : {}),
+                  ...(patch.bostaTerminatedAt !== undefined ? { bostaTerminatedAt: patch.bostaTerminatedAt } : {}),
+                  ...(patch.bostaTerminatedBeforePickup !== undefined ? { bostaTerminatedBeforePickup: patch.bostaTerminatedBeforePickup } : {}),
                   ...(patch.shippingAndInsuranceDeducted !== undefined ? { shippingAndInsuranceDeducted: patch.shippingAndInsuranceDeducted } : {}),
                   ...(patch.inspectionFeeDeducted !== undefined ? { inspectionFeeDeducted: patch.inspectionFeeDeducted } : {}),
                   ...(patch.returnFeeDeducted !== undefined ? { returnFeeDeducted: patch.returnFeeDeducted } : {}),
@@ -838,6 +925,9 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
               });
               return anyChanged ? next : prev;
             });
+            if (shouldRefreshStore) {
+              void onRefreshRef.current?.();
+            }
           } else if (Number(data.updatedCount || 0) > 0) {
             await onRefreshRef.current?.();
           }
@@ -856,32 +946,36 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     confirmItForceSyncRef.current = false;
     void runConfirmItSync({ force, cooldownMs: 15_000 });
 
-    // Auto-pull when the user returns from WhatsApp / Confirm It tab.
+    // Auto-pull when the user returns from WhatsApp / Confirm It tab (only while pending orders exist).
     const handleTabReturn = () => {
-      if (typeof document !== "undefined" && document.visibilityState === "visible") {
+      if (confirmItHasPendingOrders && typeof document !== "undefined" && document.visibilityState === "visible") {
         void runConfirmItSync({ cooldownMs: 15_000 });
       }
     };
     const handleWindowFocus = () => {
-      void runConfirmItSync({ cooldownMs: 15_000 });
+      if (confirmItHasPendingOrders) {
+        void runConfirmItSync({ cooldownMs: 15_000 });
+      }
     };
 
     // Live background polling every 30s while the Orders tab is visible and pending orders exist.
-    const intervalId = window.setInterval(() => {
-      if (typeof document === "undefined" || document.visibilityState === "visible") {
-        void runConfirmItSync({ cooldownMs: 25_000 });
-      }
-    }, 30_000);
+    const intervalId = confirmItHasPendingOrders
+      ? window.setInterval(() => {
+          if (typeof document === "undefined" || document.visibilityState === "visible") {
+            void runConfirmItSync({ cooldownMs: 25_000 });
+          }
+        }, 30_000)
+      : null;
 
     document.addEventListener("visibilitychange", handleTabReturn);
     window.addEventListener("focus", handleWindowFocus);
 
     return () => {
-      window.clearInterval(intervalId);
+      if (intervalId !== null) window.clearInterval(intervalId);
       document.removeEventListener("visibilitychange", handleTabReturn);
       window.removeEventListener("focus", handleWindowFocus);
     };
-  }, [activeStore?.id, confirmItAutoSyncEnabled, confirmItHasPendingOrders, confirmItRefreshVersion]);
+  }, [activeStore?.id, confirmItAutoSyncEnabled, confirmItHasPendingOrders, confirmItNeedsReasonBackfill, confirmItRefreshVersion]);
 
   const handleManualRefresh = async () => {
     if (!onRefresh) return;
@@ -997,6 +1091,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   const [bostaModalInitialTab, setBostaModalInitialTab] = useState<'tracking' | 'notify' | 'manage'>('tracking');
   const [isBostaLoading, setIsBostaLoading] = useState<string | null>(null);
   const [confirmItLoadingId, setConfirmItLoadingId] = useState<string | null>(null);
+  const [akkedLoadingId, setAkkedLoadingId] = useState<string | null>(null);
   const [sentWhatsAppOrders, setSentWhatsAppOrders] = useState<Set<string>>(new Set());
   const [isBulkSendingBosta, setIsBulkSendingBosta] = useState(false);
   const [isBulkPrintingBosta, setIsBulkPrintingBosta] = useState(false);
@@ -1190,6 +1285,89 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     }
   };
 
+  const handleSendToAkked = async (order: Order) => {
+    if (!canSendOrderConfirmation(order)) {
+      inAppToast("لا يمكن إرسال هذا الطلب للتأكيد (مستورد أو معتمد من الشحن أو تجاوز مرحلة التأكيد).", "warning");
+      return;
+    }
+    if (!activeStore?.id) {
+      inAppToast("تعذر تحديد المتجر الحالي.", "error");
+      return;
+    }
+    if (!isAkkedProviderEnabled(settings)) {
+      inAppToast("تطبيق أكد (Akked) غير مفعل في المتجر حالياً.", "warning");
+      return;
+    }
+    setAkkedLoadingId(order.id);
+    try {
+      const cfAuthToken = getCfAuthToken();
+      if (!cfAuthToken) {
+        inAppToast("جلسة الدخول غير موجودة أو انتهت. يرجى تسجيل الدخول من جديد.", "error");
+        return;
+      }
+      const res = await fetch("/api/v1/akked/send-order", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${cfAuthToken}`,
+        },
+        body: JSON.stringify({
+          storeId: activeStore.id,
+          order,
+          manual: true,
+          persistOrderStatus: true,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      const previewPayload = buildAkkedPayload("order.completed", order, {
+        storeName: activeStore.name || settings.storeName,
+        language: settings.akkedIntegration?.language || "ar",
+        templateKey: settings.akkedIntegration?.defaultTemplateKey || "order_confirmation",
+      });
+
+      recordWebhookDeliveryLog(
+        {
+          id: `akked_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`,
+          storeId: activeStore.id,
+          eventId: `akked_${order.id}`,
+          event: "order.completed",
+          url: data.maskedTarget || "https://akked.app/api/v1/messages",
+          statusCode: data.statusCode || res.status,
+          statusText: data.success ? "Akked: Sent" : "Akked: Failed",
+          success: Boolean(data.success),
+          durationMs: data.durationMs,
+          error: data.success ? undefined : data.error || "Akked dispatch failed",
+          timestamp: new Date().toISOString(),
+          payloadSummary: {
+            orderNumber: order.orderNumber || order.id,
+            customerName: order.customerName,
+            customerPhone: order.customerPhone,
+            totalPrice: order.totalPrice ?? order.productPrice,
+            productName: order.productName,
+          },
+          fullPayload: previewPayload,
+        },
+        activeStore.id,
+      );
+
+      if (data.syncRecord) {
+        setOrders((prev) =>
+          prev.map((o) => (o.id === order.id ? { ...o, akkedSync: data.syncRecord } : o)),
+        );
+      }
+
+      if (data.success) {
+        inAppToast(data.message || "تم إرسال الطلب عبر منصة أكد بنجاح!", "success");
+      } else {
+        inAppToast(data.error || "فشل إرسال الطلب عبر منصة أكد.", "error");
+      }
+    } catch (err: any) {
+      inAppToast(err?.message || "تعذر الاتصال بمنصة أكد.", "error");
+    } finally {
+      setAkkedLoadingId(null);
+    }
+  };
+
   const handleSendWhatsAppAPI = async (order: Order, templateId: string, silent = false) => {
     if (templateId === 'confirm' && !canSendOrderConfirmation(order)) {
       if (!silent) inAppToast('لا يمكن إرسال رسالة تأكيد لهذا الطلب لأنه مستورد من الشيت أو تجاوز مرحلة التأكيد.', 'warning');
@@ -1352,12 +1530,15 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         settings?.bostaConfig?.bostaBrands,
         order.bostaBrandId || settings?.bostaConfig?.defaultBrandId
       );
-      const resolvedBrandLocId =
+      const unifiedRouting = resolveUnifiedBostaRoutingForOrder(order, settings);
+      const resolvedPickupAndReturnLocId =
+        unifiedRouting.pickupAndReturnLocationId ||
         matchedBostaBrand?.returnLocationId ||
         resolveBostaLocationIdForBrand(
           orderBrandLabel,
           settings?.bostaConfig?.businessLocations
         );
+      const resolvedBostaBrandId = unifiedRouting.bostaBrandId || matchedBostaBrand?._id;
       const baseOrderWithImages = {
         ...order,
         items: enrichedItems,
@@ -1365,10 +1546,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           subSenderName: order.subSenderName || orderBrandLabel,
           storeName: (order as any).storeName || orderBrandLabel
         } : {}),
-        ...(matchedBostaBrand?._id ? { bostaBrandId: matchedBostaBrand._id } : {}),
-        ...(resolvedBrandLocId ? {
-          bostaBusinessLocationId: resolvedBrandLocId,
-          bostaReturnLocationId: order.bostaReturnLocationId || resolvedBrandLocId
+        ...(resolvedBostaBrandId ? { bostaBrandId: resolvedBostaBrandId } : {}),
+        ...(resolvedPickupAndReturnLocId ? {
+          bostaBusinessLocationId: resolvedPickupAndReturnLocId,
+          bostaReturnLocationId: resolvedPickupAndReturnLocId
         } : {}),
       };
       const orderToSend = preferredCarrier && baseOrderWithImages.shippingCompany !== carrierName
@@ -1635,20 +1816,6 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
     try {
       const res = await adapter.trackShipment(trackingNumber, config);
       if (res.success && (res.status || res.statusArabic || res.data)) {
-        const carrierStatus = (res.status || res.statusArabic || "").toLowerCase();
-        let newStatus: OrderStatus | null = null;
-
-        if (carrierName === 'بوسطة') {
-          if (["delivered", "delivered_to_receiver", "تم التسليم", "تم التوصيل", "توصيل", "مستلم", "تم استلامها", "تسليم", "delivered to customer"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "تم_توصيلها" as OrderStatus;
-          else if (["returned", "returned_to_business", "cancel", "cancelled", "canceled", "terminate", "terminated", "مرتجع", "ملغي", "ملغى", "إرجاع", "مرفوض", "rejected", "failed"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "مرتجع";
-          else if (["postpone", "postponed", "delay", "delayed", "rescheduled", "مؤجل", "تأجيل", "مؤجلة"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "مؤجل";
-          else if (["transit", "in_transit", "picked", "picked_up", "package_received", "out", "out_for_delivery", "waiting_for_route", "created", "تم الارسال", "في الطريق", "مع المندوب", "تم الاستلام", "جارى التوصيل", "تم الشحن", "شحن"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "تم_الارسال";
-        } else if (carrierName === 'تربو') {
-           if (["delivered", "تم التسليم", "تم التوصيل", "مكتمل", "مستلم"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "تم_توصيلها" as OrderStatus;
-           else if (["returned", "cancel", "مرتجع", "ملغي", "مرفوض", "فشل التوصيل"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "مرتجع";
-           else if (["picked", "out", "transit", "تم الارسال", "في الطريق", "مع المندوب", "مقبولة", "مقبول", "جارى التوصيل", "تم الشحن"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "تم_الارسال";
-        }
-
         const isTurboCarrier = carrierName === 'تربو';
         const trackingPayload = res.data || {
           status: res.status,
@@ -1661,6 +1828,47 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           trackingPayload?.status_code ??
           trackingPayload?.statusCode ??
           null;
+        const resolvedDeliveryType = !isTurboCarrier
+          ? (unwrapBostaDeliveryType(syncedSummary.deliveryType) ||
+            unwrapBostaDeliveryType(order.bostaDeliveryType) ||
+            (order.shipmentType === 'partial_delivery'
+              ? 'PICK_AND_CHOOSE'
+              : order.shipmentType === 'exchange' || order.orderType === 'exchange'
+              ? 'EXCHANGE'
+              : order.shipmentType === 'return' || order.shipmentType === 'maintenance_pickup'
+              ? 'CRP'
+              : ''))
+          : '';
+        const carrierStatus = (res.status || res.statusArabic || "").toLowerCase();
+        const isSyncedPickAndChoose =
+          !isTurboCarrier && isPickAndChooseDeliveryType(resolvedDeliveryType);
+        const isSyncedExchange =
+          !isTurboCarrier &&
+          !isSyncedPickAndChoose &&
+          (isExchangeDeliveryType(resolvedDeliveryType) || isExchangedStatusText(carrierStatus));
+        const isSyncedCrp = !isTurboCarrier && !isSyncedPickAndChoose && !isSyncedExchange && isCustomerReturnPickupType(resolvedDeliveryType);
+
+        let newStatus: OrderStatus | null = null;
+
+        if (carrierName === 'بوسطة') {
+          const bostaMapped = mapBostaStatus(res.status || res.statusArabic, rawCode !== null ? Number(rawCode) : null, {
+            deliveryType: resolvedDeliveryType || undefined,
+          });
+          if (bostaMapped) {
+            newStatus = bostaMapped;
+          } else if (isExchangedStatusText(carrierStatus)) {
+            newStatus = "تم_الاستبدال";
+          } else if (["delivered", "delivered_to_receiver", "تم التسليم", "تم التوصيل", "توصيل", "مستلم", "تم استلامها", "تسليم", "delivered to customer"].some(s => carrierStatus.includes(s.toLowerCase()))) {
+            newStatus = (isSyncedExchange ? "تم_الاستبدال" : isSyncedCrp ? "مرتجع" : "تم_توصيلها") as OrderStatus;
+          } else if (["returned", "returned_to_business", "cancel", "cancelled", "canceled", "terminate", "terminated", "مرتجع", "ملغي", "ملغى", "إرجاع", "مرفوض", "rejected", "failed"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "مرتجع";
+          else if (["postpone", "postponed", "delay", "delayed", "rescheduled", "مؤجل", "تأجيل", "مؤجلة"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "مؤجل";
+          else if (["transit", "in_transit", "picked", "picked_up", "package_received", "out", "out_for_delivery", "waiting_for_route", "created", "تم الارسال", "في الطريق", "مع المندوب", "تم الاستلام", "جارى التوصيل", "تم الشحن", "شحن"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "تم_الارسال";
+        } else if (carrierName === 'تربو') {
+           if (["delivered", "تم التسليم", "تم التوصيل", "مكتمل", "مستلم"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "تم_توصيلها" as OrderStatus;
+           else if (["returned", "cancel", "مرتجع", "ملغي", "مرفوض", "فشل التوصيل"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "مرتجع";
+           else if (["picked", "out", "transit", "تم الارسال", "في الطريق", "مع المندوب", "مقبولة", "مقبول", "جارى التوصيل", "تم الشحن"].some(s => carrierStatus.includes(s.toLowerCase()))) newStatus = "تم_الارسال";
+        }
+
         const syncedAttempts = Math.max(
           Number(order.deliveryAttempts) || 0,
           syncedSummary.attemptsCount || 0
@@ -1675,6 +1883,10 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           syncedAttempts !== (Number(order.deliveryAttempts) || 0) ||
           Boolean(syncedSummary.bostaDeliveryId && syncedSummary.bostaDeliveryId !== order.bostaDeliveryId) ||
           Boolean(!isTurboCarrier && syncedSummary.status.raw && syncedSummary.status.raw !== (order as any).bostaStatus) ||
+          Boolean(resolvedDeliveryType && resolvedDeliveryType !== order.bostaDeliveryType) ||
+          Boolean(isSyncedPickAndChoose && order.shipmentType !== 'partial_delivery') ||
+          Boolean(isSyncedExchange && (order.shipmentType !== 'exchange' || order.orderType !== 'exchange')) ||
+          Boolean(isSyncedCrp && order.shipmentType !== 'return' && order.shipmentType !== 'maintenance_pickup') ||
           Boolean(syncedExceptionReason && syncedExceptionReason !== order.bostaReason) ||
           Boolean(syncedPromiseDate && syncedPromiseDate !== order.bostaPromiseDate);
 
@@ -1694,6 +1906,19 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                     deliveryAttempts: syncedAttempts,
                     ...(syncedSummary.bostaDeliveryId && !o.bostaDeliveryId
                       ? { bostaDeliveryId: syncedSummary.bostaDeliveryId }
+                      : {}),
+                    ...(resolvedDeliveryType ? { bostaDeliveryType: resolvedDeliveryType } : {}),
+                    ...(isSyncedPickAndChoose
+                      ? { shipmentType: 'partial_delivery' as const }
+                      : isSyncedExchange
+                      ? { shipmentType: 'exchange' as const, orderType: 'exchange' as const }
+                      : isSyncedCrp
+                      ? {
+                          shipmentType:
+                            o.shipmentType === 'maintenance_pickup' || o.orderType === 'maintenance'
+                              ? ('maintenance_pickup' as const)
+                              : ('return' as const),
+                        }
                       : {}),
                     ...(!isTurboCarrier && syncedSummary.status.raw
                       ? {
@@ -1965,22 +2190,25 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
           settings?.bostaConfig?.bostaBrands,
           order.bostaBrandId || settings?.bostaConfig?.defaultBrandId
         );
-        const resolvedBrandLocId =
+        const unifiedRouting = resolveUnifiedBostaRoutingForOrder(order, settings);
+        const resolvedPickupAndReturnLocId =
+          unifiedRouting.pickupAndReturnLocationId ||
           matchedBostaBrand?.returnLocationId ||
           resolveBostaLocationIdForBrand(
             orderBrandLabel,
             settings?.bostaConfig?.businessLocations
           );
+        const resolvedBostaBrandId = unifiedRouting.bostaBrandId || matchedBostaBrand?._id;
         const enrichedOrder = {
           ...order,
           ...(orderBrandLabel ? {
             subSenderName: order.subSenderName || orderBrandLabel,
             storeName: (order as any).storeName || orderBrandLabel
           } : {}),
-          ...(matchedBostaBrand?._id ? { bostaBrandId: matchedBostaBrand._id } : {}),
-          ...(resolvedBrandLocId ? {
-            bostaBusinessLocationId: resolvedBrandLocId,
-            bostaReturnLocationId: order.bostaReturnLocationId || resolvedBrandLocId
+          ...(resolvedBostaBrandId ? { bostaBrandId: resolvedBostaBrandId } : {}),
+          ...(resolvedPickupAndReturnLocId ? {
+            bostaBusinessLocationId: resolvedPickupAndReturnLocId,
+            bostaReturnLocationId: resolvedPickupAndReturnLocId
           } : {}),
           items: Array.isArray(order.items)
             ? order.items.map((item) => {
@@ -2008,7 +2236,16 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
               })
             : order.items,
         };
-        const res = await bostaService.createDelivery(enrichedOrder, settings?.bostaConfig);
+        const bostaCustomFees = settings?.companySpecificFees?.['بوسطة'];
+        const resolvedBostaConfig = settings?.bostaConfig
+          ? ({
+              ...settings.bostaConfig,
+              insuranceBasis:
+                (bostaCustomFees?.useCustomFees ? bostaCustomFees?.insuranceBasis : undefined) ||
+                settings?.insuranceBasis,
+            } as any)
+          : undefined;
+        const res = await bostaService.createDelivery(enrichedOrder, resolvedBostaConfig);
         if (res.success && res.trackingNumber) {
           const trackingNum = res.trackingNumber;
           const deliveryId = res.deliveryId || trackingNum;
@@ -2319,7 +2556,7 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         return (rate !== null && rate < 50) || o.status === 'في_انتظار_المكالمة';
       });
     } else if (smartActionFilter === 'pending_bosta') {
-      tabFiltered = tabFiltered.filter(o => o.status === 'قيد_التنفيذ' && !o.bostaTrackingNumber);
+      tabFiltered = tabFiltered.filter(o => o.status === 'قيد_التنفيذ' && getOrderCarrierActions(o).canDispatchToCarrier);
     } else if (smartActionFilter === 'pending_compensation') {
       tabFiltered = tabFiltered.filter(o => o.compensationStatus === 'pending' || (['مرتجع', 'فشل_التوصيل'].includes(o.status) && o.compensationStatus !== 'compensated'));
     } else if (smartActionFilter === 'uncollected_cod') {
@@ -6451,6 +6688,8 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                     isBostaLoading={isBostaLoading === order.id}
                     onSendToConfirmIt={() => handleSendToConfirmIt(order)}
                     isConfirmItLoading={confirmItLoadingId === order.id}
+                    onSendToAkked={() => handleSendToAkked(order)}
+                    isAkkedLoading={akkedLoadingId === order.id}
                     displayDensity={displayDensity}
                     isWaybillStatusUnlocked={unlockedWaybillOrderIds.has(order.id)}
                     canUnlockWaybillStatus={canUnlockWaybillStatus}
@@ -6533,6 +6772,8 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
                 isBostaLoading={isBostaLoading === order.id}
                 onSendToConfirmIt={() => handleSendToConfirmIt(order)}
                 isConfirmItLoading={confirmItLoadingId === order.id}
+                onSendToAkked={() => handleSendToAkked(order)}
+                isAkkedLoading={akkedLoadingId === order.id}
                 isWaybillStatusUnlocked={unlockedWaybillOrderIds.has(order.id)}
                 canUnlockWaybillStatus={canUnlockWaybillStatus}
                 onToggleWaybillStatusUnlock={() => handleToggleWaybillStatusUnlock(order)}
@@ -7004,40 +7245,46 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
         />
       )}
 
-      {showDetailsModal && (
-        <OrderDetailsModal
-          order={showDetailsModal}
-          settings={settings}
-          treasury={treasury}
-          allOrders={orders}
-          initialTab={detailsInitialTab}
-          onClose={() => {
-            setShowDetailsModal(null);
-            setDetailsInitialTab('details');
-          }}
-          onSendWhatsAppAPI={(templateId) => handleSendWhatsAppAPI(showDetailsModal, templateId)}
-          onSendToConfirmIt={() => handleSendToConfirmIt(showDetailsModal)}
-          isConfirmItLoading={confirmItLoadingId === showDetailsModal.id}
-          onAddTransaction={(type, amount, note, category) => {
-            const newTx: Transaction = {
-              id: `adj-${Date.now()}`,
-              type,
-              amount,
-              date: new Date().toISOString(),
-              note,
-              category,
-              status: 'completed',
-              orderId: showDetailsModal.id,
-              orderNumber: showDetailsModal.orderNumber
-            };
-            setWallet(prev => ({
-              ...prev,
-              balance: type === 'إيداع' ? prev.balance + amount : prev.balance - amount,
-              transactions: [newTx, ...prev.transactions]
-            }));
-          }}
-        />
-      )}
+      {showDetailsModal && (() => {
+        const liveDetailsOrder = orders.find(o => o.id === showDetailsModal.id) || showDetailsModal;
+        return (
+          <OrderDetailsModal
+            order={liveDetailsOrder}
+            settings={settings}
+            treasury={treasury}
+            allOrders={orders}
+            initialTab={detailsInitialTab}
+            onClose={() => {
+              setShowDetailsModal(null);
+              setDetailsInitialTab('details');
+            }}
+            onEditOrder={() => handleEditOrder(liveDetailsOrder)}
+            onSendWhatsAppAPI={(templateId) => handleSendWhatsAppAPI(liveDetailsOrder, templateId)}
+            onSendToConfirmIt={() => handleSendToConfirmIt(liveDetailsOrder)}
+            isConfirmItLoading={confirmItLoadingId === liveDetailsOrder.id}
+            onSendToAkked={() => handleSendToAkked(liveDetailsOrder)}
+            isAkkedLoading={akkedLoadingId === liveDetailsOrder.id}
+            onAddTransaction={(type, amount, note, category) => {
+              const newTx: Transaction = {
+                id: `adj-${Date.now()}`,
+                type,
+                amount,
+                date: new Date().toISOString(),
+                note,
+                category,
+                status: 'completed',
+                orderId: liveDetailsOrder.id,
+                orderNumber: liveDetailsOrder.orderNumber
+              };
+              setWallet(prev => ({
+                ...prev,
+                balance: type === 'إيداع' ? prev.balance + amount : prev.balance - amount,
+                transactions: [newTx, ...prev.transactions]
+              }));
+            }}
+          />
+        );
+      })()}
       {showBulkSettlementModal && (
         <BulkOrderSettlementModal
           isOpen={showBulkSettlementModal}
@@ -7444,8 +7691,52 @@ const OrdersList: React.FC<OrdersListProps & { onRefresh?: () => void }> = ({
   );
 };
 
-const ShipmentTypeBadge: React.FC<{ type?: string }> = ({ type }) => {
-  const t = type || "delivery";
+const ShipmentTypeBadge: React.FC<{ type?: string; order?: Order }> = ({ type, order }) => {
+  const isOrderPickAndChoose =
+    order &&
+    (order.shipmentType === "partial_delivery" ||
+      isPickAndChooseDeliveryType(order.bostaDeliveryType) ||
+      isPickAndChooseDeliveryType(order.shipmentType));
+  const isOrderExchange =
+    order &&
+    !isOrderPickAndChoose &&
+    (order.shipmentType === "exchange" ||
+      order.orderType === "exchange" ||
+      isExchangeDeliveryType(order.bostaDeliveryType) ||
+      isExchangeDeliveryType(order.shipmentType));
+  const isOrderCrp =
+    order &&
+    !isOrderPickAndChoose &&
+    !isOrderExchange &&
+    (order.shipmentType === "return" ||
+      order.shipmentType === "maintenance_pickup" ||
+      order.orderType === "maintenance" ||
+      isCustomerReturnPickupType(order.bostaDeliveryType) ||
+      isCustomerReturnPickupType(order.shipmentType));
+  const isMaintenanceCrp =
+    order &&
+    (order.shipmentType === "maintenance_pickup" ||
+      order.orderType === "maintenance" ||
+      /صيانة|صيانه|maintenance/i.test(String(order.bostaDeliveryType || "")));
+  const effectiveFromOrder = isOrderPickAndChoose
+    ? "partial_delivery"
+    : isOrderExchange
+    ? "exchange"
+    : isOrderCrp
+    ? isMaintenanceCrp
+      ? "maintenance_pickup"
+      : "return"
+    : order?.shipmentType;
+  const rawType = type || effectiveFromOrder || "delivery";
+  const t = isPickAndChooseDeliveryType(rawType)
+    ? "partial_delivery"
+    : isExchangeDeliveryType(rawType)
+    ? "exchange"
+    : isCustomerReturnPickupType(rawType)
+    ? isMaintenanceCrp
+      ? "maintenance_pickup"
+      : "return"
+    : rawType;
   switch (t) {
     case "partial_delivery":
       return (
@@ -7468,7 +7759,7 @@ const ShipmentTypeBadge: React.FC<{ type?: string }> = ({ type }) => {
       return (
         <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black bg-rose-55/60 dark:bg-rose-950/40 text-rose-600 dark:text-rose-400 border border-rose-205 dark:border-rose-850 whitespace-nowrap">
           <RefreshCcw size={12} />
-          <span>إرجاع شحنة</span>
+          <span>استرجاع من العميل</span>
         </span>
       );
     case "cash_collection":
@@ -7548,6 +7839,8 @@ const OrderCard = ({
   isBostaLoading,
   onSendToConfirmIt,
   isConfirmItLoading,
+  onSendToAkked,
+  isAkkedLoading,
   isWhatsAppSent,
   isWaybillStatusUnlocked,
   canUnlockWaybillStatus,
@@ -7590,6 +7883,8 @@ const OrderCard = ({
   isBostaLoading?: boolean;
   onSendToConfirmIt?: () => void;
   isConfirmItLoading?: boolean;
+  onSendToAkked?: () => void;
+  isAkkedLoading?: boolean;
   isWhatsAppSent?: boolean;
   isWaybillStatusUnlocked?: boolean;
   canUnlockWaybillStatus?: boolean;
@@ -7599,14 +7894,18 @@ const OrderCard = ({
 
   const activeConfirmProvider = getConfirmationProvider(settings);
   const confirmItRemoteStatus = normalizeConfirmItStatus(order.confirmItSync?.remoteStatus);
+  const akkedRemoteStatus = normalizeAkkedRemoteStatus(order.akkedSync?.remoteStatus);
   const showConfirmBadge = shouldShowConfirmationBadge(order);
   const allowSendConfirmation = canSendOrderConfirmation(order);
   const carrierActions = getOrderCarrierActions(order);
-  const isConfirmed = showConfirmBadge && (order.status === 'مؤكد' || order.status === 'قيد_التنفيذ' || confirmItRemoteStatus === 'confirmed');
-  const isCancelled = showConfirmBadge && confirmItRemoteStatus === 'cancelled';
+  const isConfirmed = showConfirmBadge && (order.status === 'مؤكد' || (order.status === 'قيد_التنفيذ' && !allowSendConfirmation) || confirmItRemoteStatus === 'confirmed' || akkedRemoteStatus === 'confirmed');
+  const isCancelled = showConfirmBadge && (confirmItRemoteStatus === 'cancelled' || akkedRemoteStatus === 'cancelled');
   const isConfirmItWaiting = allowSendConfirmation && activeConfirmProvider === 'Confirm It' && ['sent', 'already_exists'].includes(String(order.confirmItSync?.status || '')) && !['confirmed', 'cancelled', 'unreachable'].includes(confirmItRemoteStatus);
+  const isAkkedWaiting = allowSendConfirmation && activeConfirmProvider === 'Akked' && order.akkedSync?.status === 'sent' && !['confirmed', 'cancelled'].includes(akkedRemoteStatus);
   const isWaiting = allowSendConfirmation && (activeConfirmProvider === 'Confirm It'
     ? isConfirmItWaiting
+    : activeConfirmProvider === 'Akked'
+    ? isAkkedWaiting
     : Boolean(isWhatsAppSent || (order.notes && order.notes.includes('[واتساب] تم إرسال رسالة تأكيد'))));
 
   const statusInfo = ORDER_STATUS_METADATA[order.status] || {
@@ -7874,7 +8173,7 @@ const OrderCard = ({
         )}
         {order.channel !== "pos" &&
           !order.shippingCompany?.startsWith("كاشير -") && (
-            <ShipmentTypeBadge type={order.shipmentType} />
+            <ShipmentTypeBadge order={order} />
           )}
         <PosSourceBadge order={order} />
         {isSheetImportedOrder(order) && (
@@ -7896,12 +8195,75 @@ const OrderCard = ({
             ? AlertTriangle
             : Clock;
           return (
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <div
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black border whitespace-nowrap ${confirmStatus.className}`}
+                title={confirmStatus.title}
+              >
+                <ConfirmIcon size={12} className={confirmStatus.key === 'help' ? 'animate-pulse' : ''} />
+                <span>{confirmStatus.provider}: {confirmStatus.label}</span>
+              </div>
+              {confirmStatus.key === 'cancelled' && confirmStatus.reason && (
+                <div
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/70 max-w-full"
+                  title={confirmStatus.reason}
+                >
+                  <span className="font-black shrink-0">السبب:</span>
+                  <span className="truncate max-w-[200px]">{confirmStatus.reason}</span>
+                </div>
+              )}
+              {confirmStatus.key !== 'help' && confirmStatus.provider === 'Confirm It' && order.confirmItSync?.helpRequested && (
+                <div
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[10px] font-black bg-amber-50 text-amber-800 border border-amber-300 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-700 whitespace-nowrap"
+                  title={order.confirmItSync.helpMessage || 'طلب العميل مساعدة على واتساب عبر Confirm It'}
+                >
+                  <AlertTriangle size={11} />
+                  <span>طلب مساعدة</span>
+                </div>
+              )}
+            </div>
+          );
+        })()}
+        {(() => {
+          const rawReason = String(order.cancellationReason || order.confirmItSync?.cancellationReason || '').trim();
+          const hasStandaloneReason =
+            order.status === 'ملغي' &&
+            rawReason &&
+            !isGenericConfirmItCancellationReason(rawReason) &&
+            !(showConfirmBadge && activeConfirmProvider);
+          if (!hasStandaloneReason) return null;
+          return (
             <div
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-[10px] font-black border whitespace-nowrap ${confirmStatus.className}`}
-              title={confirmStatus.title}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl text-[10px] font-bold bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/70 max-w-full"
+              title={rawReason}
             >
-              <ConfirmIcon size={12} />
-              <span>{confirmStatus.provider}: {confirmStatus.label}</span>
+              <span className="font-black shrink-0">سبب الإلغاء:</span>
+              <span className="truncate max-w-[220px]">{rawReason}</span>
+            </div>
+          );
+        })()}
+        {(() => {
+          const hasOtpConfirmed = Boolean((order as any).bostaIsConfirmedDelivery);
+          const codDiffNum = (order as any).bostaWebhookCodDiff !== undefined ? Number((order as any).bostaWebhookCodDiff) : NaN;
+          const hasCodDiff = Number.isFinite(codDiffNum) && Math.abs(codDiffNum) >= 1;
+          if (!hasOtpConfirmed && !hasCodDiff) return null;
+          return (
+            <div className="flex flex-wrap items-center justify-end gap-1.5 mt-1">
+              {hasOtpConfirmed && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[10px] font-black">
+                  <ShieldCheck size={11} />
+                  <span>تسليم مؤكد OTP</span>
+                </span>
+              )}
+              {hasCodDiff && (
+                <span
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-rose-50 dark:bg-rose-950/50 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[10px] font-black"
+                  title={`المُحصّل في بوسطة: ${(order as any).bostaWebhookCollectedCod ?? 0} ج.م`}
+                >
+                  <ShieldAlert size={11} />
+                  <span>فرق COD: {codDiffNum > 0 ? `+${codDiffNum}` : codDiffNum} ج.م</span>
+                </span>
+              )}
             </div>
           );
         })()}
@@ -7930,9 +8292,17 @@ const OrderCard = ({
                   <span className="text-[10px] font-black">تواصل مع العميل قبل المحاولة الثالثة!</span>
                 </div>
               )}
-              {exceptionAlert.reasonText && (
-                <div className="flex items-center justify-end gap-1.5">
-                  <span className="truncate">سبب التعثر/التأجيل: {exceptionAlert.reasonText}</span>
+              {(exceptionAlert.reasonText || exceptionAlert.exceptionCategoryLabel) && (
+                <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                  {exceptionAlert.exceptionCategoryLabel && (
+                    <span className="px-1.5 py-0.5 rounded-md bg-white/80 dark:bg-slate-900/60 border border-current/20 text-[9px] font-black">
+                      {exceptionAlert.exceptionCategoryLabel}
+                      {exceptionAlert.exceptionCode != null ? ` #${exceptionAlert.exceptionCode}` : ''}
+                    </span>
+                  )}
+                  <span className="truncate">
+                    سبب التعثر/التأجيل: {exceptionAlert.reasonText || exceptionAlert.exceptionCategoryLabel}
+                  </span>
                   <AlertTriangle size={13} className="shrink-0" />
                 </div>
               )}
@@ -8021,6 +8391,19 @@ const OrderCard = ({
                   title={isConfirmItWaiting ? "بانتظار رد العميل عبر Confirm It" : "إرسال تأكيد الطلب عبر Confirm It"}
                 >
                   {isConfirmItLoading ? <Loader2 size={16} className="animate-spin" /> : isConfirmItWaiting ? <Clock size={16} /> : <CheckCircle2 size={16} />}
+                </button>
+              )}
+              {allowSendConfirmation && activeConfirmProvider === 'Akked' && onSendToAkked && (
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (!isAkkedLoading) onSendToAkked();
+                  }}
+                  disabled={isAkkedLoading}
+                  className="p-2 bg-emerald-600 text-white rounded-xl hover:scale-110 transition-transform shadow-md shadow-emerald-600/20 disabled:opacity-50"
+                  title={isAkkedWaiting ? "بانتظار رد العميل عبر أكد (Akked)" : "إرسال تأكيد الطلب عبر أكد (Akked)"}
+                >
+                  {isAkkedLoading ? <Loader2 size={16} className="animate-spin" /> : isAkkedWaiting ? <Clock size={16} /> : <CheckCircle2 size={16} />}
                 </button>
               )}
               <a
@@ -8261,6 +8644,23 @@ const OrderCard = ({
             {isConfirmItLoading ? <Loader2 size={14} className="animate-spin" /> : isConfirmItWaiting ? <Clock size={14} /> : <CheckCircle2 size={14} />}
           </button>
         )}
+        {allowSendConfirmation && activeConfirmProvider === 'Akked' && onSendToAkked && (
+          <button
+            onClick={() => {
+              if (!isAkkedLoading) onSendToAkked();
+            }}
+            disabled={isAkkedLoading}
+            className={`flex-1 flex items-center justify-center gap-2 py-3 text-white rounded-2xl text-xs font-black transition-all shadow-lg disabled:opacity-60 ${
+              isAkkedWaiting
+                ? "bg-sky-600 hover:bg-sky-700 shadow-sky-600/20"
+                : "bg-emerald-600 hover:bg-emerald-700 hover:scale-[1.02] active:scale-[0.98] shadow-emerald-600/20"
+            }`}
+            title={isAkkedWaiting ? "بانتظار رد العميل عبر أكد ⏳" : "إرسال تأكيد الطلب عبر أكد (Akked)"}
+          >
+            {isAkkedLoading ? "جاري الإرسال" : isAkkedWaiting ? "بانتظار التأكيد" : "تأكيد (أكد)"}{" "}
+            {isAkkedLoading ? <Loader2 size={14} className="animate-spin" /> : isAkkedWaiting ? <Clock size={14} /> : <CheckCircle2 size={14} />}
+          </button>
+        )}
         {isConfirmed && (
           <div className="flex-1 flex items-center justify-center gap-2 py-3 bg-emerald-50 dark:bg-emerald-900/20 text-emerald-600 dark:text-emerald-400 rounded-2xl text-xs font-black" title="تم التأكيد ✅">
             تم التأكيد <CheckCircle2 size={14} />
@@ -8364,6 +8764,19 @@ const OrderCard = ({
                 >
                   {isConfirmItLoading ? "جاري الإرسال لـ Confirm It..." : "تأكيد عبر Confirm It"}
                   {isConfirmItLoading ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
+                </button>
+              </>
+            )}
+            {isAkkedProviderEnabled(settings) && onSendToAkked && allowSendConfirmation && (
+              <>
+                <div className="h-[1px] bg-slate-100 dark:bg-slate-800 my-1 mx-2" />
+                <button
+                  onClick={() => onSendToAkked()}
+                  disabled={isAkkedLoading}
+                  className="w-full text-right px-4 py-3 text-xs font-black text-emerald-700 hover:bg-emerald-50 dark:hover:bg-emerald-900/20 rounded-2xl flex items-center justify-end gap-3 transition-colors disabled:opacity-50"
+                >
+                  {isAkkedLoading ? "جاري الإرسال لـ أكد..." : "تأكيد عبر أكد (Akked)"}
+                  {isAkkedLoading ? <Loader2 size={16} className="animate-spin" /> : <CheckCircle2 size={16} />}
                 </button>
               </>
             )}
@@ -9553,6 +9966,8 @@ const OrderRow = ({
   isBostaLoading,
   onSendToConfirmIt,
   isConfirmItLoading,
+  onSendToAkked,
+  isAkkedLoading,
   displayDensity = "comfortable",
   isWhatsAppSent,
   isWaybillStatusUnlocked,
@@ -9603,6 +10018,8 @@ const OrderRow = ({
   isBostaLoading?: boolean;
   onSendToConfirmIt?: () => void;
   isConfirmItLoading?: boolean;
+  onSendToAkked?: () => void;
+  isAkkedLoading?: boolean;
   displayDensity?: "comfortable" | "compact";
   isWhatsAppSent?: boolean;
   isWaybillStatusUnlocked?: boolean;
@@ -9613,14 +10030,18 @@ const OrderRow = ({
 
   const activeConfirmProvider = getConfirmationProvider(settings);
   const confirmItRemoteStatus = normalizeConfirmItStatus(order.confirmItSync?.remoteStatus);
+  const akkedRemoteStatus = normalizeAkkedRemoteStatus(order.akkedSync?.remoteStatus);
   const showConfirmBadge = shouldShowConfirmationBadge(order);
   const allowSendConfirmation = canSendOrderConfirmation(order);
   const carrierActions = getOrderCarrierActions(order);
-  const isConfirmed = showConfirmBadge && (order.status === 'مؤكد' || order.status === 'قيد_التنفيذ' || confirmItRemoteStatus === 'confirmed');
-  const isCancelled = showConfirmBadge && confirmItRemoteStatus === 'cancelled';
+  const isConfirmed = showConfirmBadge && (order.status === 'مؤكد' || (order.status === 'قيد_التنفيذ' && !allowSendConfirmation) || confirmItRemoteStatus === 'confirmed' || akkedRemoteStatus === 'confirmed');
+  const isCancelled = showConfirmBadge && (confirmItRemoteStatus === 'cancelled' || akkedRemoteStatus === 'cancelled');
   const isConfirmItWaiting = allowSendConfirmation && activeConfirmProvider === 'Confirm It' && ['sent', 'already_exists'].includes(String(order.confirmItSync?.status || '')) && !['confirmed', 'cancelled', 'unreachable'].includes(confirmItRemoteStatus);
+  const isAkkedWaiting = allowSendConfirmation && activeConfirmProvider === 'Akked' && order.akkedSync?.status === 'sent' && !['confirmed', 'cancelled'].includes(akkedRemoteStatus);
   const isWaiting = allowSendConfirmation && (activeConfirmProvider === 'Confirm It'
     ? isConfirmItWaiting
+    : activeConfirmProvider === 'Akked'
+    ? isAkkedWaiting
     : Boolean(isWhatsAppSent || (order.notes && order.notes.includes('[واتساب] تم إرسال رسالة تأكيد'))));
 
   const statusInfo = ORDER_STATUS_METADATA[order.status] || {
@@ -9879,7 +10300,7 @@ const OrderRow = ({
                 </h4>
                 {order.channel !== "pos" &&
                   !order.shippingCompany?.startsWith("كاشير -") && (
-                    <ShipmentTypeBadge type={order.shipmentType} />
+                    <ShipmentTypeBadge order={order} />
                   )}
                 <PosSourceBadge order={order} />
                 {isSheetImportedOrder(order) && (
@@ -9914,12 +10335,50 @@ const OrderRow = ({
                     ? AlertTriangle
                     : Clock;
                   return (
+                    <>
+                      <div
+                        className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black border whitespace-nowrap ${confirmStatus.className}`}
+                        title={confirmStatus.title}
+                      >
+                        <StatusIcon size={10} className={confirmStatus.key === 'help' ? 'animate-pulse' : ''} />
+                        <span>{confirmStatus.provider}: {confirmStatus.label}</span>
+                      </div>
+                      {confirmStatus.key === 'cancelled' && confirmStatus.reason && (
+                        <div
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-bold bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/70 max-w-[210px]"
+                          title={`سبب الإلغاء: ${confirmStatus.reason}`}
+                        >
+                          <span className="font-black shrink-0">السبب:</span>
+                          <span className="truncate">{confirmStatus.reason}</span>
+                        </div>
+                      )}
+                      {confirmStatus.key !== 'help' && confirmStatus.provider === 'Confirm It' && order.confirmItSync?.helpRequested && (
+                        <div
+                          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black bg-amber-50 text-amber-800 border border-amber-300 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-700 whitespace-nowrap"
+                          title={order.confirmItSync.helpMessage || 'طلب العميل مساعدة على واتساب عبر Confirm It'}
+                        >
+                          <AlertTriangle size={10} />
+                          <span>طلب مساعدة</span>
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
+                {(() => {
+                  const rawReason = String(order.cancellationReason || order.confirmItSync?.cancellationReason || '').trim();
+                  const hasStandaloneReason =
+                    order.status === 'ملغي' &&
+                    rawReason &&
+                    !isGenericConfirmItCancellationReason(rawReason) &&
+                    !(showConfirmBadge && getConfirmationProvider(settings));
+                  if (!hasStandaloneReason) return null;
+                  return (
                     <div
-                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-black border whitespace-nowrap ${confirmStatus.className}`}
-                      title={confirmStatus.title}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[9px] font-bold bg-rose-50 text-rose-700 border border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800/70 max-w-[210px]"
+                      title={`سبب الإلغاء: ${rawReason}`}
                     >
-                      <StatusIcon size={10} />
-                      <span>{confirmStatus.provider}: {confirmStatus.label}</span>
+                      <span className="font-black shrink-0">سبب الإلغاء:</span>
+                      <span className="truncate">{rawReason}</span>
                     </div>
                   );
                 })()}
@@ -10067,6 +10526,29 @@ const OrderRow = ({
                         }
                       >
                         {isConfirmItLoading ? <Loader2 size={12} className="animate-spin" /> : isConfirmItWaiting ? <Clock size={12} /> : <CheckCircle2 size={12} />}
+                      </button>
+                    )}
+                    {allowSendConfirmation && activeConfirmProvider === 'Akked' && onSendToAkked && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          if (!isAkkedLoading) onSendToAkked();
+                        }}
+                        disabled={isAkkedLoading}
+                        className={`p-1.5 rounded-lg transition-all flex items-center justify-center w-6 h-6 shrink-0 shadow-xs hover:scale-110 active:scale-95 disabled:opacity-60 ${
+                          isAkkedWaiting
+                            ? "bg-sky-100 text-sky-600 hover:bg-sky-200 dark:bg-sky-900/40 dark:text-sky-300"
+                            : "bg-emerald-500 hover:bg-emerald-600 text-white"
+                        }`}
+                        title={
+                          isAkkedLoading
+                            ? "جاري الإرسال إلى أكد..."
+                            : isAkkedWaiting
+                            ? "بانتظار رد العميل عبر أكد ⏳ (اضغط لإعادة الإرسال)"
+                            : "إرسال الطلب للتأكيد الآلي عبر أكد (Akked)"
+                        }
+                      >
+                        {isAkkedLoading ? <Loader2 size={12} className="animate-spin" /> : isAkkedWaiting ? <Clock size={12} /> : <CheckCircle2 size={12} />}
                       </button>
                     )}
                     {isConfirmed && (
@@ -10541,6 +11023,31 @@ const OrderRow = ({
               return null;
             })()}
             {(() => {
+              const hasOtpConfirmed = Boolean((order as any).bostaIsConfirmedDelivery);
+              const codDiffNum = (order as any).bostaWebhookCodDiff !== undefined ? Number((order as any).bostaWebhookCodDiff) : NaN;
+              const hasCodDiff = Number.isFinite(codDiffNum) && Math.abs(codDiffNum) >= 1;
+              if (!hasOtpConfirmed && !hasCodDiff) return null;
+              return (
+                <div className="mt-1 flex flex-wrap items-center justify-end gap-1">
+                  {hasOtpConfirmed && (
+                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-emerald-50 dark:bg-emerald-950/60 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300 text-[9px] font-black">
+                      <ShieldCheck size={10} />
+                      <span>OTP</span>
+                    </span>
+                  )}
+                  {hasCodDiff && (
+                    <span
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-rose-50 dark:bg-rose-950/60 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300 text-[9px] font-black"
+                      title={`تحصيل بوسطة: ${(order as any).bostaWebhookCollectedCod ?? 0} ج.م`}
+                    >
+                      <ShieldAlert size={10} />
+                      <span>فرق COD {codDiffNum > 0 ? `+${codDiffNum}` : codDiffNum}</span>
+                    </span>
+                  )}
+                </div>
+              );
+            })()}
+            {(() => {
               const exceptionAlert = getOrderCarrierExceptionAlert(order);
               if (!exceptionAlert.hasAlert) return null;
               return (
@@ -10557,6 +11064,7 @@ const OrderRow = ({
                         : 'bg-amber-50 dark:bg-amber-950/50 border-amber-300 dark:border-amber-800 text-amber-800 dark:text-amber-200'
                     }`}
                     title={[
+                      exceptionAlert.exceptionCategoryLabel ? `تصنيف بوسطة: ${exceptionAlert.exceptionCategoryLabel}` : '',
                       exceptionAlert.reasonText ? `سبب التعثر/التأجيل من بوسطة: ${exceptionAlert.reasonText}` : '',
                       exceptionAlert.promiseDateText ? `المحاولة القادمة: ${exceptionAlert.promiseDateText}` : '',
                       'اضغط لفتح التتبع أو تعديل بيانات البوليصة الحية في بوسطة',
@@ -10568,9 +11076,14 @@ const OrderRow = ({
                         <AlertTriangle size={10} className="shrink-0 animate-pulse" />
                       </div>
                     )}
-                    {exceptionAlert.reasonText && (
+                    {(exceptionAlert.reasonText || exceptionAlert.exceptionCategoryLabel) && (
                       <div className="flex items-center justify-end gap-1 truncate">
-                        <span className="truncate">{exceptionAlert.reasonText}</span>
+                        {exceptionAlert.exceptionCategoryLabel && (
+                          <span className="px-1 py-0.2 rounded bg-white/75 dark:bg-slate-900/60 border border-current/20 text-[9px] font-black shrink-0">
+                            {exceptionAlert.exceptionCategoryLabel}
+                          </span>
+                        )}
+                        <span className="truncate">{exceptionAlert.reasonText || exceptionAlert.exceptionCategoryLabel}</span>
                         <AlertCircle size={10} className="shrink-0 text-amber-600 dark:text-amber-400" />
                       </div>
                     )}
@@ -11040,6 +11553,55 @@ const OrderRow = ({
                           </div>
                           <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
                             {isConfirmItLoading ? (
+                              <Loader2 size={15} className="animate-spin" />
+                            ) : (
+                              <CheckCircle2 size={15} />
+                            )}
+                          </div>
+                        </button>
+                      </div>
+                    )}
+
+                    {/* SECTION 3C: AKKED ORDER API */}
+                    {isAkkedProviderEnabled(settings) && allowSendConfirmation && (
+                      <div className="py-2 space-y-0.5 border-t border-slate-200 dark:border-white/5">
+                        <div className="px-3 py-1.5 flex items-center justify-between">
+                          {order.akkedSync?.status === "sent" ? (
+                            <span className="text-[9px] font-black bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 px-1.5 py-0.5 rounded border border-emerald-200 dark:border-emerald-800">
+                              تم الإرسال ✓
+                            </span>
+                          ) : order.akkedSync?.status === "failed" ? (
+                            <span className="text-[9px] font-black bg-rose-50 dark:bg-rose-950/40 text-rose-700 dark:text-rose-300 px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-800">
+                              فشل سابقاً
+                            </span>
+                          ) : null}
+                          <span className="text-[10px] font-black text-emerald-700 dark:text-emerald-400 uppercase tracking-widest block text-right">
+                            ✅ أكد (Akked)
+                          </span>
+                        </div>
+                        <button
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            setShowOps(false);
+                            onSendToAkked?.();
+                          }}
+                          disabled={isAkkedLoading}
+                          className="w-full text-right p-2.5 hover:bg-emerald-50/80 dark:hover:bg-emerald-500/10 rounded-xl flex items-center justify-end gap-3 transition-all group disabled:opacity-50"
+                        >
+                          <div className="text-right flex-1">
+                            <span className="text-xs font-black text-slate-800 dark:text-white block group-hover:text-emerald-700 dark:group-hover:text-emerald-400">
+                              {isAkkedLoading
+                                ? "جاري الإرسال لـ أكد..."
+                                : order.akkedSync?.status === "sent"
+                                ? "إعادة الإرسال إلى أكد (Akked)"
+                                : "إرسال إلى أكد (تأكيد آلي)"}
+                            </span>
+                            <span className="text-[10px] font-bold text-slate-400 block">
+                              إرسال رسالة تأكيد الطلب عبر منصة أكد
+                            </span>
+                          </div>
+                          <div className="w-8 h-8 rounded-xl bg-emerald-50 dark:bg-emerald-500/10 text-emerald-700 dark:text-emerald-400 flex items-center justify-center flex-shrink-0 group-hover:scale-110 transition-transform">
+                            {isAkkedLoading ? (
                               <Loader2 size={15} className="animate-spin" />
                             ) : (
                               <CheckCircle2 size={15} />
@@ -11645,111 +12207,614 @@ const AuditLogModal: React.FC<{ order: Order; onClose: () => void }> = ({
   order,
   onClose,
 }) => {
-  const [filter, setFilter] = useState<'all' | 'status' | 'financial' | 'shipping'>('all');
+  const [filter, setFilter] = useState<'all' | 'creation' | 'confirmation' | 'shipping' | 'financial' | 'status'>('all');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [sortOrder, setSortOrder] = useState<'asc' | 'desc'>('asc');
+  const [copiedId, setCopiedId] = useState<string | null>(null);
+  const [copiedFullLog, setCopiedFullLog] = useState(false);
 
-  const filteredLogs = (order.auditLogs || []).filter(log => {
-    if (filter === 'all') return true;
-    if (filter === 'status') return log.action.includes('حالة') || log.action.includes('تغيير');
-    if (filter === 'financial') return log.action.includes('مالي') || log.action.includes('سعر') || log.action.includes('عربون') || log.action.includes('سحب') || log.action.includes('إيداع');
-    if (filter === 'shipping') return log.action.includes('بوليصة') || log.action.includes('شحن') || log.action.includes('بوسطة');
-    return true;
-  });
+  const effectiveWaybill = order.waybillNumber || order.bostaTrackingNumber || '';
+  const orderNumLabel = order.orderNumber || order.id.slice(0, 6);
+
+  const creatorName = useMemo(() => {
+    const existingCreateLog = (order.auditLogs || []).find((l) =>
+      String(l.action || '').includes('إنشاء الأوردر') || String(l.action || '').includes('إنشاء الطلب')
+    );
+    const raw =
+      order.createdBy ||
+      (order as any).createdByName ||
+      (order as any).salesEmployee ||
+      existingCreateLog?.userName ||
+      existingCreateLog?.userEmail ||
+      order.assignedToName ||
+      'إدارة المتجر';
+    return String(raw).trim() || 'إدارة المتجر';
+  }, [order]);
+
+  const creatorInitials = useMemo(() => {
+    const parts = creatorName.trim().split(/\s+/).filter(Boolean);
+    if (parts.length >= 2) return `${parts[0][0]}${parts[1][0]}`;
+    return creatorName.slice(0, 2);
+  }, [creatorName]);
+
+  type UnifiedAuditEntry = {
+    id: string;
+    action: string;
+    details: string;
+    timestamp: string;
+    actor: string;
+    category: 'creation' | 'confirmation' | 'shipping' | 'financial' | 'status' | 'other';
+    waybillRef?: string;
+    isCreation?: boolean;
+  };
+
+  const unifiedLogs = useMemo<UnifiedAuditEntry[]>(() => {
+    const list: UnifiedAuditEntry[] = [];
+    const rawLogs = Array.isArray(order.auditLogs) ? order.auditLogs : [];
+
+    const classifyEntry = (action: string, details: string): UnifiedAuditEntry['category'] => {
+      const txt = `${action} ${details}`.toLowerCase();
+      if (txt.includes('إنشاء الأوردر') || txt.includes('إنشاء الطلب') || txt.includes('تسجيل الطلب')) return 'creation';
+      if (txt.includes('بوليصة') || txt.includes('شحنة') || txt.includes('بوسطة') || txt.includes('تربو') || txt.includes('شحن')) return 'shipping';
+      if (txt.includes('confirm it') || txt.includes('akked') || txt.includes('أكد') || txt.includes('تأكيد')) return 'confirmation';
+      if (txt.includes('مالي') || txt.includes('سعر') || txt.includes('عربون') || txt.includes('خصم') || txt.includes('تحصيل') || txt.includes('سحب') || txt.includes('إيداع') || txt.includes('تأمين')) return 'financial';
+      if (txt.includes('حالة') || txt.includes('تغيير')) return 'status';
+      return 'other';
+    };
+
+    // 1. Always guarantee the foundational Order Creation entry with creator's exact name
+    const existingCreationLog = rawLogs.find((l) => {
+      const act = String(l.action || '');
+      return act.includes('إنشاء الأوردر') || act.includes('إنشاء الطلب');
+    });
+
+    if (!existingCreationLog) {
+      const itemsSummary =
+        Array.isArray(order.items) && order.items.length > 0
+          ? order.items.map((it) => `${it.name} × ${it.quantity || 1}`).join(' + ')
+          : order.productName || '';
+      const totalVal = Number(order.totalPrice || order.productPrice || 0);
+      list.push({
+        id: `origin_create_${order.id}`,
+        action: `إنشاء الأوردر #${orderNumLabel}`,
+        details: `تم إنشاء وتسجيل الطلب للعميل ${order.customerName || '—'} (${order.customerPhone || '—'})${itemsSummary ? ` • المنتجات: ${itemsSummary}` : ''} • الإجمالي: ${totalVal.toLocaleString()} ج.م • شركة الشحن: ${order.shippingCompany || 'بوسطة'}`,
+        timestamp: (order as any).createdAt || order.date || new Date().toISOString(),
+        actor: creatorName,
+        category: 'creation',
+        isCreation: true,
+      });
+    }
+
+    // 2. Existing auditLogs
+    rawLogs.forEach((log, idx) => {
+      const act = log.action || 'إجراء بالنظام';
+      const det = log.details || '';
+      const cat = classifyEntry(act, det);
+      const isCreate = cat === 'creation';
+      const wbMatch = det.match(/\b(\d{8,14})\b/);
+      list.push({
+        id: log.id || `audit_${idx}_${log.timestamp}`,
+        action: act,
+        details: det,
+        timestamp: log.timestamp || order.date || new Date().toISOString(),
+        actor: isCreate
+          ? (log.userName || log.userEmail || creatorName)
+          : (log.userName || log.userEmail || 'النظام التلقائي'),
+        category: cat,
+        waybillRef: wbMatch?.[1] || (cat === 'shipping' && effectiveWaybill ? effectiveWaybill : undefined),
+        isCreation: isCreate,
+      });
+    });
+
+    // 3. Explicit confirmationLogs if any
+    (order.confirmationLogs || []).forEach((clog, idx) => {
+      list.push({
+        id: `clog_${idx}_${clog.timestamp}`,
+        action: `محاولة تأكيد العميل (${clog.action})`,
+        details: clog.notes || 'تم تسجيل متابعة/تأكيد مع العميل',
+        timestamp: clog.timestamp,
+        actor: clog.userName || 'موظف التأكيد',
+        category: 'confirmation',
+      });
+    });
+
+    // 4. Confirm It / Akked milestones if not already represented
+    const hasConfirmItInRaw = rawLogs.some((l) => `${l.action} ${l.details}`.toLowerCase().includes('confirm it'));
+    const hasAkkedInRaw = rawLogs.some((l) => `${l.action} ${l.details}`.toLowerCase().includes('akked') || `${l.action}`.includes('أكد'));
+
+    if (order.confirmItSync?.sentAt && !hasConfirmItInRaw) {
+      list.push({
+        id: `ci_sent_${order.id}`,
+        action: 'إرسال الطلب للتأكيد عبر Confirm It',
+        details: order.confirmItSync.confirmItOrderId
+          ? `تم إرسال الطلب للعميل عبر Confirm It (مرجع #${order.confirmItSync.confirmItOrderId})`
+          : 'تم إرسال الطلب لتأكيد العميل عبر Confirm It',
+        timestamp: order.confirmItSync.sentAt,
+        actor: 'Confirm It Bot',
+        category: 'confirmation',
+      });
+    }
+    if (order.akkedSync?.sentAt && !hasAkkedInRaw) {
+      list.push({
+        id: `ak_sent_${order.id}`,
+        action: 'إرسال الطلب للتأكيد عبر أكد (Akked)',
+        details: 'تم إرسال رسالة التأكيد التفاعلية للعميل عبر تطبيق أكد',
+        timestamp: order.akkedSync.sentAt,
+        actor: 'Akked API',
+        category: 'confirmation',
+      });
+    }
+
+    // 5. Carrier shipmentTimeline checkpoints (avoiding duplicates with auditLogs)
+    (order.shipmentTimeline || []).forEach((ev, idx) => {
+      list.push({
+        id: `ship_${idx}_${ev.eventAt || ev.receivedAt}`,
+        action: `تحديث شركة الشحن (${ev.carrier || order.shippingCompany || 'بوسطة'}): ${ev.externalStatus}`,
+        details: ev.reason || (ev.trackingNumber ? `تحديث حالة البوليصة #${ev.trackingNumber}` : 'تحديث تلقائي لحالة الشحنة'),
+        timestamp: ev.eventAt || ev.receivedAt || order.updatedAt || order.date,
+        actor: `${ev.carrier || order.shippingCompany || 'شركة الشحن'} (${ev.source === 'webhook' ? 'Webhook' : 'مزامنة'})`,
+        category: 'shipping',
+        waybillRef: ev.trackingNumber || effectiveWaybill || undefined,
+      });
+    });
+
+    // Sort chronologically — always keep Order Creation first in ascending order
+    return list.sort((a, b) => {
+      if (a.isCreation && !b.isCreation) return -1;
+      if (!a.isCreation && b.isCreation) return 1;
+      const ta = new Date(a.timestamp).getTime() || 0;
+      const tb = new Date(b.timestamp).getTime() || 0;
+      return ta - tb;
+    });
+  }, [order, creatorName, effectiveWaybill, orderNumLabel]);
+
+  const categoryCounts = useMemo(() => {
+    const counts = { all: unifiedLogs.length, creation: 0, confirmation: 0, shipping: 0, financial: 0, status: 0 };
+    unifiedLogs.forEach((l) => {
+      if (l.category in counts) {
+        (counts as any)[l.category] += 1;
+      }
+    });
+    return counts;
+  }, [unifiedLogs]);
+
+  const displayedLogs = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    const filtered = unifiedLogs.filter((log) => {
+      if (filter !== 'all' && log.category !== filter) return false;
+      if (!q) return true;
+      return (
+        log.action.toLowerCase().includes(q) ||
+        log.details.toLowerCase().includes(q) ||
+        log.actor.toLowerCase().includes(q) ||
+        (log.waybillRef || '').toLowerCase().includes(q)
+      );
+    });
+    return sortOrder === 'asc' ? filtered : [...filtered].reverse();
+  }, [unifiedLogs, filter, searchQuery, sortOrder]);
+
+  // 4-Stage Visual Order Journey status
+  const isConfirmedStageDone = Boolean(
+    order.confirmedAt ||
+    order.confirmItSync?.remoteStatus === 'confirmed' ||
+    order.akkedSync?.remoteStatus === 'confirmed' ||
+    unifiedLogs.some((l) => l.category === 'confirmation' && (l.action.includes('تأكيد') || l.details.includes('تأكيد'))) ||
+    ['تم_التاكيد', 'قيد_التنفيذ', 'جاري_الشحن', 'تم_الارسال', 'قيد_التوصيل', 'تم_التوصيل', 'تم_التحصيل'].includes(order.status)
+  );
+  const isShippedStageDone = Boolean(
+    effectiveWaybill ||
+    ['جاري_الشحن', 'تم_الارسال', 'قيد_التوصيل', 'تم_التوصيل', 'تم_التحصيل'].includes(order.status)
+  );
+  const isDeliveredStageDone = ['تم_التوصيل', 'تم_التحصيل'].includes(order.status);
+
+  const formatAuditTimestamp = (ts: string) => {
+    const d = new Date(ts);
+    if (isNaN(d.getTime())) return '—';
+    return new Intl.DateTimeFormat('ar-EG', {
+      dateStyle: 'medium',
+      timeStyle: 'short',
+    }).format(d);
+  };
+
+  const handleCopyValue = (text: string, id: string) => {
+    if (!text) return;
+    navigator.clipboard?.writeText(text).catch(() => {});
+    setCopiedId(id);
+    setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 1800);
+  };
+
+  const handleCopyFullAudit = () => {
+    const lines = [
+      `سجل التدقيق الكامل — طلب #${orderNumLabel}`,
+      `العميل: ${order.customerName} (${order.customerPhone})`,
+      `أنشأ الأوردر: ${creatorName}`,
+      ...(effectiveWaybill ? [`رقم البوليصة: ${effectiveWaybill}`] : []),
+      `الحالة الحالية: ${order.status.replace(/_/g, ' ')}`,
+      `----------------------------------------`,
+      ...unifiedLogs.map((l, i) => `${i + 1}. [${formatAuditTimestamp(l.timestamp)}] ${l.action}\n   ${l.details}\n   بواسطة: ${l.actor}`),
+    ];
+    navigator.clipboard?.writeText(lines.join('\n')).catch(() => {});
+    setCopiedFullLog(true);
+    setTimeout(() => setCopiedFullLog(false), 2000);
+  };
+
+  const handlePrintAudit = () => {
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+    const doc = iframe.contentWindow?.document;
+    if (!doc) {
+      document.body.removeChild(iframe);
+      return;
+    }
+    const rowsHtml = unifiedLogs
+      .map(
+        (l, idx) => `
+          <tr>
+            <td style="padding:8px;border:1px solid #e2e8f0;text-align:center;font-weight:700;">${idx + 1}</td>
+            <td style="padding:8px;border:1px solid #e2e8f0;font-weight:700;">${l.action}</td>
+            <td style="padding:8px;border:1px solid #e2e8f0;">${l.details}</td>
+            <td style="padding:8px;border:1px solid #e2e8f0;font-weight:700;">${l.actor}</td>
+            <td style="padding:8px;border:1px solid #e2e8f0;direction:ltr;text-align:right;">${formatAuditTimestamp(l.timestamp)}</td>
+          </tr>`
+      )
+      .join('');
+    doc.open();
+    doc.write(`
+      <html dir="rtl" lang="ar">
+        <head>
+          <meta charset="utf-8" />
+          <title>سجل التدقيق - طلب #${orderNumLabel}</title>
+          <style>
+            body { font-family: Tahoma, Arial, sans-serif; padding: 24px; color: #0f172a; }
+            h1 { margin: 0 0 6px; font-size: 20px; }
+            .meta { color: #475569; font-size: 13px; margin-bottom: 18px; }
+            table { width: 100%; border-collapse: collapse; font-size: 12px; }
+            th { background: #f1f5f9; padding: 9px 8px; border: 1px solid #cbd5e1; text-align: right; }
+          </style>
+        </head>
+        <body>
+          <h1>سجل التدقيق وتاريخ الحالات — طلب #${orderNumLabel}</h1>
+          <div class="meta">
+            <strong>منشئ الأوردر:</strong> ${creatorName} &nbsp;|&nbsp;
+            <strong>العميل:</strong> ${order.customerName} (${order.customerPhone})
+            ${effectiveWaybill ? `&nbsp;|&nbsp; <strong>البوليصة:</strong> ${effectiveWaybill}` : ''}
+          </div>
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>الإجراء</th>
+                <th>التفاصيل</th>
+                <th>المستخدم / المصدر</th>
+                <th>التاريخ والوقت</th>
+              </tr>
+            </thead>
+            <tbody>${rowsHtml}</tbody>
+          </table>
+        </body>
+      </html>
+    `);
+    doc.close();
+    setTimeout(() => {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+      setTimeout(() => {
+        if (iframe.parentNode) iframe.parentNode.removeChild(iframe);
+      }, 1500);
+    }, 200);
+  };
+
+  const filterOptions: Array<{
+    key: 'all' | 'creation' | 'confirmation' | 'shipping' | 'financial' | 'status';
+    label: string;
+    count: number;
+    activeCls: string;
+  }> = [
+    { key: 'all', label: 'الكل', count: categoryCounts.all, activeCls: 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-sm' },
+    { key: 'creation', label: 'الإنشاء', count: categoryCounts.creation, activeCls: 'bg-indigo-600 text-white shadow-sm' },
+    { key: 'confirmation', label: 'تأكيد العميل', count: categoryCounts.confirmation, activeCls: 'bg-teal-600 text-white shadow-sm' },
+    { key: 'shipping', label: 'بوليصة وشحن', count: categoryCounts.shipping, activeCls: 'bg-purple-600 text-white shadow-sm' },
+    { key: 'financial', label: 'تعديلات مالية', count: categoryCounts.financial, activeCls: 'bg-emerald-600 text-white shadow-sm' },
+    { key: 'status', label: 'تغييرات الحالة', count: categoryCounts.status, activeCls: 'bg-amber-600 text-white shadow-sm' },
+  ];
 
   return (
-    <div className="fixed inset-0 z-[120] flex items-center justify-center p-4 sm:p-6 bg-slate-950/70 backdrop-blur-md animate-in fade-in duration-200">
+    <div
+      className="fixed inset-0 z-[120] flex items-center justify-center p-3 sm:p-5 bg-slate-950/75 backdrop-blur-md animate-in fade-in duration-200"
+      onClick={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
       <motion.div
-        initial={{ scale: 0.95, opacity: 0 }}
-        animate={{ scale: 1, opacity: 1 }}
-        className="bg-white dark:bg-[#0b0f19] w-full max-w-3xl rounded-[2.5rem] overflow-hidden shadow-2xl border border-slate-200/80 dark:border-white/10 flex flex-col max-h-[88vh]"
+        initial={{ scale: 0.96, opacity: 0, y: 12 }}
+        animate={{ scale: 1, opacity: 1, y: 0 }}
+        transition={{ duration: 0.2 }}
+        dir="rtl"
+        className="bg-white dark:bg-[#0b101d] w-full max-w-4xl rounded-[2rem] overflow-hidden shadow-2xl border border-slate-200/90 dark:border-white/10 flex flex-col max-h-[90vh]"
       >
-        {/* Header */}
-        <div className="p-6 bg-slate-50/80 dark:bg-[#0f1523]/80 backdrop-blur-xl border-b border-slate-200/80 dark:border-white/10 flex flex-col gap-4">
-          <div className="flex justify-between items-center">
-            <button
-              onClick={onClose}
-              className="p-2.5 hover:bg-rose-50 dark:hover:bg-rose-950/30 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 rounded-2xl transition-colors border border-slate-200/60 dark:border-white/5"
-            >
-              <X size={20} />
-            </button>
-            <div className="text-right">
-              <h3 className="text-xl font-black text-slate-900 dark:text-white flex items-center justify-end gap-2.5">
-                <span>سجل التدقيق وتاريخ الحالات (Audit Trail)</span>
-                <History className="text-indigo-500" size={22} />
-              </h3>
-              <p className="text-xs font-bold text-slate-500 dark:text-slate-400 mt-0.5">
-                تتبع شامل لكافة الحركات، التعديلات المالية، وتغييرات الحالة التي تمت على طلب #{order.orderNumber || order.id.slice(0,6)}
-              </p>
+        {/* Top Executive Header */}
+        <div className="relative p-5 sm:p-6 bg-gradient-to-l from-indigo-600/[0.07] via-slate-50 to-emerald-500/[0.06] dark:from-indigo-500/15 dark:via-[#0f1629] dark:to-emerald-500/10 border-b border-slate-200/80 dark:border-white/10 space-y-4">
+          <div className="flex items-start justify-between gap-3">
+            <div className="flex items-start gap-3.5 min-w-0">
+              <div className="w-12 h-12 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-lg shadow-indigo-500/25 shrink-0">
+                <History size={22} />
+              </div>
+              <div className="min-w-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  <h3 className="text-lg sm:text-xl font-black text-slate-900 dark:text-white tracking-tight">
+                    سجل التدقيق الكامل
+                  </h3>
+                  <span className="px-2.5 py-0.5 rounded-lg bg-slate-900 dark:bg-white text-white dark:text-slate-900 text-xs font-black font-mono">
+                    #{orderNumLabel}
+                  </span>
+                  <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-500/15 text-indigo-700 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-500/30 text-[11px] font-black">
+                    {order.status.replace(/_/g, ' ')}
+                  </span>
+                </div>
+                <p className="text-xs font-bold text-slate-500 dark:text-slate-400 mt-1 truncate">
+                  العميل: <span className="text-slate-800 dark:text-slate-200">{order.customerName}</span> • {order.customerPhone}
+                </p>
+              </div>
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleCopyFullAudit}
+                title="نسخ السجل الكامل"
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black bg-white dark:bg-slate-800/90 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 hover:border-indigo-400 dark:hover:border-indigo-500/50 transition-all shadow-2xs"
+              >
+                {copiedFullLog ? <Check size={14} className="text-emerald-500" /> : <Copy size={14} />}
+                <span className="hidden sm:inline">{copiedFullLog ? 'تم النسخ' : 'نسخ السجل'}</span>
+              </button>
+              <button
+                type="button"
+                onClick={handlePrintAudit}
+                title="طباعة سجل التدقيق"
+                className="flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black bg-white dark:bg-slate-800/90 text-slate-700 dark:text-slate-200 border border-slate-200/80 dark:border-white/10 hover:border-indigo-400 dark:hover:border-indigo-500/50 transition-all shadow-2xs"
+              >
+                <Printer size={14} />
+                <span className="hidden sm:inline">طباعة</span>
+              </button>
+              <button
+                type="button"
+                onClick={onClose}
+                className="p-2 hover:bg-rose-50 dark:hover:bg-rose-950/40 text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-400 rounded-xl transition-colors border border-slate-200/80 dark:border-white/10 bg-white dark:bg-slate-800/90"
+              >
+                <X size={18} />
+              </button>
             </div>
           </div>
 
-          {/* Filter Bar */}
-          <div className="flex justify-end gap-2 pt-2 overflow-x-auto no-scrollbar">
-            <button
-              onClick={() => setFilter('shipping')}
-              className={`px-4 py-1.5 rounded-xl font-black text-xs transition-all ${filter === 'shipping' ? 'bg-purple-600 text-white shadow-sm' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 border border-slate-200/60 dark:border-white/5'}`}
-            >
-              📦 بوليصة وشحن
-            </button>
-            <button
-              onClick={() => setFilter('financial')}
-              className={`px-4 py-1.5 rounded-xl font-black text-xs transition-all ${filter === 'financial' ? 'bg-emerald-600 text-white shadow-sm' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 border border-slate-200/60 dark:border-white/5'}`}
-            >
-              💰 تعديلات مالية
-            </button>
-            <button
-              onClick={() => setFilter('status')}
-              className={`px-4 py-1.5 rounded-xl font-black text-xs transition-all ${filter === 'status' ? 'bg-indigo-600 text-white shadow-sm' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 border border-slate-200/60 dark:border-white/5'}`}
-            >
-              🔄 تغييرات الحالة
-            </button>
-            <button
-              onClick={() => setFilter('all')}
-              className={`px-4 py-1.5 rounded-xl font-black text-xs transition-all ${filter === 'all' ? 'bg-slate-900 dark:bg-white text-white dark:text-slate-900 shadow-sm' : 'bg-white dark:bg-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-100 border border-slate-200/60 dark:border-white/5'}`}
-            >
-              الكل ({order.auditLogs?.length || 0})
-            </button>
+          {/* Creator Hero Strip + Waybill Quick Pill */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 p-3 rounded-2xl bg-white/90 dark:bg-[#11192e]/90 border border-slate-200/80 dark:border-white/10 shadow-2xs">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-gradient-to-br from-emerald-500 to-teal-600 text-white font-black text-xs flex items-center justify-center shadow-sm shrink-0">
+                {creatorInitials}
+              </div>
+              <div className="min-w-0">
+                <span className="text-[10px] font-black text-emerald-600 dark:text-emerald-400 block leading-none mb-0.5">
+                  منشئ الأوردر (أول خطوة)
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="text-sm font-black text-slate-900 dark:text-white truncate">
+                    {creatorName}
+                  </span>
+                  <span className="text-[11px] font-bold text-slate-400 font-mono">
+                    • {formatAuditTimestamp((order as any).createdAt || order.date)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {effectiveWaybill && (
+              <button
+                type="button"
+                onClick={() => handleCopyValue(effectiveWaybill, 'header_wb')}
+                className="flex items-center gap-2 px-3 py-1.5 rounded-xl bg-purple-50 dark:bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-200/80 dark:border-purple-500/30 text-xs font-black hover:bg-purple-100 dark:hover:bg-purple-500/25 transition-colors"
+              >
+                <Truck size={14} />
+                <span className="font-mono">{effectiveWaybill}</span>
+                {copiedId === 'header_wb' ? <Check size={13} className="text-emerald-500" /> : <Copy size={13} className="opacity-70" />}
+              </button>
+            )}
+          </div>
+
+          {/* 4-Stage Visual Order Journey Bar */}
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+            {[
+              { title: '1. إنشاء الأوردر', sub: creatorName, done: true, icon: Sparkles },
+              { title: '2. تأكيد العميل', sub: isConfirmedStageDone ? 'تم التأكيد' : 'بانتظار التأكيد', done: isConfirmedStageDone, icon: CheckCircle2 },
+              { title: '3. الشحن والبوليصة', sub: effectiveWaybill ? `#${effectiveWaybill}` : 'لم يُشحن بعد', done: isShippedStageDone, icon: Truck },
+              { title: '4. التسليم والتحصيل', sub: isDeliveredStageDone ? 'مكتمل ومسلّم' : order.status.replace(/_/g, ' '), done: isDeliveredStageDone, icon: PackageCheck },
+            ].map((stage, i) => {
+              const IconComp = stage.icon;
+              return (
+                <div
+                  key={i}
+                  className={`px-3 py-2 rounded-xl border transition-all flex items-center gap-2.5 ${
+                    stage.done
+                      ? 'bg-emerald-50/70 dark:bg-emerald-500/10 border-emerald-200/80 dark:border-emerald-500/25'
+                      : 'bg-white/60 dark:bg-slate-900/50 border-slate-200/70 dark:border-white/5 opacity-75'
+                  }`}
+                >
+                  <div
+                    className={`w-7 h-7 rounded-lg flex items-center justify-center shrink-0 ${
+                      stage.done
+                        ? 'bg-emerald-600 text-white'
+                        : 'bg-slate-200 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                    }`}
+                  >
+                    <IconComp size={14} />
+                  </div>
+                  <div className="min-w-0">
+                    <span className="text-[11px] font-black text-slate-800 dark:text-slate-100 block truncate">
+                      {stage.title}
+                    </span>
+                    <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 block truncate">
+                      {stage.sub}
+                    </span>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Search + Sort + Filter Chips */}
+          <div className="flex flex-col gap-2.5 pt-1">
+            <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+              <div className="relative flex-1">
+                <Search size={15} className="absolute right-3.5 top-1/2 -translate-y-1/2 text-slate-400 pointer-events-none" />
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="ابحث باسم الموظف، رقم البوليصة، أو تفاصيل الحركة..."
+                  className="w-full pr-10 pl-3 py-2 rounded-xl bg-white dark:bg-[#0b101d] border border-slate-200/90 dark:border-white/10 text-xs font-bold text-slate-800 dark:text-slate-100 placeholder:text-slate-400 outline-none focus:border-indigo-500 focus:ring-2 focus:ring-indigo-500/15 transition-all"
+                />
+              </div>
+              <button
+                type="button"
+                onClick={() => setSortOrder((prev) => (prev === 'asc' ? 'desc' : 'asc'))}
+                className="flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-white dark:bg-[#0b101d] border border-slate-200/90 dark:border-white/10 text-xs font-black text-slate-700 dark:text-slate-200 hover:border-indigo-400 transition-all shrink-0"
+              >
+                <ArrowRightLeft size={14} className="text-indigo-500" />
+                <span>{sortOrder === 'asc' ? 'الترتيب: من أول الإنشاء' : 'الترتيب: الأحدث أولاً'}</span>
+              </button>
+            </div>
+
+            <div className="flex items-center gap-1.5 overflow-x-auto no-scrollbar pb-0.5">
+              {filterOptions.map((opt) => (
+                <button
+                  key={opt.key}
+                  type="button"
+                  onClick={() => setFilter(opt.key)}
+                  className={`px-3 py-1.5 rounded-xl font-black text-[11px] transition-all whitespace-nowrap flex items-center gap-1.5 ${
+                    filter === opt.key
+                      ? opt.activeCls
+                      : 'bg-white dark:bg-slate-800/90 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 border border-slate-200/70 dark:border-white/5'
+                  }`}
+                >
+                  <span>{opt.label}</span>
+                  <span className={`px-1.5 py-0.2 rounded-md text-[10px] font-mono ${filter === opt.key ? 'bg-white/20' : 'bg-slate-100 dark:bg-slate-700 text-slate-500 dark:text-slate-300'}`}>
+                    {opt.count}
+                  </span>
+                </button>
+              ))}
+            </div>
           </div>
         </div>
 
-        {/* Timeline Content */}
-        <div className="p-6 overflow-y-auto flex-1 custom-scrollbar space-y-4">
-          {filteredLogs.length > 0 ? (
-            <div className="space-y-4 relative before:absolute before:right-5 before:top-4 before:bottom-4 before:w-0.5 before:bg-slate-200 dark:before:bg-slate-800">
-              {filteredLogs.slice().reverse().map((log, idx) => {
-                const isStatus = log.action.includes('حالة') || log.action.includes('تغيير');
-                const isFin = log.action.includes('مالي') || log.action.includes('سعر') || log.action.includes('عربون');
-                const isShip = log.action.includes('بوليصة') || log.action.includes('شحن');
+        {/* Timeline Feed */}
+        <div className="p-5 sm:p-6 overflow-y-auto flex-1 custom-scrollbar bg-slate-50/40 dark:bg-[#080c17]">
+          {displayedLogs.length > 0 ? (
+            <div className="space-y-4 relative before:absolute before:right-[1.15rem] before:top-5 before:bottom-5 before:w-0.5 before:bg-gradient-to-b before:from-emerald-400/70 before:via-indigo-300/60 before:to-slate-200 dark:before:from-emerald-500/50 dark:before:via-indigo-500/40 dark:before:to-slate-800">
+              {displayedLogs.map((log, idx) => {
+                const stepNumber = sortOrder === 'asc' ? idx + 1 : displayedLogs.length - idx;
+                const isCreation = log.category === 'creation' || log.isCreation;
+                const isConfirm = log.category === 'confirmation';
+                const isShip = log.category === 'shipping';
+                const isFin = log.category === 'financial';
+                const isStatus = log.category === 'status';
+
+                const dotCls = isCreation
+                  ? 'bg-emerald-600 text-white ring-4 ring-emerald-500/15'
+                  : isConfirm
+                    ? 'bg-teal-600 text-white ring-4 ring-teal-500/15'
+                    : isShip
+                      ? 'bg-purple-600 text-white ring-4 ring-purple-500/15'
+                      : isFin
+                        ? 'bg-amber-600 text-white ring-4 ring-amber-500/15'
+                        : isStatus
+                          ? 'bg-indigo-600 text-white ring-4 ring-indigo-500/15'
+                          : 'bg-slate-600 text-white';
+
+                const badgeCls = isCreation
+                  ? 'bg-emerald-100/90 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-300 border border-emerald-200/80 dark:border-emerald-500/30'
+                  : isConfirm
+                    ? 'bg-teal-50 text-teal-700 dark:bg-teal-500/15 dark:text-teal-300 border border-teal-200/70 dark:border-teal-500/25'
+                    : isShip
+                      ? 'bg-purple-50 text-purple-700 dark:bg-purple-500/15 dark:text-purple-300 border border-purple-200/70 dark:border-purple-500/25'
+                      : isFin
+                        ? 'bg-amber-50 text-amber-800 dark:bg-amber-500/15 dark:text-amber-300 border border-amber-200/70 dark:border-amber-500/25'
+                        : isStatus
+                          ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300 border border-indigo-200/70 dark:border-indigo-500/25'
+                          : 'bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300';
+
+                const StepIcon = isCreation
+                  ? Sparkles
+                  : isConfirm
+                    ? CheckCircle2
+                    : isShip
+                      ? Truck
+                      : isFin
+                        ? Coins
+                        : RefreshCcw;
 
                 return (
-                  <div key={idx} className="relative pr-12 group">
-                    <div className={`absolute right-2.5 top-4 w-6 h-6 rounded-full border-4 border-white dark:border-[#0b0f19] flex items-center justify-center text-[9px] z-10 shadow-xs ${
-                      isStatus ? 'bg-indigo-600 text-white' : isFin ? 'bg-emerald-600 text-white' : isShip ? 'bg-purple-600 text-white' : 'bg-slate-500 text-white'
-                    }`}>
-                      {isStatus ? '🔄' : isFin ? '💰' : isShip ? '📦' : '•'}
+                  <div key={log.id} className="relative pr-12 group">
+                    <div
+                      className={`absolute right-0 top-4 w-9 h-9 rounded-2xl border-2 border-white dark:border-[#080c17] flex items-center justify-center z-10 shadow-sm ${dotCls}`}
+                    >
+                      <StepIcon size={15} />
                     </div>
 
-                    <div className="p-5 bg-slate-50/80 dark:bg-[#0f1523] rounded-2xl border border-slate-200/70 dark:border-white/5 hover:border-indigo-300 dark:hover:border-indigo-500/30 transition-all text-right shadow-2xs">
-                      <div className="flex justify-between items-start mb-2.5 flex-row-reverse">
-                        <span className={`px-3 py-1 rounded-xl text-xs font-black ${
-                          isStatus ? 'bg-indigo-50 text-indigo-600 dark:bg-indigo-500/15 dark:text-indigo-400' :
-                          isFin ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-500/15 dark:text-emerald-400' :
-                          isShip ? 'bg-purple-50 text-purple-600 dark:bg-purple-500/15 dark:text-purple-400' :
-                          'bg-slate-200/60 text-slate-700 dark:bg-slate-800 dark:text-slate-300'
-                        }`}>
-                          {log.action}
-                        </span>
-                        <span className="text-[11px] font-bold text-slate-400 font-mono">
-                          {new Intl.DateTimeFormat('ar-EG', { dateStyle: 'medium', timeStyle: 'short' }).format(new Date(log.timestamp))}
+                    <div
+                      className={`p-4 sm:p-5 rounded-2xl border transition-all shadow-2xs ${
+                        isCreation
+                          ? 'bg-gradient-to-l from-emerald-50/80 via-white to-white dark:from-emerald-950/30 dark:via-[#0f1629] dark:to-[#0f1629] border-emerald-200/90 dark:border-emerald-500/30'
+                          : 'bg-white dark:bg-[#0f1629] border-slate-200/80 dark:border-white/10 hover:border-indigo-300 dark:hover:border-indigo-500/40'
+                      }`}
+                    >
+                      <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[10px] font-black font-mono px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">
+                            #{stepNumber}
+                          </span>
+                          <span className={`px-3 py-1 rounded-xl text-xs font-black ${badgeCls}`}>
+                            {log.action}
+                          </span>
+                          {log.waybillRef && (
+                            <button
+                              type="button"
+                              onClick={() => handleCopyValue(log.waybillRef!, log.id)}
+                              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-purple-50 dark:bg-purple-500/15 text-purple-700 dark:text-purple-300 border border-purple-200/70 dark:border-purple-500/25 text-[11px] font-black font-mono hover:bg-purple-100 transition-colors"
+                            >
+                              <span>{log.waybillRef}</span>
+                              {copiedId === log.id ? <Check size={11} className="text-emerald-500" /> : <Copy size={11} />}
+                            </button>
+                          )}
+                        </div>
+                        <span className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-400 font-mono">
+                          <Clock size={12} className="opacity-70" />
+                          {formatAuditTimestamp(log.timestamp)}
                         </span>
                       </div>
 
-                      <p className="text-sm font-bold text-slate-800 dark:text-slate-200 leading-relaxed mb-3">
+                      <p className="text-xs sm:text-sm font-bold text-slate-700 dark:text-slate-200 leading-relaxed mb-3">
                         {log.details}
                       </p>
 
-                      <div className="flex items-center justify-end gap-1.5 text-[11px] font-bold text-slate-400 pt-2.5 border-t border-slate-200/50 dark:border-white/5">
-                        <span>المستخدم الذي قام بالإجراء: <strong className="text-slate-700 dark:text-slate-300 font-mono">{log.userEmail || 'نظام تلقائي'}</strong></span>
-                        <UserIcon size={12} className="opacity-60" />
+                      <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-slate-100 dark:border-white/5">
+                        <div className="inline-flex items-center gap-2 text-[11px] font-bold text-slate-500 dark:text-slate-400">
+                          <div className={`w-6 h-6 rounded-lg flex items-center justify-center text-[10px] font-black ${
+                            isCreation
+                              ? 'bg-emerald-600 text-white'
+                              : 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300'
+                          }`}>
+                            <UserIcon size={12} />
+                          </div>
+                          <span>{isCreation ? 'أنشأ الأوردر:' : 'بواسطة:'}</span>
+                          <strong className={`font-black ${isCreation ? 'text-emerald-700 dark:text-emerald-300 text-xs' : 'text-slate-800 dark:text-slate-200'}`}>
+                            {log.actor}
+                          </strong>
+                        </div>
                       </div>
                     </div>
                   </div>
@@ -11757,18 +12822,26 @@ const AuditLogModal: React.FC<{ order: Order; onClose: () => void }> = ({
               })}
             </div>
           ) : (
-            <div className="text-center py-16 text-slate-400 bg-slate-50/50 dark:bg-[#0f1523]/50 rounded-3xl border border-dashed border-slate-200 dark:border-white/5 space-y-2">
+            <div className="text-center py-16 text-slate-400 bg-white dark:bg-[#0f1629] rounded-3xl border border-dashed border-slate-200 dark:border-white/10 space-y-2">
               <History size={36} className="mx-auto text-slate-300 dark:text-slate-600 mb-2" />
-              <p className="text-base font-black text-slate-600 dark:text-slate-300">لا توجد سجلات مطابقة للفلتر المحدد</p>
-              <p className="text-xs font-bold text-slate-400">حاول اختيار فلتر آخر أو عرض الكل</p>
+              <p className="text-base font-black text-slate-600 dark:text-slate-300">لا توجد حركات مطابقة للبحث أو الفلتر</p>
+              <p className="text-xs font-bold text-slate-400">جرّب مسح نص البحث أو اختيار تبويب «الكل»</p>
             </div>
           )}
         </div>
 
         {/* Footer */}
-        <div className="p-5 bg-slate-50/80 dark:bg-[#0f1523]/80 backdrop-blur-xl border-t border-slate-200/80 dark:border-white/10 flex justify-between items-center flex-row-reverse">
-          <span className="text-xs font-black text-slate-400">إجمالي الحركات: {order.auditLogs?.length || 0} حركة</span>
+        <div className="px-6 py-4 bg-white dark:bg-[#0f1629] border-t border-slate-200/80 dark:border-white/10 flex flex-wrap justify-between items-center gap-3">
+          <div className="flex items-center gap-3 text-xs font-black text-slate-500 dark:text-slate-400">
+            <span>إجمالي الحركات: <strong className="text-slate-900 dark:text-white font-mono">{unifiedLogs.length}</strong> حركة</span>
+            {displayedLogs.length !== unifiedLogs.length && (
+              <span className="text-indigo-600 dark:text-indigo-400">
+                (معروض {displayedLogs.length})
+              </span>
+            )}
+          </div>
           <button
+            type="button"
             onClick={onClose}
             className="px-6 py-2.5 bg-slate-900 hover:bg-slate-800 dark:bg-white dark:hover:bg-slate-100 text-white dark:text-slate-900 rounded-xl font-black text-xs transition-all shadow-sm active:scale-95"
           >

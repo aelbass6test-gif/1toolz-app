@@ -116,6 +116,14 @@ export const hasRecordedConfirmationTrail = (order: Order | null | undefined): b
         sync.sentAt ||
         sync.remoteUpdatedAt)
   );
+  const akkedSync = (order as any).akkedSync;
+  const hasAkkedTrail = Boolean(
+    akkedSync &&
+      (akkedSync.status ||
+        akkedSync.remoteStatus ||
+        akkedSync.sentAt ||
+        akkedSync.remoteUpdatedAt)
+  );
   const hasViaTrail = Boolean(
     String(orderAny.confirmedVia || '').trim() ||
       String(orderAny.cancelledVia || '').trim()
@@ -125,7 +133,7 @@ export const hasRecordedConfirmationTrail = (order: Order | null | undefined): b
     : Array.isArray(orderAny.whatsapp_logs)
     ? orderAny.whatsapp_logs
     : [];
-  return hasSyncTrail || hasViaTrail || whatsappLogs.length > 0;
+  return hasSyncTrail || hasAkkedTrail || hasViaTrail || whatsappLogs.length > 0;
 };
 
 export const shouldShowConfirmationBadge = (order: Order | null | undefined): boolean => {
@@ -148,10 +156,28 @@ export const canSendOrderConfirmation = (order: Order | null | undefined): boole
 
   const status = String(order.status || '').trim();
   if (DISPATCHED_OR_FINAL_STATUSES.has(status)) return false;
-  if (status === 'مؤكد' || status === 'قيد_التنفيذ') return false;
+  if (status === 'مؤكد') return false;
 
   const remoteStatus = normalizeConfirmItStatus(order.confirmItSync?.remoteStatus);
-  if (remoteStatus === 'confirmed' || remoteStatus === 'cancelled') return false;
+  const akkedRemoteStatus = normalizeConfirmItStatus((order as any).akkedSync?.remoteStatus);
+  if (
+    remoteStatus === 'confirmed' ||
+    remoteStatus === 'cancelled' ||
+    akkedRemoteStatus === 'confirmed' ||
+    akkedRemoteStatus === 'cancelled'
+  ) return false;
+
+  if (status === 'قيد_التنفيذ') {
+    const confirmedVia = String((order as any).confirmedVia || (order as any).confirmed_via || '').trim();
+    const confirmedAt = String((order as any).confirmedAt || (order as any).confirmed_at || '').trim();
+    const logs = Array.isArray((order as any).confirmationLogs)
+      ? (order as any).confirmationLogs
+      : Array.isArray((order as any).confirmation_logs)
+      ? (order as any).confirmation_logs
+      : [];
+    const hasConfirmedLog = logs.some((log: any) => String(log?.action || '').toLowerCase() === 'confirmed');
+    if (confirmedVia || confirmedAt || hasConfirmedLog) return false;
+  }
 
   return true;
 };
@@ -215,13 +241,16 @@ export const getOrderCarrierActions = (order: Order | null | undefined): OrderCa
   const isSheetImported = isSheetImportedOrder(order);
   const isTerminal = isOrderTerminalStatus(order);
   const status = String(order?.status || '').trim();
+  const isRemoteCancelled =
+    normalizeConfirmItStatus(order?.confirmItSync?.remoteStatus) === 'cancelled' ||
+    normalizeConfirmItStatus((order as any)?.akkedSync?.remoteStatus) === 'cancelled';
 
   return {
     hasShipment,
     isSheetLocked,
     isSheetImported,
     isTerminal,
-    canDispatchToCarrier: !hasShipment && !isSheetLocked && !isTerminal,
+    canDispatchToCarrier: !hasShipment && !isSheetLocked && !isTerminal && !isRemoteCancelled,
     canSyncWithCarrier: hasShipment && !isSheetLocked && !isTerminal,
     canCancelCarrierShipment: hasShipment && !isSheetLocked && !isTerminal,
     canPrintShippingWaybill: !isSheetLocked && !isTerminal,

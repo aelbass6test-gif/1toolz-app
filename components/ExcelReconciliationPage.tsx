@@ -16,6 +16,8 @@ import {
 } from '../types';
 import CodHunterWorkspace from './CodHunterWorkspace';
 import {
+  isCustomerReturnPickupShipmentType,
+  isExchangeShipmentType,
   normalizeTrackingCode,
   resolveSheetFlexShipOrderFields,
   SheetAuditRow
@@ -684,6 +686,25 @@ export default function ExcelReconciliationPage({
         ? payload.flexShipFeePaidByCustomer
         : resolvedFlex.flexShipFeePaidByCustomer);
 
+    const isSheetExchangeOrder =
+      payload.shipmentType === 'exchange' ||
+      payload.orderType === 'exchange' ||
+      isExchangeShipmentType(
+        payload.sheetRow.sheetType,
+        payload.sheetRow.oldType,
+        payload.sheetRow.isExchangeShipment ? 'EXCHANGE' : '',
+        payload.bostaDeliveryType
+      );
+    const isSheetCrpOrder =
+      !isSheetExchangeOrder &&
+      (payload.shipmentType === 'return' ||
+        payload.shipmentType === 'maintenance_pickup' ||
+        payload.sheetRow.isCustomerReturnPickup ||
+        isCustomerReturnPickupShipmentType(
+          payload.sheetRow.sheetType,
+          payload.sheetRow.oldType,
+          payload.bostaDeliveryType
+        ));
     const resolvedCarrier = payload.shippingCompany || payload.sheetRow.carrierName || 'بوسطة';
     const newOrder: Order = {
       id: newId,
@@ -697,6 +718,33 @@ export default function ExcelReconciliationPage({
       referenceNumber: payload.sheetRow.businessRefKey || payload.sheetRow.trackingKey,
       waybillNumber: payload.sheetRow.trackingKey,
       bostaTrackingNumber: payload.sheetRow.trackingKey,
+      ...(isSheetExchangeOrder
+        ? {
+            shipmentType: 'exchange' as const,
+            orderType: 'exchange' as const,
+            bostaDeliveryType:
+              payload.bostaDeliveryType ||
+              payload.sheetRow.sheetType ||
+              payload.sheetRow.oldType ||
+              'EXCHANGE'
+          }
+        : isSheetCrpOrder
+        ? {
+            shipmentType:
+              payload.shipmentType === 'maintenance_pickup'
+                ? ('maintenance_pickup' as const)
+                : ('return' as const),
+            bostaDeliveryType:
+              payload.bostaDeliveryType ||
+              payload.sheetRow.sheetType ||
+              payload.sheetRow.oldType ||
+              'CRP'
+          }
+        : payload.bostaDeliveryType || payload.sheetRow.sheetType
+        ? {
+            bostaDeliveryType: payload.bostaDeliveryType || payload.sheetRow.sheetType
+          }
+        : {}),
       date: payload.sheetRow.sheetDeliveredAt || payload.sheetRow.sheetDate || nowIso.slice(0, 10),
       shippingCompany: resolvedCarrier,
       shippingArea: payload.city || 'غير محدد',
@@ -1022,10 +1070,65 @@ export default function ExcelReconciliationPage({
           (payload.flexShipFeePaidByCustomer !== undefined
             ? payload.flexShipFeePaidByCustomer
             : rowFlex.flexShipFeePaidByCustomer);
+        const isLinkedExchange =
+          payload.shipmentType === 'exchange' ||
+          payload.orderType === 'exchange' ||
+          isExchangeShipmentType(
+            payload.sheetRow.sheetType,
+            payload.sheetRow.oldType,
+            payload.sheetRow.isExchangeShipment ? 'EXCHANGE' : '',
+            payload.bostaDeliveryType,
+            order.shipmentType,
+            order.orderType,
+            order.bostaDeliveryType
+          );
+        const isLinkedCrp =
+          !isLinkedExchange &&
+          (payload.shipmentType === 'return' ||
+            payload.shipmentType === 'maintenance_pickup' ||
+            payload.sheetRow.isCustomerReturnPickup ||
+            isCustomerReturnPickupShipmentType(
+              payload.sheetRow.sheetType,
+              payload.sheetRow.oldType,
+              payload.bostaDeliveryType,
+              order.shipmentType,
+              order.orderType,
+              order.bostaDeliveryType
+            ));
         return {
           ...order,
           waybillNumber: order.waybillNumber || payload.sheetRow.trackingKey,
           bostaTrackingNumber: order.bostaTrackingNumber || payload.sheetRow.trackingKey,
+          ...(isLinkedExchange
+            ? {
+                shipmentType: 'exchange' as const,
+                orderType: 'exchange' as const,
+                bostaDeliveryType:
+                  payload.bostaDeliveryType ||
+                  payload.sheetRow.sheetType ||
+                  payload.sheetRow.oldType ||
+                  order.bostaDeliveryType ||
+                  'EXCHANGE'
+              }
+            : isLinkedCrp
+            ? {
+                shipmentType:
+                  order.shipmentType === 'maintenance_pickup' || order.orderType === 'maintenance'
+                    ? ('maintenance_pickup' as const)
+                    : ('return' as const),
+                bostaDeliveryType:
+                  payload.bostaDeliveryType ||
+                  payload.sheetRow.sheetType ||
+                  payload.sheetRow.oldType ||
+                  order.bostaDeliveryType ||
+                  'CRP'
+              }
+            : payload.bostaDeliveryType || payload.sheetRow.sheetType
+            ? {
+                bostaDeliveryType:
+                  payload.bostaDeliveryType || payload.sheetRow.sheetType || order.bostaDeliveryType
+              }
+            : {}),
           shippingFee: payload.customerShippingFee,
           codPayoutNetReceived: payload.sheetRow.sheetNetPayout,
           codPayoutDiff: payload.shippingSpread,
@@ -1207,11 +1310,66 @@ export default function ExcelReconciliationPage({
 
       draft.orders = (draft.orders || []).map(order => {
         if (order.id !== payload.orderId) return order;
+        const isUpdatedExchange =
+          payload.shipmentType === 'exchange' ||
+          payload.orderType === 'exchange' ||
+          isExchangeShipmentType(
+            payload.sheetRow.sheetType,
+            payload.sheetRow.oldType,
+            payload.sheetRow.isExchangeShipment ? 'EXCHANGE' : '',
+            payload.bostaDeliveryType,
+            order.shipmentType,
+            order.orderType,
+            order.bostaDeliveryType
+          );
+        const isUpdatedCrp =
+          !isUpdatedExchange &&
+          (payload.shipmentType === 'return' ||
+            payload.shipmentType === 'maintenance_pickup' ||
+            payload.sheetRow.isCustomerReturnPickup ||
+            isCustomerReturnPickupShipmentType(
+              payload.sheetRow.sheetType,
+              payload.sheetRow.oldType,
+              payload.bostaDeliveryType,
+              order.shipmentType,
+              order.orderType,
+              order.bostaDeliveryType
+            ));
         return {
           ...order,
           orderNumber: payload.orderNumber,
           waybillNumber: order.waybillNumber || payload.sheetRow.trackingKey,
           bostaTrackingNumber: order.bostaTrackingNumber || payload.sheetRow.trackingKey,
+          ...(isUpdatedExchange
+            ? {
+                shipmentType: 'exchange' as const,
+                orderType: 'exchange' as const,
+                bostaDeliveryType:
+                  payload.bostaDeliveryType ||
+                  payload.sheetRow.sheetType ||
+                  payload.sheetRow.oldType ||
+                  order.bostaDeliveryType ||
+                  'EXCHANGE'
+              }
+            : isUpdatedCrp
+            ? {
+                shipmentType:
+                  order.shipmentType === 'maintenance_pickup' || order.orderType === 'maintenance'
+                    ? ('maintenance_pickup' as const)
+                    : ('return' as const),
+                bostaDeliveryType:
+                  payload.bostaDeliveryType ||
+                  payload.sheetRow.sheetType ||
+                  payload.sheetRow.oldType ||
+                  order.bostaDeliveryType ||
+                  'CRP'
+              }
+            : payload.bostaDeliveryType || payload.sheetRow.sheetType
+            ? {
+                bostaDeliveryType:
+                  payload.bostaDeliveryType || payload.sheetRow.sheetType || order.bostaDeliveryType
+              }
+            : {}),
           sheetFeeBillingMode: isStoreCompanyMode ? 'store_company_fees' : 'carrier_all_inclusive',
           customerName: payload.customerName,
           customerPhone: payload.customerPhone,
@@ -1791,16 +1949,21 @@ export default function ExcelReconciliationPage({
 
         // Determine order status from sheet row
         const stLower = (row.sheetStatus || '').toLowerCase();
+        const isExchangedSt =
+          stLower.includes('exchanged') ||
+          stLower.includes('تم الاستبدال') ||
+          stLower.includes('تم التبديل');
         let targetStatus: OrderStatus = 'تم_الارسال';
         let targetPayment: PaymentStatus = 'بانتظار الدفع';
         if (
-          row.category === 'not_collected_customer' ||
-          stLower.includes('return') ||
-          stLower.includes('cancel') ||
-          stLower.includes('fail') ||
-          stLower.includes('مرتجع') ||
-          stLower.includes('ملغي') ||
-          stLower.includes('مرفوض')
+          !isExchangedSt &&
+          (row.category === 'not_collected_customer' ||
+            stLower.includes('return') ||
+            stLower.includes('cancel') ||
+            stLower.includes('fail') ||
+            stLower.includes('مرتجع') ||
+            stLower.includes('ملغي') ||
+            stLower.includes('مرفوض'))
         ) {
           targetStatus = 'مرتجع';
           targetPayment = 'مرتجع';
@@ -1810,6 +1973,9 @@ export default function ExcelReconciliationPage({
         ) {
           targetStatus = 'تم_التحصيل';
           targetPayment = 'مدفوع';
+        } else if (isExchangedSt) {
+          targetStatus = 'تم_الاستبدال';
+          targetPayment = safeCod > 0 ? 'بانتظار الدفع' : 'مدفوع';
         } else if (
           stLower.includes('deliver') ||
           stLower.includes('تم التسليم') ||

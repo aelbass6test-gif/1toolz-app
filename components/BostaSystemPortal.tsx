@@ -11,7 +11,7 @@ import {
   ExternalLink, Eye, EyeOff, AlertCircle, FileText, Send, Clock, Printer,
   Code, Zap, CheckCheck, BookOpen, Radio, Key, MessageCircle,
   ShieldAlert, Upload, RotateCcw, Store, Archive, Image as ImageIcon,
-  Wine, Download, ChevronLeft
+  Wine, Download, ChevronLeft, Copy, Lock
 } from 'lucide-react';
 import { ConfirmationModal } from './ConfirmationModal';
 import { bostaService, DEFAULT_BOSTA_BUSINESS_LOCATIONS, ensureSingleDefaultLocation, flattenBostaDistrictsList } from '../utils/bostaService';
@@ -32,6 +32,7 @@ import { BostaPickupModal } from './BostaPickupModal';
 import { BostaTrackingModal } from './BostaTrackingModal';
 import { inAppAlert, inAppConfirm, inAppToast } from '../utils/inAppAlert';
 import { extractNormalizedTimeline, translateCarrierStatus } from '../utils/trackingHelpers';
+import { detachBostaMappings } from '../utils/fulfillmentMapping';
 
 interface BostaSystemPortalProps {
   onBack: () => void;
@@ -832,7 +833,13 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
     whatsappTrackingMessageTemplate: settings?.bostaConfig?.whatsappTrackingMessageTemplate || '',
     autoSendWhatsAppOnStatusChange: settings?.bostaConfig?.autoSendWhatsAppOnStatusChange ?? true,
     whatsappStatusMessageTemplate: settings?.bostaConfig?.whatsappStatusMessageTemplate || '',
-    webhookUrl: typeof window !== 'undefined' ? `${window.location.origin}/api/webhooks/bosta` : '/api/webhooks/bosta'
+    webhookHeaderName: settings?.bostaConfig?.webhookHeaderName || 'x-bosta-webhook-secret',
+    webhookHeaderValue: settings?.bostaConfig?.webhookHeaderValue || '',
+    webhookVerifyHeader: settings?.bostaConfig?.webhookVerifyHeader ?? false,
+    webhookUrl:
+      typeof window !== 'undefined'
+        ? `${window.location.origin}/api/webhooks/bosta${activeStore?.id ? `?storeId=${encodeURIComponent(activeStore.id)}` : ''}`
+        : `/api/webhooks/bosta${activeStore?.id ? `?storeId=${encodeURIComponent(activeStore.id)}` : ''}`
   });
   const [isEditingFlexShip, setIsEditingFlexShip] = useState<boolean>(false);
   const [flexShipDraftAmount, setFlexShipDraftAmount] = useState<string>(String(Number(settings?.bostaConfig?.bostaFlexShipAmount ?? 75)));
@@ -1592,11 +1599,16 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
     };
 
     if (setSettings) {
-      setSettings((prev: any) => ({
-        ...prev,
-        bostaConfig: resetConfig,
-        shippingIntegrations: (prev.shippingIntegrations || []).filter((i: any) => i.provider !== 'bosta')
-      }));
+      setSettings((prev: any) => {
+        const detached = detachBostaMappings(prev);
+        return {
+          ...prev,
+          warehouses: detached.warehouses,
+          brands: detached.brands,
+          bostaConfig: resetConfig,
+          shippingIntegrations: (prev.shippingIntegrations || []).filter((i: any) => i.provider !== 'bosta')
+        };
+      });
     }
 
     setApiSettings({
@@ -1627,7 +1639,13 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
       whatsappTrackingMessageTemplate: '',
       autoSendWhatsAppOnStatusChange: true,
       whatsappStatusMessageTemplate: '',
-      webhookUrl: typeof window !== 'undefined' ? `${window.location.origin}/api/webhooks/bosta` : '/api/webhooks/bosta'
+      webhookHeaderName: 'x-bosta-webhook-secret',
+      webhookHeaderValue: '',
+      webhookVerifyHeader: false,
+      webhookUrl:
+        typeof window !== 'undefined'
+          ? `${window.location.origin}/api/webhooks/bosta${activeStore?.id ? `?storeId=${encodeURIComponent(activeStore.id)}` : ''}`
+          : `/api/webhooks/bosta${activeStore?.id ? `?storeId=${encodeURIComponent(activeStore.id)}` : ''}`
     });
 
     setLoginEmail('');
@@ -1638,13 +1656,93 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
     inAppToast('تم حذف وإلغاء بيانات الربط القديمة بنجاح! يمكنك الآن ربط الحساب من جديد.', 'success');
   };
 
-  // Webhook Simulator States
+  // Webhook Simulator & Replay States
   const [simTrackingNumber, setSimTrackingNumber] = useState<string>('');
   const [simStateCode, setSimStateCode] = useState<number>(45);
   const [simStateValue, setSimStateValue] = useState<string>('Delivered');
   const [simReason, setSimReason] = useState<string>('تم تسليم الشحنة للعميل وتحصيل المبلغ بنجاح');
   const [isSimulatingWebhook, setIsSimulatingWebhook] = useState<boolean>(false);
   const [simLog, setSimLog] = useState<{ time: string; text: string; success: boolean }[]>([]);
+  const [liveWebhookLogs, setLiveWebhookLogs] = useState<any[]>([]);
+  const [isLoadingWebhookLogs, setIsLoadingWebhookLogs] = useState<boolean>(false);
+  const [onlyUnmatchedLogs, setOnlyUnmatchedLogs] = useState<boolean>(false);
+  const [replayingLogId, setReplayingLogId] = useState<string | null>(null);
+  const [isGeneratingSecret, setIsGeneratingSecret] = useState<boolean>(false);
+
+  const loadBostaWebhookLogs = async (unmatchedOverride?: boolean) => {
+    setIsLoadingWebhookLogs(true);
+    try {
+      const onlyUnmatched = unmatchedOverride !== undefined ? unmatchedOverride : onlyUnmatchedLogs;
+      const res = await bostaService.getWebhookLogs(activeStore?.id, onlyUnmatched);
+      if (res.success) {
+        setLiveWebhookLogs(Array.isArray(res.logs) ? res.logs : []);
+      }
+    } catch {
+      // Non-blocking
+    } finally {
+      setIsLoadingWebhookLogs(false);
+    }
+  };
+
+  useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const scopedUrl = `${window.location.origin}/api/webhooks/bosta${activeStore?.id ? `?storeId=${encodeURIComponent(activeStore.id)}` : ''}`;
+      setApiSettings(prev => (prev.webhookUrl === scopedUrl ? prev : { ...prev, webhookUrl: scopedUrl }));
+    }
+  }, [activeStore?.id]);
+
+  useEffect(() => {
+    void loadBostaWebhookLogs();
+  }, [activeStore?.id, onlyUnmatchedLogs]);
+
+  const handleGenerateWebhookSecret = async () => {
+    const storeId = activeStore?.id;
+    if (!storeId) {
+      inAppAlert('يرجى تحديد المتجر النشط أولاً قبل إصدار مفتاح حماية الـ Webhook.', { title: 'المتجر غير محدد', type: 'warning' });
+      return;
+    }
+    setIsGeneratingSecret(true);
+    try {
+      const res = await bostaService.generateWebhookSecret(storeId, {
+        webhookHeaderName: apiSettings.webhookHeaderName,
+        webhookVerifyHeader: true
+      });
+      if (res.success && res.webhookHeaderValue) {
+        persistBostaPrefs(
+          {
+            webhookHeaderName: res.webhookHeaderName || apiSettings.webhookHeaderName || 'x-bosta-webhook-secret',
+            webhookHeaderValue: res.webhookHeaderValue,
+            webhookVerifyHeader: true
+          },
+          'تم توليد وحفظ مفتاح حماية الـ Webhook وتفعيل التحقق الأمني!'
+        );
+      } else {
+        inAppToast(res.error || 'تعذر توليد مفتاح حماية الـ Webhook.', 'error');
+      }
+    } catch (err: any) {
+      inAppToast(err?.message || 'حدث خطأ أثناء توليد مفتاح الـ Webhook.', 'error');
+    } finally {
+      setIsGeneratingSecret(false);
+    }
+  };
+
+  const handleReplayWebhookLog = async (logId: string) => {
+    if (!logId) return;
+    setReplayingLogId(logId);
+    try {
+      const res = await bostaService.replayWebhookLog(logId, activeStore?.id);
+      if (res.success) {
+        inAppToast(`تمت إعادة معالجة الحدث بنجاح (${res.updatedOrders ?? 0} طلب محدّث).`, 'success');
+        await loadBostaWebhookLogs();
+      } else {
+        inAppToast(res.error || 'تعذر إعادة تشغيل الحدث.', 'error');
+      }
+    } catch (err: any) {
+      inAppToast(err?.message || 'خطأ أثناء إعادة التشغيل.', 'error');
+    } finally {
+      setReplayingLogId(null);
+    }
+  };
 
   // Webhook Simulation Handler
   const handleSimulateWebhookEvent = async (overrideStateCode?: number, overrideStateValue?: string, overrideReason?: string) => {
@@ -1657,6 +1755,7 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
     try {
       const res = await bostaService.simulateWebhook({
         trackingNumber: tracking,
+        storeId: activeStore?.id,
         stateCode: code,
         stateValue: val,
         reason: reason
@@ -1673,6 +1772,7 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
           ...prev.slice(0, 9)
         ]);
         inAppToast(`تمت محاكاة تحديث بوسطة بنجاح! الحالة: ${res.mappedStatus} (${val})`, 'success');
+        void loadBostaWebhookLogs();
       } else {
         setSimLog(prev => [
           {
@@ -1766,6 +1866,9 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
           whatsappTrackingMessageTemplate: apiSettings.whatsappTrackingMessageTemplate,
           autoSendWhatsAppOnStatusChange: apiSettings.autoSendWhatsAppOnStatusChange,
           whatsappStatusMessageTemplate: apiSettings.whatsappStatusMessageTemplate,
+          webhookHeaderName: apiSettings.webhookHeaderName,
+          webhookHeaderValue: apiSettings.webhookHeaderValue,
+          webhookVerifyHeader: apiSettings.webhookVerifyHeader,
           webhookUrl: apiSettings.webhookUrl
         };
 
@@ -1858,6 +1961,9 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
       whatsappTrackingMessageTemplate: apiSettings.whatsappTrackingMessageTemplate,
       autoSendWhatsAppOnStatusChange: apiSettings.autoSendWhatsAppOnStatusChange,
       whatsappStatusMessageTemplate: apiSettings.whatsappStatusMessageTemplate,
+      webhookHeaderName: apiSettings.webhookHeaderName,
+      webhookHeaderValue: apiSettings.webhookHeaderValue,
+      webhookVerifyHeader: apiSettings.webhookVerifyHeader,
       webhookUrl: apiSettings.webhookUrl
     };
 
@@ -1940,6 +2046,9 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
           whatsappTrackingMessageTemplate: apiSettings.whatsappTrackingMessageTemplate,
           autoSendWhatsAppOnStatusChange: apiSettings.autoSendWhatsAppOnStatusChange,
           whatsappStatusMessageTemplate: apiSettings.whatsappStatusMessageTemplate,
+          webhookHeaderName: apiSettings.webhookHeaderName,
+          webhookHeaderValue: apiSettings.webhookHeaderValue,
+          webhookVerifyHeader: apiSettings.webhookVerifyHeader,
           webhookUrl: apiSettings.webhookUrl
         };
 
@@ -3607,6 +3716,76 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
                     فتح إعدادات بوسطة الآن <ExternalLink size={11} />
                   </a>
                 </div>
+
+                {/* Webhook Security Header (webhookCustomHeaders) */}
+                <div className="mt-3 pt-3 border-t border-indigo-200/70 dark:border-indigo-800/50 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <label className="text-[11px] font-black text-indigo-900 dark:text-indigo-300 flex items-center gap-1.5">
+                      <Lock size={13} className="text-indigo-600" />
+                      حماية الـ Webhook عبر الهيدر السري (webhookCustomHeaders):
+                    </label>
+                    <button
+                      type="button"
+                      disabled={isGeneratingSecret}
+                      onClick={handleGenerateWebhookSecret}
+                      className="px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-black transition inline-flex items-center gap-1.5 disabled:opacity-50"
+                    >
+                      <Key size={12} />
+                      <span>{isGeneratingSecret ? 'جاري التوليد...' : apiSettings.webhookHeaderValue ? 'تدوير مفتاح الأمان' : 'توليد مفتاح أمان'}</span>
+                    </button>
+                  </div>
+
+                  <p className="text-[10px] text-slate-500 dark:text-slate-400 leading-relaxed">
+                    عند توليد مفتاح الأمان، يقوم النظام بإرسال <code className="font-mono bg-white/80 dark:bg-slate-900 px-1 rounded">webhookCustomHeaders</code> تلقائياً مع كل شحنة جديدة في بوسطة، كما يمكنك وضعه في خانة Authorization Key بإعدادات Webhooks في بوسطة.
+                  </p>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 block">اسم الهيدر (Header Name):</span>
+                      <input
+                        type="text"
+                        value={apiSettings.webhookHeaderName}
+                        onChange={(e) => persistBostaPrefs({ webhookHeaderName: e.target.value })}
+                        placeholder="x-bosta-webhook-secret"
+                        className="w-full p-2.5 font-mono text-[11px] bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/60 rounded-xl text-slate-800 dark:text-slate-200 font-bold outline-none"
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <span className="text-[10px] font-bold text-slate-500 dark:text-slate-400 block">القيمة السرية (Header Secret):</span>
+                      <div className="flex gap-1.5">
+                        <input
+                          type="text"
+                          readOnly
+                          value={apiSettings.webhookHeaderValue || 'لم يتم توليد مفتاح بعد'}
+                          className="flex-1 p-2.5 font-mono text-[11px] bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/60 rounded-xl text-indigo-950 dark:text-indigo-200 font-bold select-all"
+                        />
+                        {apiSettings.webhookHeaderValue && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard.writeText(apiSettings.webhookHeaderValue);
+                              inAppToast('تم نسخ مفتاح حماية الـ Webhook بنجاح.', 'success');
+                            }}
+                            className="px-3 py-2 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800/60 hover:border-indigo-400 text-indigo-700 dark:text-indigo-300 rounded-xl text-[11px] font-bold flex items-center gap-1"
+                            title="نسخ القيمة السرية"
+                          >
+                            <Copy size={12} />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+
+                  <label className="flex items-center gap-2 cursor-pointer text-[11px] font-bold text-slate-700 dark:text-slate-300">
+                    <input
+                      type="checkbox"
+                      checked={Boolean(apiSettings.webhookVerifyHeader)}
+                      onChange={(e) => persistBostaPrefs({ webhookVerifyHeader: e.target.checked }, e.target.checked ? 'تم تفعيل التحقق الصارم من هيدر الـ Webhook' : 'تم إيقاف التحقق الصارم مؤقتاً')}
+                      className="rounded text-indigo-600 w-3.5 h-3.5"
+                    />
+                    <span>رفض أي Webhook غير مطابق للهيدر السري (401 Unauthorized)</span>
+                  </label>
+                </div>
               </div>
 
               {/* Action Buttons */}
@@ -3836,6 +4015,99 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
                     ))}
                   </div>
                 )}
+
+                {/* Live D1 Bosta Webhook Logs & Replay Panel */}
+                <div className="mt-4 pt-4 border-t border-slate-800 space-y-2.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-black text-slate-200 flex items-center gap-1.5">
+                      <Radio size={13} className="text-emerald-400" />
+                      <span>سجل أحداث الـ Webhook السحابي وإعادة المعالجة (Replay)</span>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-300 font-bold cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={onlyUnmatchedLogs}
+                          onChange={(e) => setOnlyUnmatchedLogs(e.target.checked)}
+                          className="rounded text-indigo-500 w-3.5 h-3.5"
+                        />
+                        <span>غير المطابقة فقط</span>
+                      </label>
+                      <button
+                        type="button"
+                        disabled={isLoadingWebhookLogs}
+                        onClick={() => loadBostaWebhookLogs()}
+                        className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 text-[11px] font-bold inline-flex items-center gap-1 disabled:opacity-50"
+                      >
+                        <RefreshCw size={11} className={isLoadingWebhookLogs ? 'animate-spin' : ''} />
+                        <span>تحديث</span>
+                      </button>
+                    </div>
+                  </div>
+
+                  {liveWebhookLogs.length === 0 ? (
+                    <div className="p-3 rounded-xl bg-slate-950/60 border border-slate-800 text-[11px] text-slate-400 text-center">
+                      {onlyUnmatchedLogs ? 'لا توجد أحداث Webhook غير مطابقة حالياً.' : 'لا توجد أحداث Webhook مسجلة مؤخراً لهذا المتجر.'}
+                    </div>
+                  ) : (
+                    <div className="space-y-2 max-h-56 overflow-y-auto pr-1">
+                      {liveWebhookLogs.slice(0, 15).map((log) => {
+                        const isMatched = Number(log.matchedOrdersCount || 0) > 0 && log.success !== false;
+                        return (
+                          <div
+                            key={log.id}
+                            className="p-2.5 rounded-xl bg-slate-950/80 border border-slate-800 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                          >
+                            <div className="space-y-0.5 min-w-0">
+                              <div className="flex flex-wrap items-center gap-1.5 font-bold">
+                                <span className={isMatched ? 'text-emerald-400' : 'text-amber-400'}>
+                                  {log.stateValue || log.event_type || 'Event'}
+                                  {log.stateCode != null ? ` (#${log.stateCode})` : ''}
+                                </span>
+                                {log.trackingNumber && (
+                                  <span className="font-mono text-slate-300">بوليصة: {log.trackingNumber}</span>
+                                )}
+                                {log.isConfirmedDelivery && (
+                                  <span className="px-1.5 py-0.2 rounded bg-emerald-950 text-emerald-300 border border-emerald-800 text-[10px]">OTP</span>
+                                )}
+                                {log.exceptionCode != null && (
+                                  <span className="px-1.5 py-0.2 rounded bg-amber-950 text-amber-300 border border-amber-800 text-[10px]">تعثر #{log.exceptionCode}</span>
+                                )}
+                                {log.collectedCod != null && (
+                                  <span className="px-1.5 py-0.2 rounded bg-indigo-950 text-indigo-300 border border-indigo-800 text-[10px]">COD: {log.collectedCod} ج.م</span>
+                                )}
+                                {log.codDiff != null && Math.abs(Number(log.codDiff)) >= 1 && (
+                                  <span className="px-1.5 py-0.2 rounded bg-rose-950 text-rose-300 border border-rose-800 text-[10px]">فارق COD: {log.codDiff}</span>
+                                )}
+                              </div>
+                              <div className="text-[10px] text-slate-400 flex flex-wrap items-center gap-2">
+                                <span>مطابقة: {Number(log.matchedOrdersCount || 0)} طلب</span>
+                                {log.receivedAt && (
+                                  <span className="font-mono">{new Date(log.receivedAt).toLocaleString('ar-EG')}</span>
+                                )}
+                                {log.replayedAt && (
+                                  <span className="text-indigo-300">أُعيد تشغيله</span>
+                                )}
+                              </div>
+                            </div>
+
+                            {log.rawPayload && (
+                              <button
+                                type="button"
+                                disabled={replayingLogId === log.id}
+                                onClick={() => handleReplayWebhookLog(log.id)}
+                                className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black inline-flex items-center gap-1 shrink-0 disabled:opacity-50"
+                              >
+                                <RotateCcw size={11} className={replayingLogId === log.id ? 'animate-spin' : ''} />
+                                <span>{replayingLogId === log.id ? 'جاري...' : 'إعادة تشغيل'}</span>
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
@@ -3989,6 +4261,21 @@ export default function BostaSystemPortal({ onBack, treasury, setTreasury, walle
                           onChange={(e) => persistBostaPrefs({ whatsappTrackingMessageTemplate: e.target.value })}
                           placeholder="المتغيرات المتاحة: {customerName}, {orderNumber}, {trackingNumber}, {trackingUrl}, {totalPrice}, {storeName}"
                           className="w-full p-2 bg-white dark:bg-slate-900 border border-emerald-200 dark:border-emerald-800 rounded-lg text-[11px] outline-none font-mono text-slate-800 dark:text-slate-200"
+                        />
+                      </div>
+                    )}
+
+                    {apiSettings.autoSendWhatsAppOnStatusChange && (
+                      <div className="p-3 bg-indigo-50/70 dark:bg-indigo-950/20 border border-indigo-200 dark:border-indigo-800/40 rounded-xl space-y-1">
+                        <label className="font-bold text-[11px] text-indigo-900 dark:text-indigo-300 block">
+                          قالب رسالة تحديث حالة الشحنة عبر الـ Webhook (يدعم {'{promiseDate}'} لموعد المحاولة القادمة):
+                        </label>
+                        <textarea
+                          rows={2}
+                          value={apiSettings.whatsappStatusMessageTemplate}
+                          onChange={(e) => persistBostaPrefs({ whatsappStatusMessageTemplate: e.target.value })}
+                          placeholder="المتغيرات المتاحة: {customerName}, {orderNumber}, {status}, {trackingNumber}, {trackingUrl}, {totalPrice}, {storeName}, {reason}, {promiseDate}, {address}"
+                          className="w-full p-2 bg-white dark:bg-slate-900 border border-indigo-200 dark:border-indigo-800 rounded-lg text-[11px] outline-none font-mono text-slate-800 dark:text-slate-200"
                         />
                       </div>
                     )}

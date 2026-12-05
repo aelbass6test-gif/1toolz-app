@@ -4,6 +4,7 @@ import { handleDbRequest } from "./dbApi";
 import { handleNativeWhatsAppWebhook } from "./whatsappWebhook";
 import { handleOmnichannelAutoApi, handleOmnichannelMetaWebhook, runOmnichannelCron } from "./omnichannelAuto";
 import { handleConfirmIt } from "./confirmit";
+import { handleAkked } from "./akked";
 import type { D1LikeDatabase } from "./d1Types";
 
 type Fetcher = {
@@ -514,7 +515,7 @@ async function bosta(request: Request, env: Env): Promise<Response> {
     method = "POST";
     payload = { trackingNumbers: [path.split("/")[4]], requestedAwbType: url.searchParams.get("type") || "A4", lang: url.searchParams.get("lang") || "ar" };
   }
-  else if (path.match(/^\/api\/bosta\/deliveries\/([^/]+)\/terminate$/)) { target = `/api/v2/deliveries/${encodeURIComponent(path.split("/")[4])}/terminate`; method = "POST"; }
+  else if (path.match(/^\/api\/bosta\/deliveries\/([^/]+)\/terminate$/)) { target = `/api/v2/deliveries/business/${encodeURIComponent(path.split("/")[4])}/terminate`; method = "DELETE"; }
   else if (path.match(/^\/api\/bosta\/deliveries\/([^/]+)$/)) target = `/api/v2/deliveries/${encodeURIComponent(path.split("/")[4])}`;
   else if (path === "/api/bosta/pickups/create") {
     target = "/api/v2/pickups";
@@ -1128,6 +1129,27 @@ export default {
       ) {
         if (!db) return json(request, env, { success: false, error: "قاعدة بيانات Cloudflare D1 غير مهيأة" }, 503);
         return await handleConfirmIt(request, env, db);
+      }
+
+      if (
+        url.pathname.startsWith("/api/v1/akked/") ||
+        url.pathname === "/api/v1/webhooks/akked"
+      ) {
+        if (!db) return json(request, env, { success: false, error: "قاعدة بيانات Cloudflare D1 غير مهيأة" }, 503);
+        return await handleAkked(request, env, db, {
+          createBostaDelivery: async (order, bostaConfig) => {
+            const bostaReq = new Request(
+              new URL("/api/bosta/deliveries/create", request.url).toString(),
+              {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ order, config: bostaConfig })
+              }
+            );
+            const bostaRes = await bosta(bostaReq, env);
+            return (await bostaRes.json().catch(() => ({}))) as any;
+          }
+        });
       }
 
       // Unknown API routes stay protected behind the API gateway and return

@@ -15,6 +15,7 @@ import {
 import { OrderPreConfirmationModal } from './OrderPreConfirmationModal';
 import { OrderConfirmationSummary } from './OrderConfirmationSummary';
 import { triggerWebhooks } from '../utils/webhook';
+import { isWhatsAppApiEnabled } from '../utils/confirmit';
 import { triggerCelebration } from '../utils/celebration';
 import { whatsappService } from '../utils/whatsappService';
 import { deductOrderStock } from '../utils/inventoryManager';
@@ -224,7 +225,7 @@ const CreateOrderPage: React.FC<CreateOrderPageProps> = ({
             weight: totalWeight,
             productName: productNames,
             storeId: activeStore?.id || '',
-            createdBy: currentUser?.fullName || 'النظام'
+            createdBy: currentUser?.fullName || (currentUser as any)?.name || currentUser?.email || currentUser?.phone || 'مدير المتجر'
         };
 
         const creditAmount = orderData.creditAmount || 0;
@@ -320,19 +321,38 @@ const CreateOrderPage: React.FC<CreateOrderPageProps> = ({
             });
         }
 
+        const creatorDisplayName =
+            orderToAdd.createdBy ||
+            currentUser?.fullName ||
+            (currentUser as any)?.name ||
+            currentUser?.email ||
+            currentUser?.phone ||
+            'مدير المتجر';
+        const creationIso = orderToAdd.date || new Date().toISOString();
+        const initialCreationLog = {
+            id: `audit_create_${Date.now()}`,
+            action: 'إنشاء الأوردر',
+            details: `تم إنشاء الطلب #${orderToAdd.orderNumber || id.slice(0, 6)} للعميل ${orderToAdd.customerName || '—'} (${orderToAdd.customerPhone || '—'}) بقيمة تحصيل ${Math.round(finalCollectedTotal).toLocaleString()} ج.م — شركة الشحن: ${orderToAdd.shippingCompany || 'بوسطة'}`,
+            timestamp: creationIso,
+            userEmail: creatorDisplayName,
+            userName: creatorDisplayName,
+        };
+
         let orderWithId: Order = { 
             ...orderToAdd, 
             id,
+            createdBy: creatorDisplayName,
             insuranceFee: Number(insuranceFee.toFixed(2)),
             inspectionFee: Number(inspectionFee.toFixed(2)),
             codFee: Number(codFee.toFixed(2)),
             vatValue: Number(vatValue.toFixed(2)),
             insurancePackageId: orderToAdd.insurancePackageId,
             insurancePackageName: orderToAdd.insurancePackageName,
-            date: orderToAdd.date || new Date().toISOString(),
+            date: creationIso,
             updatedAt: new Date().toISOString(),
             totalPrice: Math.round(finalCollectedTotal),
-            advancePaymentHistory: advanceHistory.length > 0 ? advanceHistory : undefined
+            advancePaymentHistory: advanceHistory.length > 0 ? advanceHistory : undefined,
+            auditLogs: [initialCreationLog, ...(Array.isArray(orderToAdd.auditLogs) ? orderToAdd.auditLogs : [])]
         } as Order;
 
         // Shipping Points Wallet upfront deduction (if merchant/store selected shipping_points mode)
@@ -737,8 +757,6 @@ const CreateOrderPage: React.FC<CreateOrderPageProps> = ({
         }
         // ----------------------------------
 
-        triggerWebhooks(orderWithId, settings, activeStore?.id);
-        
         // Sync with forceSync using complete updated state to bypass React async delay
         const currentStoreId = activeStore?.id;
         if (forceSync && allStoresData && currentStoreId && allStoresData[currentStoreId]) {
@@ -772,7 +790,7 @@ const CreateOrderPage: React.FC<CreateOrderPageProps> = ({
         // --- 2. Interactive WhatsApp Automation Message ---
         // The message must be persisted in the same order record after a successful send;
         // otherwise the customer receives it but the conversation loses it on reload.
-        if (settings.whatsappConfig?.isActive && settings.whatsappConfig?.providerType !== 'direct_web') {
+        if (isWhatsAppApiEnabled(settings) && settings.whatsappConfig?.isActive && settings.whatsappConfig?.providerType !== 'direct_web') {
             const template = (settings.whatsappTemplates || []).find(t => t.id === 'new_order_interactive' || t.id === 'confirm' || t.label?.includes('تأكيد') || t.label?.includes('جديد'));
             const textToUse = template?.text || "مرحباً بك {customerName} 🌸\nنشكرك على طلبك من متجر {storeName}! 🎉\n\n📦 تفاصيل الطلب: رقم #{orderNumber}\n🛍️ المنتجات المطلوبة:\n{products}\n\n💰 إجمالي المبلغ: {totalPrice} {currency}\n📍 عنوان التوصيل: {address} - {city}\n\n⚠️ ملاحظة: في حالة عدم الاستلام عند وصول المندوب يتم سداد مصاريف الشحن ({flexShipFee} {currency}).\n\nنرجو منك الضغط على أحد الأزرار التفاعلية بالأسفل لمباشرة التجهيز والشحن فوراً 🚚";
             const buttonsToUse = template?.buttons && template.buttons.length > 0

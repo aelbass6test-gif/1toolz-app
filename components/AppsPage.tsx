@@ -13,7 +13,8 @@ import * as XLSX from 'xlsx';
 import confetti from 'canvas-confetti';
 import ApiKeysManager from './ApiKeysManager';
 import WebhooksManager from './WebhooksManager';
-import { isConfirmItEnabled, resolveConfirmItTarget, markConfirmItAutoSyncAttempt, generateConfirmItSecretHex } from '../utils/confirmit';
+import { isConfirmItEnabled, resolveConfirmItTarget, markConfirmItAutoSyncAttempt, generateConfirmItSecretHex, isAkkedProviderEnabled, isWhatsAppApiEnabled, getEnabledConfirmationProviders } from '../utils/confirmit';
+import { generateAkkedCallbackSecretHex } from '../utils/akked';
 import { getCfAuthToken } from '../services/cloudflareClient';
 import { inAppToast } from '../utils/inAppAlert';
 
@@ -233,6 +234,16 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
   const [confirmItCallbackSecret, setConfirmItCallbackSecret] = useState('');
   const [confirmItEditingSession, setConfirmItEditingSession] = useState(false);
   const [copiedConfirmItWebhook, setCopiedConfirmItWebhook] = useState(false);
+  const [akkedAutoSend, setAkkedAutoSend] = useState(true);
+  const [akkedSendOnlinePaid, setAkkedSendOnlinePaid] = useState(false);
+  const [akkedLanguage, setAkkedLanguage] = useState<'ar' | 'en'>('ar');
+  const [akkedTemplateKey, setAkkedTemplateKey] = useState<'order_confirmation' | 'paid_order'>('order_confirmation');
+  const [akkedConfirmedStatus, setAkkedConfirmedStatus] = useState<'قيد_التنفيذ' | 'مؤكد' | 'keep'>('قيد_التنفيذ');
+  const [akkedCancelledStatus, setAkkedCancelledStatus] = useState<'ملغي' | 'في_انتظار_المكالمة' | 'مؤجل' | 'keep'>('ملغي');
+  const [akkedAutoCreateBosta, setAkkedAutoCreateBosta] = useState(true);
+  const [akkedCallbackSecret, setAkkedCallbackSecret] = useState('');
+  const [showAkkedSecret, setShowAkkedSecret] = useState(false);
+  const [copiedAkkedWebhook, setCopiedAkkedWebhook] = useState(false);
 
   // Selective Sync State
   const [showSelectiveModal, setShowSelectiveModal] = useState(false);
@@ -303,14 +314,14 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
       return Boolean(storeData?.settings?.turboConfig?.apiKey || connectedPlatforms.includes('turbo'));
     }
     if (appId === 'whatsapp') {
-      return Boolean((storeData?.settings as any)?.metaWhatsAppConfig?.accessToken || (storeData?.settings as any)?.whatsappConfig?.token || connectedPlatforms.includes('whatsapp'));
+      return isWhatsAppApiEnabled(storeData?.settings);
     }
     if (appId === 'meta_auto_dm') {
       const omni = storeData?.settings?.omnichannelAutoReplyConfig;
       return Boolean(omni?.enabled && (omni?.instagram?.enabled || omni?.facebook?.enabled || omni?.whatsapp?.enabled));
     }
     if (appId === 'akked') {
-      return Boolean(platformConfigs['akked']?.apiKey || connectedPlatforms.includes('akked'));
+      return isAkkedProviderEnabled(storeData?.settings);
     }
     if (appId === 'confirmit') {
       return isConfirmItEnabled(storeData?.settings);
@@ -767,6 +778,70 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
       setTestResult(null);
       return;
     }
+
+    if (selectedApp.id === 'akked') {
+      const nextIsActive = config.isActive !== false;
+      const rawApiKey = String(config.apiKey || storeData.settings.akkedIntegration?.apiKey || '')
+        .trim()
+        .replace(/^Bearer\s+/i, '');
+      if (nextIsActive && !rawApiKey) {
+        setTestResult({
+          success: false,
+          message: 'يرجى إدخال مفتاح API الخاص بمنصة أكد أولاً.'
+        });
+        return;
+      }
+
+      const currentPlatforms = storeData.settings.connectedPlatforms || [];
+      const currentConfigs = (storeData.settings as any).platformConfigs || {};
+      const nextSecret =
+        akkedCallbackSecret ||
+        storeData.settings.akkedIntegration?.callbackSecret ||
+        generateAkkedCallbackSecretHex(24);
+
+      const updatedSettings: any = {
+        ...storeData.settings,
+        connectedPlatforms: nextIsActive
+          ? currentPlatforms.includes('akked')
+            ? currentPlatforms
+            : [...currentPlatforms, 'akked']
+          : currentPlatforms.filter((id: string) => id !== 'akked'),
+        platformConfigs: {
+          ...currentConfigs,
+          akked: {
+            appId: 'akked',
+            apiKey: rawApiKey,
+            shopId: String(config.shopId || '').trim(),
+            isActive: nextIsActive,
+            lastSync: currentConfigs?.akked?.lastSync
+          }
+        },
+        akkedIntegration: {
+          ...(storeData.settings.akkedIntegration || {}),
+          isActive: nextIsActive,
+          apiKey: rawApiKey,
+          senderId: String(config.shopId || '').trim(),
+          language: akkedLanguage,
+          defaultTemplateKey: akkedTemplateKey,
+          autoSendOnNewOrder: akkedAutoSend,
+          sendOnlinePaidOrders: akkedSendOnlinePaid,
+          confirmedStatus: akkedConfirmedStatus,
+          cancelledStatus: akkedCancelledStatus,
+          autoCreateBostaOnConfirm: akkedAutoCreateBosta,
+          callbackSecret: nextSecret
+        }
+      };
+
+      onUpdateSettings(updatedSettings);
+      if (onPersistStoreData) {
+        void Promise.resolve(onPersistStoreData({ ...storeData, settings: updatedSettings }))
+          .catch((error) => console.error('[AKKED] failed to persist config:', error));
+      }
+      setIsModalOpen(false);
+      setConfig({});
+      setTestResult(null);
+      return;
+    }
     
     let currentPlatforms = storeData.settings.connectedPlatforms || [];
     const currentConfigs = (storeData.settings as any).platformConfigs || {};
@@ -837,12 +912,32 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
       if (appToUninstall === 'turbo' && updatedSettings.turboConfig) {
         updatedSettings.turboConfig = { ...updatedSettings.turboConfig, apiKey: '' };
       }
-      if (appToUninstall === 'whatsapp' && updatedSettings.metaWhatsAppConfig) {
-        updatedSettings.metaWhatsAppConfig = { ...updatedSettings.metaWhatsAppConfig, accessToken: '', isActive: false };
+      if (appToUninstall === 'whatsapp') {
+        if (updatedSettings.metaWhatsAppConfig) {
+          updatedSettings.metaWhatsAppConfig = { ...updatedSettings.metaWhatsAppConfig, accessToken: '', phoneNumberId: '', isActive: false };
+        }
+        if (updatedSettings.whatsappConfig) {
+          updatedSettings.whatsappConfig = {
+            ...updatedSettings.whatsappConfig,
+            isActive: false,
+            isConnected: false,
+            token: '',
+            accessToken: '',
+            instanceId: '',
+            phoneNumberId: ''
+          };
+        }
       }
       if (appToUninstall === 'confirmit') {
         updatedSettings.confirmItConfig = {
           ...(updatedSettings.confirmItConfig || {}),
+          isActive: false,
+          autoSendOnNewOrder: false
+        };
+      }
+      if (appToUninstall === 'akked') {
+        updatedSettings.akkedIntegration = {
+          ...(updatedSettings.akkedIntegration || {}),
           isActive: false,
           autoSendOnNewOrder: false
         };
@@ -852,9 +947,9 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
       }
 
       onUpdateSettings(updatedSettings);
-      if (appToUninstall === 'confirmit' && onPersistStoreData) {
+      if ((appToUninstall === 'confirmit' || appToUninstall === 'akked') && onPersistStoreData) {
         void Promise.resolve(onPersistStoreData({ ...storeData, settings: updatedSettings }))
-          .catch((error) => console.error('[CONFIRMIT] failed to persist uninstall:', error));
+          .catch((error) => console.error('[APPS] failed to persist uninstall:', error));
       }
       setAppToUninstall(null);
   };
@@ -1082,6 +1177,37 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
             })
             .catch(() => {});
         }
+      } else if (app.id === 'akked') {
+        const ak = storeData?.settings?.akkedIntegration;
+        existingCfg = {
+          ...existingCfg,
+          apiKey: ak?.apiKey || existingCfg.apiKey || '',
+          shopId: ak?.senderId || existingCfg.shopId || '',
+          isActive: ak?.isActive ?? existingCfg.isActive ?? true
+        };
+        setAkkedAutoSend(ak?.autoSendOnNewOrder !== false);
+        setAkkedSendOnlinePaid(Boolean(ak?.sendOnlinePaidOrders));
+        setAkkedLanguage(ak?.language === 'en' ? 'en' : 'ar');
+        setAkkedTemplateKey(ak?.defaultTemplateKey === 'paid_order' ? 'paid_order' : 'order_confirmation');
+        setAkkedConfirmedStatus(ak?.confirmedStatus || 'قيد_التنفيذ');
+        setAkkedCancelledStatus(ak?.cancelledStatus || 'ملغي');
+        setAkkedAutoCreateBosta(ak?.autoCreateBostaOnConfirm !== false);
+        setShowAkkedSecret(false);
+        setCopiedAkkedWebhook(false);
+        const existingAkkedSecret = String(ak?.callbackSecret || '').trim() || generateAkkedCallbackSecretHex(24);
+        setAkkedCallbackSecret(existingAkkedSecret);
+        if (!ak?.callbackSecret && getConfirmItAuthHeaders().Authorization) {
+          void fetch('/api/v1/akked/webhook-secret', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', ...getConfirmItAuthHeaders() },
+            body: JSON.stringify({ storeId })
+          })
+            .then((r) => r.json().catch(() => null))
+            .then((d) => {
+              if (d?.success && d.callbackSecret) setAkkedCallbackSecret(d.callbackSecret);
+            })
+            .catch(() => {});
+        }
       }
       setConfig(existingCfg);
       setIsModalOpen(true);
@@ -1091,6 +1217,12 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
     const base = (hostUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/$/, '');
     const secret = confirmItCallbackSecret || storeData?.settings?.confirmItConfig?.callbackSecret || '';
     return `${base}/api/v1/webhooks/confirmit?storeId=${encodeURIComponent(storeId)}&token=${encodeURIComponent(secret)}`;
+  };
+
+  const getAkkedWebhookUrl = () => {
+    const base = (hostUrl || (typeof window !== 'undefined' ? window.location.origin : '')).replace(/\/$/, '');
+    const secret = akkedCallbackSecret || storeData?.settings?.akkedIntegration?.callbackSecret || '';
+    return `${base}/api/v1/webhooks/akked?storeId=${encodeURIComponent(storeId)}&token=${encodeURIComponent(secret)}`;
   };
 
   const handleConnectConfirmItSession = async () => {
@@ -1225,6 +1357,40 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
     }
   };
 
+  const handleRotateAkkedWebhookSecret = async () => {
+    const authHeaders = getConfirmItAuthHeaders();
+    if (!authHeaders.Authorization || !storeData) return;
+    try {
+      const res = await fetch('/api/v1/akked/webhook-secret', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', ...authHeaders },
+        body: JSON.stringify({ storeId, rotate: true })
+      });
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && data.callbackSecret) {
+        setAkkedCallbackSecret(data.callbackSecret);
+        onUpdateSettings({
+          ...storeData.settings,
+          akkedIntegration: {
+            ...(storeData.settings.akkedIntegration || {}),
+            callbackSecret: data.callbackSecret
+          }
+        });
+        inAppToast('تم تجديد رمز التحقق السري لرابط أكد Webhook.', 'success');
+      }
+    } catch {}
+  };
+
+  const handleCopyAkkedWebhookUrl = () => {
+    const urlToCopy = getAkkedWebhookUrl();
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(urlToCopy).then(() => {
+        setCopiedAkkedWebhook(true);
+        setTimeout(() => setCopiedAkkedWebhook(false), 2000);
+      });
+    }
+  };
+
   const handleTestConnection = async () => {
     if (!selectedApp) return;
     setTestingConnection(true);
@@ -1282,15 +1448,15 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
           }
         }
       } else if (selectedApp.id === 'akked') {
-        const apiKey = config.apiKey || '';
+        const apiKey = String(config.apiKey || storeData?.settings?.akkedIntegration?.apiKey || '').trim();
         if (!apiKey) {
           setTestResult({ success: false, message: 'يرجى إدخال مفتاح API الخاص بمنصة أكد أولاً.' });
           return;
         }
         const res = await fetch('/api/v1/akked/verify', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ apiKey })
+          headers: { 'Content-Type': 'application/json', ...getConfirmItAuthHeaders() },
+          body: JSON.stringify({ storeId, apiKey })
         });
         const data = await res.json().catch(() => ({}));
         if (res.ok && data.success) {
@@ -1396,6 +1562,10 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
   };
 
   const totalConnectedCount = AVAILABLE_APPS.filter(a => isAppConnected(a.id)).length;
+  const enabledConfirmationProviders = getEnabledConfirmationProviders(storeData?.settings);
+  const primaryConfirmationProvider = enabledConfirmationProviders[0] || null;
+  const formatConfirmationProviderLabel = (provider: 'Confirm It' | 'Akked' | 'WhatsApp API') =>
+    provider === 'Akked' ? 'أكد (Akked)' : provider === 'WhatsApp API' ? 'واتساب API' : 'Confirm It';
 
   const filteredApps = AVAILABLE_APPS.filter(app => {
     const matchesSearch = searchTerm.trim() === '' || 
@@ -1415,6 +1585,7 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
   });
 
   const getWebhookUrl = (appId: string) => {
+     if (appId === 'akked') return getAkkedWebhookUrl();
      return `${hostUrl}/api/webhook/platform/${appId}/${storeId}`;
   };
 
@@ -1506,6 +1677,21 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
                 ))}
              </div>
           </div>
+
+          {enabledConfirmationProviders.length > 1 && ['all', 'confirmation', 'messaging', 'connected'].includes(filterCategory) && (
+            <div className="p-4 rounded-xl border border-amber-300 dark:border-amber-800/60 bg-amber-50/90 dark:bg-amber-950/30 flex items-start gap-3">
+              <AlertTriangle className="w-5 h-5 text-amber-600 dark:text-amber-400 flex-shrink-0 mt-0.5" />
+              <div className="text-xs leading-relaxed text-amber-950 dark:text-amber-200 space-y-1">
+                <p className="font-black">
+                  تنبيه: يوجد أكثر من تطبيق تأكيد طلبات مفعّل حالياً ({enabledConfirmationProviders.map(formatConfirmationProviderLabel).join(' + ')})
+                </p>
+                <p>
+                  الأولوية الافتراضية لزر الإرسال السريع والإرسال التلقائي للطلبات الجديدة تكون بالترتيب: Confirm It ثم أكد (Akked) ثم واتساب API — لذا التطبيق الأساسي الفعّال حالياً هو{' '}
+                  <strong>{primaryConfirmationProvider ? formatConfirmationProviderLabel(primaryConfirmationProvider) : ''}</strong>، بينما تظل التطبيقات الأخرى متاحة يدوياً من قائمة «العمليات» وتفاصيل الطلب. يُنصح بتفعيل تطبيق واحد فقط إذا لم ترغب في تكرار رسائل التأكيد للعملاء.
+                </p>
+              </div>
+            </div>
+          )}
 
           <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
              {filteredApps.map((app) => {
@@ -2486,25 +2672,135 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
                            {selectedApp.id === 'akked' && (
                              <>
                                <div className="space-y-1.5">
-                                  <label className="text-xs font-black text-slate-700 dark:text-slate-300 block mr-1">مفتاح API الخاص بـ أكد (Akked API Key) *</label>
+                                  <div className="flex items-center justify-between">
+                                    <label className="text-xs font-black text-slate-700 dark:text-slate-300 block mr-1">مفتاح API الخاص بـ أكد (Akked API Key) *</label>
+                                    <button
+                                      type="button"
+                                      onClick={() => setShowAkkedSecret(prev => !prev)}
+                                      className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline flex items-center gap-1"
+                                    >
+                                      <Eye className="w-3.5 h-3.5" />
+                                      {showAkkedSecret ? 'إخفاء' : 'إظهار'}
+                                    </button>
+                                  </div>
                                   <input 
-                                    type="password"
+                                    type={showAkkedSecret ? 'text' : 'password'}
                                     placeholder="ak_live_..."
                                     value={config.apiKey || ''}
                                     onChange={(e) => setConfig({...config, apiKey: e.target.value})}
                                     className="w-full px-4 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none transition-all font-mono"
                                     dir="ltr"
                                   />
+                                  <p className="text-[11px] text-emerald-700 dark:text-emerald-400 font-medium leading-relaxed">
+                                    يُحفظ مفتاح أكد ويتم استدعاؤه عبر الخادم السحابي فقط دون إرساله لمتصفح العملاء.
+                                  </p>
                                </div>
+
+                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                 <div className="space-y-1.5">
+                                    <label className="text-xs font-black text-slate-700 dark:text-slate-300 block mr-1">اسم المرسل (Sender ID - اختياري)</label>
+                                    <input 
+                                      type="text"
+                                      placeholder="اسم متجرك المسجل في أكد"
+                                      value={config.shopId || ''}
+                                      onChange={(e) => setConfig({...config, shopId: e.target.value})}
+                                      className="w-full px-4 py-2 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
+                                    />
+                                 </div>
+                                 <div className="space-y-1.5">
+                                    <label className="text-xs font-black text-slate-700 dark:text-slate-300 block mr-1">لغة الرسالة</label>
+                                    <select
+                                      value={akkedLanguage}
+                                      onChange={(e) => setAkkedLanguage(e.target.value === 'en' ? 'en' : 'ar')}
+                                      className="w-full px-3 py-2 text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none"
+                                    >
+                                      <option value="ar">العربية (ar)</option>
+                                      <option value="en">الإنجليزية (en)</option>
+                                    </select>
+                                 </div>
+                               </div>
+
                                <div className="space-y-1.5">
-                                  <label className="text-xs font-black text-slate-700 dark:text-slate-300 block mr-1">اسم المرسل للرسائل النصية (Sender ID - اختياري)</label>
-                                  <input 
-                                    type="text"
-                                    placeholder="اسم متجرك المسجل في أكد"
-                                    value={config.shopId || ''}
-                                    onChange={(e) => setConfig({...config, shopId: e.target.value})}
-                                    className="w-full px-4 py-2.5 text-sm bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none transition-all"
-                                  />
+                                  <label className="text-xs font-black text-slate-700 dark:text-slate-300 block mr-1">القالب الافتراضي لإرسال الطلب</label>
+                                  <select
+                                    value={akkedTemplateKey}
+                                    onChange={(e) => setAkkedTemplateKey(e.target.value === 'paid_order' ? 'paid_order' : 'order_confirmation')}
+                                    className="w-full px-3 py-2 text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl focus:ring-2 focus:ring-indigo-500 outline-none"
+                                  >
+                                    <option value="order_confirmation">تأكيد الطلب (Order Confirmation)</option>
+                                    <option value="paid_order">إشعار طلب مدفوع (Paid Order)</option>
+                                  </select>
+                               </div>
+
+                               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                                 <div className="flex items-center justify-between p-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl">
+                                   <div className="pl-2">
+                                     <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block">إرسال الطلبات الجديدة تلقائياً</span>
+                                     <span className="text-[10px] text-slate-500">إرسال كل طلب فور إنشائه تلقائياً عبر أكد</span>
+                                   </div>
+                                   <ToggleButton active={akkedAutoSend} onToggle={() => setAkkedAutoSend(v => !v)} variant="emerald" />
+                                 </div>
+
+                                 <div className="flex items-center justify-between p-3 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl">
+                                   <div className="pl-2">
+                                     <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block">إرسال الطلبات المدفوعة أونلاين</span>
+                                     <span className="text-[10px] text-slate-500">تضمين الطلبات المدفوعة مسبقاً في الإرسال التلقائي</span>
+                                   </div>
+                                   <ToggleButton active={akkedSendOnlinePaid} onToggle={() => setAkkedSendOnlinePaid(v => !v)} variant="blue" />
+                                 </div>
+                               </div>
+
+                               {/* Workflow automation matching Confirm It */}
+                               <div className="p-3.5 bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-700 rounded-xl space-y-3">
+                                 <div className="text-right">
+                                   <span className="text-xs font-black text-slate-800 dark:text-slate-100 block">
+                                     إجراءات تغيير حالة الطلب تلقائياً حسب رد العميل عبر أكد
+                                   </span>
+                                   <span className="text-[10px] text-slate-500 dark:text-slate-400">
+                                     تطبق نفس قواعد الأتمتة وحماية المحفظة والشحن عند استقبال رد التأكيد أو الإلغاء
+                                   </span>
+                                 </div>
+
+                                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                   <div className="space-y-1">
+                                     <label className="text-[11px] font-bold text-emerald-700 dark:text-emerald-400 block">
+                                       عند تأكيد العميل للطلب
+                                     </label>
+                                     <select
+                                       value={akkedConfirmedStatus}
+                                       onChange={(e) => setAkkedConfirmedStatus(e.target.value as any)}
+                                       className="w-full px-3 py-2 text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-emerald-500 outline-none"
+                                     >
+                                       <option value="قيد_التنفيذ">تحويل إلى «قيد التنفيذ» (جاهز للشحن)</option>
+                                       <option value="مؤكد">تحويل إلى «مؤكد»</option>
+                                       <option value="keep">إبقاء الحالة كما هي</option>
+                                     </select>
+                                   </div>
+
+                                   <div className="space-y-1">
+                                     <label className="text-[11px] font-bold text-rose-700 dark:text-rose-400 block">
+                                       عند إلغاء العميل للطلب
+                                     </label>
+                                     <select
+                                       value={akkedCancelledStatus}
+                                       onChange={(e) => setAkkedCancelledStatus(e.target.value as any)}
+                                       className="w-full px-3 py-2 text-xs font-bold bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg focus:ring-2 focus:ring-rose-500 outline-none"
+                                     >
+                                       <option value="ملغي">تحويل إلى «ملغي» (وإلغاء البوليصة قبل الرفع)</option>
+                                       <option value="في_انتظار_المكالمة">تحويل إلى «في انتظار المكالمة»</option>
+                                       <option value="مؤجل">تحويل إلى «مؤجل»</option>
+                                       <option value="keep">إبقاء الحالة كما هي</option>
+                                     </select>
+                                   </div>
+                                 </div>
+
+                                 <div className="flex items-center justify-between p-2.5 bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-xl">
+                                   <div className="pl-2">
+                                     <span className="text-xs font-bold text-slate-800 dark:text-slate-200 block">إنشاء شحنة بوسطة تلقائياً عند تأكيد العميل</span>
+                                     <span className="text-[10px] text-slate-500">يُصدر بوليصة بوسطة تلقائياً للطلبات المؤكدة إذا كانت شركة الشحن «بوسطة» ولم تُصدر بوليصة بعد</span>
+                                   </div>
+                                   <ToggleButton active={akkedAutoCreateBosta} onToggle={() => setAkkedAutoCreateBosta(v => !v)} variant="emerald" />
+                                 </div>
                                </div>
                              </>
                            )}
@@ -2892,6 +3188,16 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
                         </div>
                      </div>
 
+                     {/* Multi-provider Warning Inside Confirmation Modal */}
+                     {['confirmit', 'akked', 'whatsapp'].includes(selectedApp.id) && enabledConfirmationProviders.length > 1 && (
+                       <div className="p-3.5 rounded-xl border border-amber-300 dark:border-amber-800 bg-amber-50 dark:bg-amber-950/30 flex items-start gap-2.5">
+                         <AlertTriangle className="w-4 h-4 text-amber-600 dark:text-amber-400 flex-shrink-0 mt-0.5" />
+                         <p className="text-[11px] font-medium text-amber-900 dark:text-amber-200 leading-relaxed">
+                           يوجد أكثر من مزود تأكيد مفعّل حالياً ({enabledConfirmationProviders.map(formatConfirmationProviderLabel).join(' + ')}). الإرسال التلقائي وزر التأكيد السريع يعتمدان المزود ذو الأولوية الأعلى ({primaryConfirmationProvider ? formatConfirmationProviderLabel(primaryConfirmationProvider) : ''})، بينما تبقى بقية المزودات متاحة يدوياً من قائمة العمليات.
+                         </p>
+                       </div>
+                     )}
+
                      {/* Webhook Configuration Section */}
                      {selectedApp.id === 'confirmit' ? (
                        <div className={`space-y-4 pt-2 border-t border-slate-200 dark:border-slate-700 ${config.isActive === false ? 'opacity-40 grayscale pointer-events-none' : ''}`}>
@@ -2904,6 +3210,42 @@ export default function AppsPage({ storeId, storeData, onUpdateSettings, onPersi
                              <p className="text-[11px] text-slate-500 mr-1 leading-relaxed">
                                تُحدَّث الحالات تلقائياً عند فتح أو تحديث سجل الطلبات، من دون مؤقّت دوري. أوقفنا استقبال callback غير الموثّق حتى لا يتمكن طرف خارجي من تغيير حالات الطلبات أو إثبات الدفع.
                              </p>
+                          </div>
+                       </div>
+                     ) : selectedApp.id === 'akked' ? (
+                       <div className={`space-y-3 pt-2 border-t border-slate-200 dark:border-slate-700 ${config.isActive === false ? 'opacity-40 grayscale pointer-events-none' : ''}`}>
+                          <div className="flex items-center justify-between">
+                            <div className="flex items-center gap-2 text-emerald-600 dark:text-emerald-400">
+                               <Webhook className="w-4 h-4" />
+                               <h4 className="font-bold text-sm uppercase tracking-wider">رابط استقبال ردود أكد (Webhook URL)</h4>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={handleRotateAkkedWebhookSecret}
+                              className="text-[11px] font-bold text-indigo-600 dark:text-indigo-400 hover:underline"
+                            >
+                              تجديد الرمز السري
+                            </button>
+                          </div>
+                          <p className="text-[11px] text-slate-500 mr-1 leading-relaxed">
+                            أضف الرابط التالي في إعدادات Webhooks داخل لوحة أكد (akked.app) لاستقبال ردود العميل (تأكيد / إلغاء / تعديل العنوان) محمياً برمز تحقق خاص بالمتجر:
+                          </p>
+                          <div className="flex gap-1.5">
+                            <input
+                              type="text"
+                              readOnly
+                              value={getAkkedWebhookUrl()}
+                              className="flex-1 px-3 py-2 text-[11px] bg-slate-50 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl font-mono text-slate-700 dark:text-slate-300"
+                              dir="ltr"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleCopyAkkedWebhookUrl}
+                              className="px-4 py-2 text-xs font-bold bg-slate-800 hover:bg-black text-white rounded-xl flex items-center gap-1.5 whitespace-nowrap"
+                            >
+                              {copiedAkkedWebhook ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                              {copiedAkkedWebhook ? 'تم النسخ' : 'نسخ الرابط'}
+                            </button>
                           </div>
                        </div>
                      ) : (

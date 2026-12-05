@@ -15,6 +15,7 @@ import {
 import { INITIAL_SETTINGS } from '../constants';
 import * as db from '../services/databaseService';
 import { cfFetch, cfAuthUpdatePassword } from '../services/cloudflareClient';
+import { bostaService } from '../utils/bostaService';
 import { inAppAlert, inAppConfirm } from '../utils/inAppAlert';
 import {
   Wrench,
@@ -1090,6 +1091,7 @@ const AdminSupportCenter: React.FC<AdminSupportCenterProps> = ({
   const [webhookLogs, setWebhookLogs] = useState<any[]>([]);
   const [maintenanceTickets, setMaintenanceTickets] = useState<any[]>([]);
   const [isLoadingLogs, setIsLoadingLogs] = useState(false);
+  const [replayingLogId, setReplayingLogId] = useState<string | null>(null);
 
   const loadIntegrationLogs = useCallback(async (storeId: string) => {
     if (!storeId) return;
@@ -1164,6 +1166,24 @@ const AdminSupportCenter: React.FC<AdminSupportCenterProps> = ({
       notify('success', 'تم تفريغ سجل الـ Webhooks السحابي للمتجر بنجاح.');
     } catch {
       notify('error', 'حدث خطأ أثناء تفريغ السجل السحابي.');
+    }
+  };
+
+  const handleReplayWebhookLog = async (logId: string) => {
+    if (!selectedStore || !logId) return;
+    setReplayingLogId(logId);
+    try {
+      const res = await bostaService.replayWebhookLog(logId, selectedStore.id);
+      if (res.success) {
+        notify('success', `تمت إعادة معالجة الحدث (${res.updatedOrders ?? 0} طلب محدّث).`);
+        await loadIntegrationLogs(selectedStore.id);
+      } else {
+        notify('error', res.error || 'تعذر إعادة تشغيل الحدث.');
+      }
+    } catch (err: any) {
+      notify('error', err?.message || 'حدث خطأ أثناء إعادة تشغيل الحدث.');
+    } finally {
+      setReplayingLogId(null);
     }
   };
 
@@ -2581,17 +2601,42 @@ const AdminSupportCenter: React.FC<AdminSupportCenterProps> = ({
                     لا توجد سجلات أخطاء حديثة مسجلة على الخادم أو المتصفح.
                   </p>
                 ) : (
-                  webhookLogs.map((log, i) => (
-                    <div key={log.id || i} className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 text-[11px] space-y-1">
-                      <div className="flex justify-between font-bold">
-                        <span>{log.event || log.type || 'Webhook'}</span>
-                        <span className={log.success === false || (log.statusCode && log.statusCode >= 400) ? 'text-rose-600' : 'text-emerald-600'}>
-                          {log.statusCode || log.status || (log.success === false ? 'FAILED' : 'OK')}
-                        </span>
+                  webhookLogs.map((log, i) => {
+                    const isFailedOrUnmatched =
+                      log.success === false ||
+                      (log.statusCode && log.statusCode >= 400) ||
+                      (log.status_code && log.status_code >= 400) ||
+                      (log.source === 'bosta' && Number(log.matchedOrdersCount || 0) === 0);
+                    const canReplayBosta = Boolean(
+                      log.id &&
+                      (log.source === 'bosta' || log.provider === 'bosta' || log.rawPayload) &&
+                      isFailedOrUnmatched
+                    );
+                    return (
+                      <div key={log.id || i} className="p-2.5 rounded-xl bg-slate-50 dark:bg-slate-800/40 border border-slate-200 dark:border-slate-700 text-[11px] space-y-1">
+                        <div className="flex items-center justify-between gap-2 font-bold">
+                          <span className="truncate">{log.event || log.event_type || log.type || 'Webhook'}</span>
+                          <div className="flex items-center gap-2 shrink-0">
+                            {canReplayBosta && (
+                              <button
+                                type="button"
+                                disabled={replayingLogId === log.id}
+                                onClick={() => handleReplayWebhookLog(log.id)}
+                                className="px-2 py-0.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-black inline-flex items-center gap-1 disabled:opacity-50"
+                              >
+                                <RotateCcw size={10} className={replayingLogId === log.id ? 'animate-spin' : ''} />
+                                <span>{replayingLogId === log.id ? 'جاري...' : 'إعادة تشغيل'}</span>
+                              </button>
+                            )}
+                            <span className={log.success === false || (log.statusCode && log.statusCode >= 400) ? 'text-rose-600' : 'text-emerald-600'}>
+                              {log.statusCode || log.status_code || log.status || (log.success === false ? 'FAILED' : 'OK')}
+                            </span>
+                          </div>
+                        </div>
+                        <p className="text-slate-500 truncate">{log.message || log.error || log.payloadPreview || JSON.stringify(log)}</p>
                       </div>
-                      <p className="text-slate-500 truncate">{log.message || log.error || log.payloadPreview || JSON.stringify(log)}</p>
-                    </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
 

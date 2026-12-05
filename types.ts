@@ -156,6 +156,9 @@ export interface BostaConfig {
   autoSendWhatsAppOnStatusChange?: boolean;
   whatsappStatusMessageTemplate?: string;
   webhookUrl?: string;
+  webhookHeaderName?: string;
+  webhookHeaderValue?: string;
+  webhookVerifyHeader?: boolean;
   lastSync?: string;
   connectedUserName?: string;
   connectedUserEmail?: string;
@@ -203,6 +206,40 @@ export interface BostaPickupRequest {
   createdAt: string;
 }
 
+export interface CarrierLocationMapping {
+  locationId: string;
+  locationName?: string;
+  city?: string;
+  syncedAt?: string;
+}
+
+export interface WarehouseCarrierMappings {
+  bosta?: CarrierLocationMapping;
+  turbo?: CarrierLocationMapping;
+  [carrierKey: string]: CarrierLocationMapping | undefined;
+}
+
+export interface StoreBrand {
+  id: string;
+  name: string;
+  displayName?: string; // اسم العرض على البوليصة والفاتورة (الافتراضي نفس الاسم)
+  defaultWarehouseId?: string; // المستودع الداخلي الافتراضي المرتبط بالبراند
+  isDefault?: boolean;
+  notes?: string;
+  carrierMappings?: {
+    bosta?: {
+      brandId: string;
+      brandName?: string;
+      returnLocationId?: string;
+    };
+    [carrierKey: string]: {
+      brandId: string;
+      brandName?: string;
+      returnLocationId?: string;
+    } | undefined;
+  };
+}
+
 export interface Warehouse {
   id: string;
   name: string;
@@ -214,6 +251,7 @@ export interface Warehouse {
   capacity?: number; // السعة التخزينية القصوى
   notes?: string;
   coveredGovernorates?: string[]; // المحافظات المغطاة للتوجيه الجغرافي الذكي
+  carrierMappings?: WarehouseCarrierMappings; // ربط اختياري بمواقع شركات الشحن (بوسطة، تربو، إلخ)
 }
 
 export interface ProductVariant {
@@ -1255,11 +1293,17 @@ export interface StaffDocument {
 export interface AkkedIntegrationConfig {
   isActive: boolean;
   apiKey: string;
+  senderId?: string;
   defaultTemplateKey?: 'order_confirmation' | 'confirmed_reply' | 'cancelled_reply' | 'paid_order' | 'abandoned_cart';
   language?: 'ar' | 'en';
   autoSendOnNewOrder?: boolean;
+  sendOnlinePaidOrders?: boolean;
   autoSendOnStatusChange?: boolean;
   autoSendOnCartAbandoned?: boolean;
+  confirmedStatus?: ConfirmItConfirmedStatus;
+  cancelledStatus?: ConfirmItCancelledStatus;
+  autoCreateBostaOnConfirm?: boolean;
+  callbackSecret?: string;
   connectedSenderPhone?: string;
   connectedSenderStatus?: string;
   lastChecked?: string;
@@ -1432,7 +1476,8 @@ export interface Settings {
 
   merchantTransactions?: MerchantTransaction[];
   expenseCategories?: string[]; // Added expense categories
-  warehouses?: Warehouse[]; // New field for stores/warehouses
+  warehouses?: Warehouse[]; // المواقع والمستودعات الداخلية الموحّدة
+  brands?: StoreBrand[]; // البراندات / المتاجر الداخلية المربوطة بالمستودعات وشركات الشحن
   
   // Wallet & Payment Fees
   depositFeePercent?: number;
@@ -2027,8 +2072,13 @@ export interface Order {
   bostaTrackingNumber?: string;
   bostaStatus?: string;
   bostaStatusCode?: number | null;
+  bostaDeliveryType?: string;
   bostaReason?: string;
+  bostaExceptionCode?: number | null;
   bostaPromiseDate?: string;
+  bostaIsConfirmedDelivery?: boolean;
+  bostaWebhookCollectedCod?: number;
+  bostaWebhookCodDiff?: number;
   bostaLastWebhookAt?: string;
   turboDeliveryId?: string;
   turboTrackingNumber?: string;
@@ -2063,6 +2113,7 @@ export interface Order {
   floorNumber?: string;
   apartmentNumber?: string;
   shippingNotes?: string;
+  brandId?: string; // معرف البراند الداخلي الموحّد
   subSenderName?: string;
   notes?: string;
   internalNotes?: string;
@@ -2257,6 +2308,20 @@ export interface Order {
     remoteUpdatedAt?: string;
     confirmItOrderId?: number;
     helpRequested?: boolean;
+    helpRequestedAt?: string;
+    helpMessage?: string;
+    cancellationReason?: string;
+  };
+  akkedSync?: {
+    status: 'sent' | 'failed';
+    sentAt: string;
+    orderNumberSent?: string;
+    error?: string;
+    statusCode?: number;
+    messageId?: string;
+    templateKey?: string;
+    remoteStatus?: 'pending' | 'confirmed' | 'cancelled' | 'address_updated' | string;
+    remoteUpdatedAt?: string;
   };
   codOperations?: OrderCodOperationsSnapshot;
   isArchived?: boolean;

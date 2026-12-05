@@ -208,6 +208,13 @@ const remoteCancelled = baseOrder({
 });
 assert.equal(shouldShowConfirmationBadge(remoteCancelled), true);
 assert.equal(canSendOrderConfirmation(remoteCancelled), false);
+assert.equal(getOrderCarrierActions(remoteCancelled).canDispatchToCarrier, false);
+
+const stuckInProgressRemoteCancelled = baseOrder({
+  status: 'قيد_التنفيذ',
+  confirmItSync: { status: 'sent', sentAt: '2026-12-01T10:05:00.000Z', remoteStatus: 'cancelled' },
+});
+assert.equal(getOrderCarrierActions(stuckInProgressRemoteCancelled).canDispatchToCarrier, false);
 
 // 8) Pre-dispatch cancelled order (no waybill) MUST still show current confirmation status badge, without allowing re-send
 const preDispatchCancelledOrder = baseOrder({
@@ -272,6 +279,17 @@ assert.equal(
   false,
   'Employee session cannot unlock carrier waybill status'
 );
+
+// 12) Dispatched order with Akked confirmation history preserves read-only confirmation badge
+const dispatchedWithAkkedTrail = baseOrder({
+  status: 'تم_الارسال',
+  waybillNumber: '940933999',
+  bostaTrackingNumber: '940933999',
+  akkedSync: { status: 'sent', sentAt: '2026-12-01T10:05:00.000Z', remoteStatus: 'confirmed' },
+});
+assert.equal(hasRecordedConfirmationTrail(dispatchedWithAkkedTrail), true);
+assert.equal(shouldShowConfirmationBadge(dispatchedWithAkkedTrail), true);
+assert.equal(canSendOrderConfirmation(dispatchedWithAkkedTrail), false);
 
 console.log('Order action rules tests passed.');
 

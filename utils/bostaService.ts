@@ -1,4 +1,6 @@
 import { Order, BostaConfig, BostaPickupRequest, BostaBrand } from '../types';
+import { getCfAuthToken } from '../services/cloudflareClient';
+import { formatArabicPromiseDate } from './trackingHelpers';
 
 export const DEFAULT_BOSTA_BUSINESS_LOCATIONS = [
   {
@@ -263,8 +265,16 @@ async function safeFetchJson(url: string, options?: RequestInit, fallbackError?:
       urlObj.searchParams.set('_cb', Date.now().toString());
     }
     const finalUrl = urlObj.toString();
+    const authToken = getCfAuthToken();
+    const mergedHeaders = new Headers(options?.headers || {});
+    if (authToken && !mergedHeaders.has('Authorization')) {
+      mergedHeaders.set('Authorization', `Bearer ${authToken}`);
+    }
 
-    const res = await fetch(finalUrl, options);
+    const res = await fetch(finalUrl, {
+      ...options,
+      headers: mergedHeaders
+    });
     const contentType = res.headers.get('content-type') || '';
     const text = await res.text();
 
@@ -691,15 +701,29 @@ export const bostaService = {
   },
 
   async getDistricts(): Promise<{ success: boolean; data?: any[]; error?: string }> {
-    const res = await safeFetchJson('/api/bosta/districts', {}, 'فشل جلب مناطق بوسطة');
-    const rawList = Array.isArray(res?.data)
-      ? res.data
-      : (Array.isArray(res?.districts) ? res.districts : (Array.isArray(res?.data?.data) ? res.data.data : []));
-    const list = flattenBostaDistrictsList(rawList);
-    if (res?.success && list.length > 0) {
-      return { success: true, data: list };
+    const cacheHolder = bostaService as any;
+    if (Array.isArray(cacheHolder._cachedDistricts) && cacheHolder._cachedDistricts.length > 0) {
+      return { success: true, data: cacheHolder._cachedDistricts };
     }
-    return { success: false, data: [], error: res?.error || 'فشل جلب قائمة المناطق عبر خادم الربط' };
+    if (cacheHolder._districtsPromise) {
+      return cacheHolder._districtsPromise;
+    }
+    const reqPromise = (async () => {
+      const res = await safeFetchJson('/api/bosta/districts', {}, 'فشل جلب مناطق بوسطة');
+      const rawList = Array.isArray(res?.data)
+        ? res.data
+        : (Array.isArray(res?.districts) ? res.districts : (Array.isArray(res?.data?.data) ? res.data.data : []));
+      const list = flattenBostaDistrictsList(rawList);
+      if (res?.success && list.length > 0) {
+        cacheHolder._cachedDistricts = list;
+        return { success: true, data: list };
+      }
+      return { success: false, data: [], error: res?.error || 'فشل جلب قائمة المناطق عبر خادم الربط' };
+    })().finally(() => {
+      cacheHolder._districtsPromise = null;
+    });
+    cacheHolder._districtsPromise = reqPromise;
+    return reqPromise;
   },
 
   async getCityDistricts(cityId: string): Promise<{ success: boolean; districts?: any[]; error?: string }> {
@@ -863,9 +887,52 @@ export const bostaService = {
     }
   },
 
-  async getWebhookLogs(): Promise<{ success: boolean; logs: any[]; error?: string }> {
-    const data = await safeFetchJson('/api/webhooks/bosta/logs', undefined, 'تعذر جلب سجلات Webhook بوسطة');
+  async getWebhookLogs(storeId?: string, onlyUnmatched: boolean = false): Promise<{ success: boolean; logs: any[]; error?: string }> {
+    const params = new URLSearchParams();
+    if (storeId) params.set('storeId', storeId);
+    if (onlyUnmatched) params.set('onlyUnmatched', '1');
+    const q = params.toString() ? `?${params.toString()}` : '';
+    const data = await safeFetchJson(`/api/webhooks/bosta/logs${q}`, undefined, 'تعذر جلب سجلات Webhook بوسطة');
     return data?.success ? data : { success: false, logs: [], error: data?.error || 'تعذر جلب سجلات Webhook بوسطة' };
+  },
+
+  async replayWebhookLog(
+    logId: string,
+    storeId?: string
+  ): Promise<{ success: boolean; updatedOrders?: number; mappedStatus?: string; error?: string }> {
+    const res = await safeFetchJson('/api/webhooks/bosta/replay', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ logId, storeId })
+    }, 'تعذر إعادة معالجة حدث Webhook');
+    return res?.success
+      ? res
+      : { success: false, error: res?.error || 'تعذر إعادة معالجة حدث Webhook' };
+  },
+
+  async generateWebhookSecret(
+    storeId: string,
+    options?: {
+      rotate?: boolean;
+      headerName?: string;
+      webhookHeaderName?: string;
+      verifyHeader?: boolean;
+      webhookVerifyHeader?: boolean;
+    }
+  ): Promise<{ success: boolean; webhookHeaderName?: string; webhookHeaderValue?: string; webhookVerifyHeader?: boolean; error?: string }> {
+    const res = await safeFetchJson('/api/bosta/webhook-secret', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        storeId,
+        rotate: Boolean(options?.rotate),
+        webhookHeaderName: options?.webhookHeaderName ?? options?.headerName,
+        webhookVerifyHeader: options?.webhookVerifyHeader ?? options?.verifyHeader
+      })
+    }, 'تعذر إنشاء مفتاح أمان Webhook بوسطة');
+    return res?.success
+      ? res
+      : { success: false, error: res?.error || 'تعذر إنشاء مفتاح أمان Webhook بوسطة' };
   },
 
   async disconnect(): Promise<{ success: boolean; message: string }> {
@@ -909,9 +976,11 @@ export const bostaService = {
       `شكراً لتسوقك من *${storeName}*! ❤️`;
   },
 
-  formatStatusUpdateMessage(order: Order, statusArabic: string, trackingNumber: string, storeName: string = 'متجرنا', customTemplate?: string, reason?: string): string {
+  formatStatusUpdateMessage(order: Order, statusArabic: string, trackingNumber: string, storeName: string = 'متجرنا', customTemplate?: string, reason?: string, promiseDate?: string): string {
     const trackingUrl = this.getTrackingUrl(trackingNumber);
     const codAmount = order.totalPrice || (order.productPrice || 0) + (order.shippingFee || 0) - (order.discount || 0);
+    const effectivePromise = promiseDate || order.bostaPromiseDate || '';
+    const formattedPromise = effectivePromise ? formatArabicPromiseDate(effectivePromise) : '';
 
     if (customTemplate && customTemplate.trim()) {
       return customTemplate
@@ -924,6 +993,7 @@ export const bostaService = {
         .replace(/{storeName}/g, storeName)
         .replace(/{shippingCompany}/g, 'بوسطة (Bosta)')
         .replace(/{reason}/g, reason || '')
+        .replace(/{promiseDate}/g, formattedPromise)
         .replace(/{address}/g, order.customerAddress || '');
     }
 
@@ -931,16 +1001,24 @@ export const bostaService = {
     if (reason) {
       statusLine += ` (${reason})`;
     }
+    const promiseLine = formattedPromise ? `\n📅 *موعد المحاولة القادمة:* ${formattedPromise}` : '';
 
     return `مرحباً ${order.customerName || 'عميلنا العزيز'} 👋،\n` +
       `تحديث جديد بخصوص طلبك رقم #${order.orderNumber || order.id} المشحون عبر *بوسطة*:\n\n` +
-      `${statusLine}\n` +
+      `${statusLine}${promiseLine}\n` +
       `📋 *رقم البوليصة:* ${trackingNumber}\n` +
       `🔗 *رابط التتبع المباشر:*\n${trackingUrl}\n\n` +
       `نتمنى لك يوماً سعيداً من فريق *${storeName}*! ❤️`;
   },
 
   async simulateWebhook(params: any): Promise<{ success: boolean; error?: string; mappedStatus?: string; updatedOrders?: number; timestamp?: string }> {
-    return { success: true, mappedStatus: params?.status || 'DELIVERED', updatedOrders: 1, timestamp: new Date().toISOString() };
+    const res = await safeFetchJson('/api/webhooks/bosta/simulate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(params || {})
+    }, 'تعذر محاكاة إشعار بوسطة');
+    return res?.success
+      ? res
+      : { success: false, error: res?.error || 'تعذر محاكاة إشعار بوسطة' };
   }
 };

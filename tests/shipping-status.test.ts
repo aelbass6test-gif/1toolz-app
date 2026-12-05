@@ -3,6 +3,8 @@ import {
   appendShippingTimeline,
   buildEventKey,
   deriveDeliveryAttemptsCount,
+  getEventAt,
+  hasBostaShipmentBeenPickedUp,
   mapBostaStatus,
   mapTurboStatus,
   shouldApplyShippingUpdate,
@@ -125,6 +127,26 @@ assert.equal(
   3,
   'Explicit carrier count overrides lower timeline/previous count',
 );
+
+// Official Bosta numeric timeStamp parsing (ms & seconds)
+assert.equal(getEventAt({ timeStamp: 1675867725432 }), new Date(1675867725432).toISOString());
+assert.equal(getEventAt({ timeStamp: 1675867725 }), new Date(1675867725 * 1000).toISOString());
+assert.equal(getEventAt({ timeStamp: '1700000000000' }), new Date(1700000000000).toISOString());
+
+// Delivery type branching on stateCode === 45
+assert.equal(mapBostaStatus('Delivered', 45, { deliveryType: 'EXCHANGE' }), 'تم_الاستبدال');
+assert.equal(mapBostaStatus('Delivered', 45, { deliveryType: 30 }), 'تم_الاستبدال');
+assert.equal(mapBostaStatus('Delivered', 45, { deliveryType: 'CUSTOMER_RETURN_PICKUP' }), 'مرتجع');
+assert.equal(mapBostaStatus('Delivered', 45, { deliveryType: 25 }), 'مرتجع');
+assert.equal(mapBostaStatus('Delivered', 45, { deliveryType: 'SEND' }), 'تم_توصيلها');
+
+// stateCode === 49 separation before vs after pickup
+assert.equal(hasBostaShipmentBeenPickedUp({ status: 'تم_الارسال', bostaStatusCode: 10, shipmentTimeline: [{ externalCode: 10 }] }), false);
+assert.equal(hasBostaShipmentBeenPickedUp({ status: 'تم_الارسال', bostaDeliveryId: 'del_1', bostaTrackingNumber: '940123' }), false);
+assert.equal(hasBostaShipmentBeenPickedUp({ status: 'تم_الارسال', waybillNumber: '190040820' }), true);
+assert.equal(hasBostaShipmentBeenPickedUp({ status: 'تم_الارسال', bostaStatusCode: 21 }), true);
+assert.equal(mapBostaStatus('Canceled', 49, { hasPickedUp: false }), 'ملغي');
+assert.equal(mapBostaStatus('Canceled', 49, { hasPickedUp: true }), 'مرتجع');
 
 console.log('shipping-status tests: OK');
 
